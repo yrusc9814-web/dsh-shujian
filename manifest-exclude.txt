@@ -1,0 +1,105 @@
+# VAN-61 排除清单（manifest-exclude）
+
+本文件记录复制到 dsh-shujian 时被排除的内容与依据。
+
+- 源仓库：`D:\Vanta-pro\工作台`
+- 新仓库：`D:\Vanta-pro\dsh-shujian`
+- freeze_timestamp：`2026-10-08T06:30:16Z`（2026-10-08 14:30:16 +0800）
+- 源 HEAD：`4578ef92445e5b51caa94592545adef386687440`
+- 源分支：`main`
+
+统计：
+
+- 源仓库 tracked 文件：280
+- 源仓库未追踪条目（展开为文件）：1343
+- 纳入复制：320（280 tracked + 40 untracked）
+- 排除：1303
+
+## 一、硬排除规则（无论任何情况均不复制）
+
+- `.git/`、`.claude/`、`node_modules/`、`dist/`
+- 全部 `.tmp-*`（含 `.tmp-vivi-workbench-inspect.git/`）
+- `backups/`、`data/`、`test-results*`、`.finch/`、`tests/blackflash/`、`工作台-ai助手/`、`NUL`
+- 全部运行数据库与备份：`*.sqlite`、`*.sqlite-*`、`*.db`、`*-wal`、`*-shm`
+- 用户数据：`books/`、`books0--副本/`、`work/books-import-staging-*/`、`data/imports/`、`data/ai-attachments/`
+- 本地敏感配置：`.env`、`.env.local`、`.env.*.local`、`ai-config.json`
+- 凭据材料：`*credential*`（材料文件）、vault 本地凭据、任何真实 Token / Key / Secret
+- 明确禁止：`.tmp-p34r3-quick-test.mjs`（疑似含完整 sk- 令牌）、`.tmp-b1w3-keyleak.txt`
+
+## 二、排除分组统计（互斥归类，首个匹配生效）
+
+| 组 | 数量 | 说明 |
+|---|---|---|
+| A | 1129 | .tmp-* 临时产物（含 .tmp-vivi-workbench-inspect.git/） |
+| B | 54 | backups/ 备份与凭据材料（DPAPI 加密，无明文） |
+| C | 2 | data/ 运行数据（imports / ai-attachments） |
+| D | 3 | test-results* 测试产物 |
+| E | 2 | .finch/ Agent 产物 |
+| F | 4 | tests/blackflash/ 录屏产物 |
+| G | 25 | work/ 未追踪内容（书籍导入暂存 / 一次性 subagent 脚本 / probe） |
+| H | 4 | prisma/ 运行数据库与备份（*.sqlite* 与 books.prisma.part） |
+| I | 25 | tests/ 非正式脚本（analyze / check / probe / 一次性实验） |
+| J | 26 | 根目录历史报告与交接文档（*.md） |
+| K | 17 | 根目录一次性审计/验证脚本（*.mjs/*.js/*.py/*.ps1/*.txt/*.json） |
+| L | 7 | 根目录小羊 PNG 原始设计图（含调试截图） |
+| M | 2 | 工作台-ai助手/ 与 NUL 等异常项 |
+| N | 1 | 其他根目录异常文件 |
+| O | 1 | 根目录重复测试文件（正式 tests/ 已有对应版本） |
+| P | 1 | 中文命名交接文档（历史报告类） |
+
+合计排除：1303
+
+## 三、人工裁决组明细
+
+### 1. work/ 下 19 项未追踪内容 → 全部排除
+
+含 `books-import-staging-20260903-093307/`（真实书籍导入暂存与报告）、一次性 subagent 目录、probe 脚本。
+
+注：`work/` 下已被 Git tracked 的 40 个正式文件**正常复制**（final-acceptance / visual-acceptance / review-packages）。
+
+### 2. tests/ 下非正式脚本 → 排除（附逐项只读复核结论）
+
+| 脚本 | 引用数 | 裁决 | 依据 |
+|---|---|---|---|
+| `phase-b-e2e.mjs` | 0 | 排除 | 硬编码 `file:./prisma/workbench.sqlite`，直连正式库；一次性 Phase B 验证 |
+| `phase-b-real-smoke-stage1/2/3.mjs` | 0 | 排除 | 同上，依赖正式库中真实书籍《关键对话》数据 |
+| `phase-b-simple-smoke.mjs` | 0 | 排除 | 一次性 schema 冒烟，非当前正式验收链路 |
+| `phase-b-smoke-test.mjs` | 0 | 排除 | 同上，使用 mock AI 的历史阶段脚本 |
+| `p003-e2e-acceptance.mjs` | 0（仅被 .tmp 引用） | 排除 | P0-03 阶段旧验收，面向旧任务系统 + legacy localStorage 种子，注释含本机绝对路径 |
+| `tests/ai-attachments-acceptance.mjs` | 2（docs 证据文档） | **纳入** | 与当前未提交 attachments 功能直接对应；真实 HTTP 后端验收；自清理；`process.cwd()` 相对路径，无硬编码本机路径；DB 只读；无敏感数据 |
+| `tests/ai-image-attachments-acceptance.mjs` | 1（docs 证据文档） | **纳入** | 同上，图片多模态端到端验收 |
+| `analyze-*.mjs`、`check-*.mjs`、`inspect-*.mjs`、`d3c-orb-*.mjs`、`blackflash-*.py`、`live-shot-extra.mjs`、`weather-live-recheck.mjs`、`direct-db-test.mjs`、`cleanup-test-pollution-dry-run.mjs` | 0 | 排除 | 一次性调试 / 探测 / 实验脚本 |
+
+### 3. 根目录历史报告 → 全部排除
+
+新仓库需要当前可运行源码，不携带项目历史考古资料。
+
+### 4. 根目录一次性审计/验证脚本 → 全部排除
+
+已逐项检查是否被 `package.json` / 正式测试 / 正式构建流程直接引用：
+
+- `verify-after-restart.mjs` → 仅被同为排除项的 `test-service-restart-closure.mjs` 引用，**非**正式工程依赖 → 排除
+- `learning-evidence-verifier.test.ts`（根目录重复件）→ 仅被 `test-results.json`（测试产物）引用；正式 `tests/` 已有对应版本 → 排除
+- 其余 12 项引用数均为 0 → 排除
+
+**无例外**：不存在被正式工程直接依赖的根目录脚本。
+
+### 5. 小羊 PNG 原始设计图 → 全部排除
+
+正式 frontend 已存在运行所需资源（`frontend/assets/`、`.workbench-assets/`）。
+源目录 PNG 实际匹配 7 项（含 `fontbody.png`、`fixed-panel-open.png` 调试截图），一并排除。
+
+### 6. `prisma/books.prisma.part` → 排除
+
+非当前正式生效 schema。
+
+### 7. 根目录重复 `learning-evidence-verifier.test.ts` → 排除
+
+正式 `tests/learning-evidence-verifier.test.ts` 已在纳入清单中。
+
+## 四、特别敏感文件处理
+
+- `.tmp-p34r3-quick-test.mjs`：已排除疑似含敏感令牌的临时文件。**未读取、未复制、未提交、未推送，报告中不输出任何令牌内容。**
+- `.tmp-b1w3-keyleak.txt`：已排除。
+- `backups/credentials-before-b1-migration-20260912-134048/`：含 DPAPI 加密凭据材料，已排除。
+- `backend/src/modules/credentials/*.ts` 与 `tests/credentials-api.test.ts`：**为 tracked 正式源码**（被 `backend/src/app.ts` import，`.gitignore` 显式白名单），非凭据材料，**已纳入**；已扫描确认无硬编码密钥。

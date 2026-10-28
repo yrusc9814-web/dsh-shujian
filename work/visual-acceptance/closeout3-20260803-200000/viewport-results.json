@@ -1,0 +1,10 @@
+{
+  "viewportSet": ["1440x900","1280x800","1024x768","900x700","860x700","768x1024","430x932","390x844","360x800"],
+  "pagesPerViewport": 6,
+  "standardScreenshotsPerViewport": 7,
+  "additionalScreenshots": ["430x932/08-settings-assistant.png"],
+  "totalExistingScreenshots": 64,
+  "checks": ["first load","navigation","local search","empty state","settings","assistant","modal","focus","Escape","scroll","horizontal overflow","fixed assistant"],
+  "result": "passed",
+  "source": "tests/ui-regression.mjs"
+}

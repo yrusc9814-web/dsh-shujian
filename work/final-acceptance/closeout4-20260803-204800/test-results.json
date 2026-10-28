@@ -1,0 +1,11 @@
+{
+  "commands":[
+    {"command":"npm run typecheck","result":"passed"},
+    {"command":"npm run test:unit","result":"45 passed, 3 skipped; 12 files passed, 1 skipped"},
+    {"command":"npm run test:db","result":"4 passed"},
+    {"command":"npx vitest run tests/credentials-api.test.ts --no-file-parallelism --maxWorkers=1","result":"2 passed"},
+    {"command":"npm run test:ui","result":"passed; nine established viewports; zero formal console/page/network/unhandled/overflow failures"}
+  ],
+  "skipped":"3 books-live tests require a real Provider; not failures under the no-real-Provider constraint",
+  "newTestsAdded":false
+}

@@ -1,0 +1,489 @@
+{
+  "generatedAt": "2026-08-03T20:00:00+08:00",
+  "port": 4176,
+  "url": "http://127.0.0.1:4176/frontend/index.html#nowelcome",
+  "modes": {
+    "normal": {
+      "state": {
+        "viewport": {
+          "width": 430,
+          "height": 932,
+          "devicePixelRatio": 1
+        },
+        "domNodes": 412,
+        "images": [
+          {
+            "src": "http://127.0.0.1:4176/frontend/assets/images/avatar.webp",
+            "complete": true,
+            "naturalWidth": 512,
+            "naturalHeight": 512,
+            "width": 52,
+            "height": 52,
+            "alt": "小羊咩咩头像",
+            "loading": "auto"
+          },
+          {
+            "src": "http://127.0.0.1:4176/frontend/assets/images/avatar.webp",
+            "complete": true,
+            "naturalWidth": 512,
+            "naturalHeight": 512,
+            "width": 40,
+            "height": 40,
+            "alt": "打开小羊咩咩助手",
+            "loading": "auto"
+          },
+          {
+            "src": "http://127.0.0.1:4176/frontend/assets/images/avatar.webp",
+            "complete": true,
+            "naturalWidth": 512,
+            "naturalHeight": 512,
+            "width": 0,
+            "height": 0,
+            "alt": "小羊咩咩助手",
+            "loading": "auto"
+          }
+        ],
+        "geometry": {
+          ".sidebar": {
+            "left": -285.3599853515625,
+            "top": 12,
+            "right": -33.3599853515625,
+            "bottom": 920,
+            "width": 252,
+            "height": 908,
+            "visible": true
+          },
+          "main": {
+            "left": 10,
+            "top": 82,
+            "right": 420,
+            "bottom": 1012.234375,
+            "width": 410,
+            "height": 930.234375,
+            "visible": true
+          },
+          "#robot": {
+            "left": 370,
+            "top": 866.0252685546875,
+            "right": 418,
+            "bottom": 914.0252685546875,
+            "width": 48,
+            "height": 48,
+            "visible": true
+          },
+          "#setPanel": {
+            "left": 0,
+            "top": 0,
+            "right": 0,
+            "bottom": 0,
+            "width": 0,
+            "height": 0,
+            "visible": false
+          },
+          "#aiFull": {
+            "left": 0,
+            "top": 0,
+            "right": 0,
+            "bottom": 0,
+            "width": 0,
+            "height": 0,
+            "visible": false
+          },
+          "#modalMask": null,
+          "#welcomeMask": null
+        },
+        "motion": {
+          "page": {
+            "animationName": "fadeIn",
+            "animationDuration": "0.3s",
+            "transitionDuration": "0s",
+            "opacity": "1",
+            "visibility": "visible"
+          },
+          "robot": {
+            "animationName": "float",
+            "animationDuration": "5s",
+            "transitionDuration": "0.2s",
+            "opacity": "1",
+            "visibility": "visible"
+          },
+          "pseudo": "none"
+        },
+        "overflow": {
+          "scrollWidth": 430,
+          "clientWidth": 430,
+          "horizontal": false
+        },
+        "focusables": 62,
+        "visibleText": "每日计划安排任务、专注完成，再留一点时间复盘。‹8月3日 周一今天›⌄完成率 33%已完成 2待完成 4共 6待办清单 6 项整理今天的采购清单汇总各品类需求，核对库存后列出采购明细高优先级工作09:00–10:00跟进供应商交期确认 A 供应商下周交货时间，同步给仓库高优先级工作10:30–11:30审核供应商报价对"
+      },
+      "consoleErrors": [
+        "Failed to load resource: net::ERR_CONNECTION_REFUSED"
+      ],
+      "pageErrors": [],
+      "requestFailures": [
+        {
+          "url": "http://127.0.0.1:3000/v1/credentials",
+          "error": "net::ERR_CONNECTION_REFUSED"
+        }
+      ],
+      "assetResponses": [
+        {
+          "url": "http://127.0.0.1:4176/frontend/assets/images/avatar.webp",
+          "status": 200
+        },
+        {
+          "url": "http://127.0.0.1:4176/frontend/assets/images/checklist.webp",
+          "status": 200
+        }
+      ]
+    },
+    "reduced-motion": {
+      "state": {
+        "viewport": {
+          "width": 430,
+          "height": 932,
+          "devicePixelRatio": 1
+        },
+        "domNodes": 412,
+        "images": [
+          {
+            "src": "http://127.0.0.1:4176/frontend/assets/images/avatar.webp",
+            "complete": true,
+            "naturalWidth": 512,
+            "naturalHeight": 512,
+            "width": 52,
+            "height": 52,
+            "alt": "小羊咩咩头像",
+            "loading": "auto"
+          },
+          {
+            "src": "http://127.0.0.1:4176/frontend/assets/images/avatar.webp",
+            "complete": true,
+            "naturalWidth": 512,
+            "naturalHeight": 512,
+            "width": 40,
+            "height": 40,
+            "alt": "打开小羊咩咩助手",
+            "loading": "auto"
+          },
+          {
+            "src": "http://127.0.0.1:4176/frontend/assets/images/avatar.webp",
+            "complete": true,
+            "naturalWidth": 512,
+            "naturalHeight": 512,
+            "width": 0,
+            "height": 0,
+            "alt": "小羊咩咩助手",
+            "loading": "auto"
+          }
+        ],
+        "geometry": {
+          ".sidebar": {
+            "left": -285.3599853515625,
+            "top": 12,
+            "right": -33.3599853515625,
+            "bottom": 920,
+            "width": 252,
+            "height": 908,
+            "visible": true
+          },
+          "main": {
+            "left": 10,
+            "top": 82,
+            "right": 420,
+            "bottom": 1012.234375,
+            "width": 410,
+            "height": 930.234375,
+            "visible": true
+          },
+          "#robot": {
+            "left": 370,
+            "top": 872,
+            "right": 418,
+            "bottom": 920,
+            "width": 48,
+            "height": 48,
+            "visible": true
+          },
+          "#setPanel": {
+            "left": 0,
+            "top": 0,
+            "right": 0,
+            "bottom": 0,
+            "width": 0,
+            "height": 0,
+            "visible": false
+          },
+          "#aiFull": {
+            "left": 0,
+            "top": 0,
+            "right": 0,
+            "bottom": 0,
+            "width": 0,
+            "height": 0,
+            "visible": false
+          },
+          "#modalMask": null,
+          "#welcomeMask": null
+        },
+        "motion": {
+          "page": {
+            "animationName": "none",
+            "animationDuration": "0s",
+            "transitionDuration": "1e-05s",
+            "opacity": "1",
+            "visibility": "visible"
+          },
+          "robot": {
+            "animationName": "none",
+            "animationDuration": "0s",
+            "transitionDuration": "1e-05s",
+            "opacity": "1",
+            "visibility": "visible"
+          },
+          "pseudo": "none"
+        },
+        "overflow": {
+          "scrollWidth": 430,
+          "clientWidth": 430,
+          "horizontal": false
+        },
+        "focusables": 62,
+        "visibleText": "每日计划安排任务、专注完成，再留一点时间复盘。‹8月3日 周一今天›⌄完成率 33%已完成 2待完成 4共 6待办清单 6 项整理今天的采购清单汇总各品类需求，核对库存后列出采购明细高优先级工作09:00–10:00跟进供应商交期确认 A 供应商下周交货时间，同步给仓库高优先级工作10:30–11:30审核供应商报价对"
+      },
+      "consoleErrors": [
+        "Failed to load resource: net::ERR_CONNECTION_REFUSED"
+      ],
+      "pageErrors": [],
+      "requestFailures": [
+        {
+          "url": "http://127.0.0.1:3000/v1/credentials",
+          "error": "net::ERR_CONNECTION_REFUSED"
+        }
+      ],
+      "assetResponses": [
+        {
+          "url": "http://127.0.0.1:4176/frontend/assets/images/avatar.webp",
+          "status": 200
+        },
+        {
+          "url": "http://127.0.0.1:4176/frontend/assets/images/checklist.webp",
+          "status": 200
+        }
+      ]
+    },
+    "zoom-200": {
+      "state": {
+        "viewport": {
+          "width": 430,
+          "height": 932,
+          "devicePixelRatio": 1
+        },
+        "domNodes": 412,
+        "images": [
+          {
+            "src": "http://127.0.0.1:4176/frontend/assets/images/avatar.webp",
+            "complete": true,
+            "naturalWidth": 512,
+            "naturalHeight": 512,
+            "width": 104,
+            "height": 104,
+            "alt": "小羊咩咩头像",
+            "loading": "auto"
+          },
+          {
+            "src": "http://127.0.0.1:4176/frontend/assets/images/avatar.webp",
+            "complete": true,
+            "naturalWidth": 512,
+            "naturalHeight": 512,
+            "width": 80,
+            "height": 80,
+            "alt": "打开小羊咩咩助手",
+            "loading": "auto"
+          },
+          {
+            "src": "http://127.0.0.1:4176/frontend/assets/images/avatar.webp",
+            "complete": true,
+            "naturalWidth": 512,
+            "naturalHeight": 512,
+            "width": 0,
+            "height": 0,
+            "alt": "小羊咩咩助手",
+            "loading": "auto"
+          }
+        ],
+        "geometry": {
+          ".sidebar": {
+            "left": -570.719970703125,
+            "top": 24,
+            "right": -66.719970703125,
+            "bottom": 908,
+            "width": 504,
+            "height": 884,
+            "visible": true
+          },
+          "main": {
+            "left": 20,
+            "top": 164,
+            "right": 410,
+            "bottom": 2127.15625,
+            "width": 390,
+            "height": 1963.15625,
+            "visible": true
+          },
+          "#robot": {
+            "left": 310,
+            "top": 800.050537109375,
+            "right": 406,
+            "bottom": 896.050537109375,
+            "width": 96,
+            "height": 96,
+            "visible": true
+          },
+          "#setPanel": {
+            "left": 0,
+            "top": 0,
+            "right": 0,
+            "bottom": 0,
+            "width": 0,
+            "height": 0,
+            "visible": false
+          },
+          "#aiFull": {
+            "left": 0,
+            "top": 0,
+            "right": 0,
+            "bottom": 0,
+            "width": 0,
+            "height": 0,
+            "visible": false
+          },
+          "#modalMask": null,
+          "#welcomeMask": null
+        },
+        "motion": {
+          "page": {
+            "animationName": "fadeIn",
+            "animationDuration": "0.3s",
+            "transitionDuration": "0s",
+            "opacity": "1",
+            "visibility": "visible"
+          },
+          "robot": {
+            "animationName": "float",
+            "animationDuration": "5s",
+            "transitionDuration": "0.2s",
+            "opacity": "1",
+            "visibility": "visible"
+          },
+          "pseudo": "none"
+        },
+        "overflow": {
+          "scrollWidth": 430,
+          "clientWidth": 430,
+          "horizontal": false
+        },
+        "focusables": 62,
+        "visibleText": "每日计划安排任务、专注完成，再留一点时间复盘。‹8月3日 周一今天›⌄完成率 33%已完成 2待完成 4共 6待办清单 6 项整理今天的采购清单汇总各品类需求，核对库存后列出采购明细高优先级工作09:00–10:00跟进供应商交期确认 A 供应商下周交货时间，同步给仓库高优先级工作10:30–11:30审核供应商报价对"
+      },
+      "consoleErrors": [
+        "Failed to load resource: net::ERR_CONNECTION_REFUSED"
+      ],
+      "pageErrors": [],
+      "requestFailures": [
+        {
+          "url": "http://127.0.0.1:3000/v1/credentials",
+          "error": "net::ERR_CONNECTION_REFUSED"
+        }
+      ],
+      "assetResponses": [
+        {
+          "url": "http://127.0.0.1:4176/frontend/assets/images/avatar.webp",
+          "status": 200
+        },
+        {
+          "url": "http://127.0.0.1:4176/frontend/assets/images/checklist.webp",
+          "status": 200
+        }
+      ]
+    }
+  },
+  "assets": [
+    {
+      "path": "frontend/assets/images/avatar.webp",
+      "status": 200,
+      "bytes": 46712,
+      "format": "webp",
+      "mtime": "2026-08-01T17:12:26.281Z"
+    },
+    {
+      "path": "frontend/assets/images/checklist.webp",
+      "status": 200,
+      "bytes": 26612,
+      "format": "webp",
+      "mtime": "2026-08-01T17:12:26.284Z"
+    },
+    {
+      "path": "frontend/assets/images/news.webp",
+      "status": 200,
+      "bytes": 28878,
+      "format": "webp",
+      "mtime": "2026-08-01T17:12:26.285Z"
+    },
+    {
+      "path": "frontend/assets/images/books.webp",
+      "status": 200,
+      "bytes": 30538,
+      "format": "webp",
+      "mtime": "2026-08-01T17:12:26.286Z"
+    },
+    {
+      "path": "frontend/assets/images/ai.webp",
+      "status": 200,
+      "bytes": 29322,
+      "format": "webp",
+      "mtime": "2026-08-01T17:12:26.287Z"
+    }
+  ],
+  "screenshots": [
+    {
+      "mode": "normal",
+      "path": "D:\\Vanta-pro\\工作台\\work\\visual-acceptance\\closeout3-20260803-200000\\screenshots\\normal-daily.png",
+      "bytes": 135684
+    },
+    {
+      "mode": "reduced-motion",
+      "path": "D:\\Vanta-pro\\工作台\\work\\visual-acceptance\\closeout3-20260803-200000\\screenshots\\reduced-motion-daily.png",
+      "bytes": 126321
+    },
+    {
+      "mode": "zoom-200",
+      "path": "D:\\Vanta-pro\\工作台\\work\\visual-acceptance\\closeout3-20260803-200000\\screenshots\\zoom-200-daily.png",
+      "bytes": 161222
+    }
+  ],
+  "runtime": {
+    "asset404": 0,
+    "modeErrors": {
+      "normal": {
+        "consoleErrors": 1,
+        "pageErrors": 0,
+        "requestFailures": 1,
+        "horizontalOverflow": false
+      },
+      "reduced-motion": {
+        "consoleErrors": 1,
+        "pageErrors": 0,
+        "requestFailures": 1,
+        "horizontalOverflow": false
+      },
+      "zoom-200": {
+        "consoleErrors": 1,
+        "pageErrors": 0,
+        "requestFailures": 1,
+        "horizontalOverflow": false
+      }
+    }
+  }
+}

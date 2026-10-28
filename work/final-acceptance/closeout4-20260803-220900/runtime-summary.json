@@ -1,0 +1,31 @@
+{
+  "timestamp": "2026-08-03T22:09:00+08:00",
+  "runtimeRoot": "C:/Users/VIVI/AppData/Local/Temp/sheep-closeout4-runtime-23c3a7d7-3b24-40a2-8369-babe0e5aa99f",
+  "realProviderUsed": false,
+  "realApiKeyUsed": false,
+  "browserRestart": {"beforeClose": "跨浏览器重启", "afterRestart": "跨浏览器重启"},
+  "frontendServiceRestart": "跨浏览器重启",
+  "backendCredentialRestart": {"initialHasKey": true, "afterRestartHasKey": true, "keyTailOnly": "ONLY"},
+  "txtImport": {"status": "completed", "chapters": 1, "evidenceCount": 2},
+  "backendBookRestart": {"chapters": 1, "evidenceCount": 2, "allowedForLearning": true},
+  "knowledgePoint": {"created": true, "boundToExistingEvidence": true},
+  "practice": {"status": 200, "questionCount": 5, "distribution": {"comprehension": 2, "scenario": 2, "application": 1}},
+  "objectiveAnswer": {"status": 200, "score": 0, "isCorrect": false},
+  "subjectiveGrade": {"status": 200, "score": 8, "statusValue": "graded"},
+  "reviews": {"status": 200, "items": 1},
+  "inspiration": {"status": 200, "generatedDays": 1},
+  "monthlyReport": {"status": 200, "answerCount": 2, "inspirationDays": 1},
+  "malformedEpub": {"status": "failed", "failureCode": "EPUB_INVALID", "book": null},
+  "emptyTxt": {"status": "failed", "failureCode": "IMPORT_TEXT_TOO_SHORT", "book": null},
+  "badOrigin": 403,
+  "concurrentLearningConfigWrites": {"requests": 8, "allStatus": 201},
+  "formalProjectFakeKeyScan": {"needle": "CLOSEOUT4-FAKE-KEY-ONLY", "hits": 0},
+  "formalSqlite": {"sha256": "6dd2267bfec490ddab718be2e1630e61196f1097be04786d8eee20f28f0bc885", "wal": false, "shm": false},
+  "epubParserTests": {"passed": 3, "failed": 0},
+  "notCompleted": [
+    "真实 Provider 超时/取消矩阵未执行，符合禁止联网约束",
+    "SQLite、配置文件和导入目录不可写矩阵未执行，Windows 权限语义未被安全地独立模拟",
+    "导入处理中途强制进程中断恢复未执行",
+    "正常 EPUB HTTP 导入未单独执行；本地 EPUB 解析专项 3/3 已通过"
+  ]
+}

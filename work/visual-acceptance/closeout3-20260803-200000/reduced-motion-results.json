@@ -1,0 +1,16 @@
+{
+  "normal": {
+    "animation": "page fadeIn and robot float are active",
+    "navigation": "available",
+    "horizontalOverflow": false,
+    "screenshot": "screenshots/normal-daily.png"
+  },
+  "reducedMotion": {
+    "animationName": {"page": "none", "robot": "none", "pseudo": "none"},
+    "transitionDuration": "1e-05s",
+    "backgroundBlur": "covered by existing CSS reduction rules",
+    "navigation": "available",
+    "horizontalOverflow": false,
+    "screenshot": "screenshots/reduced-motion-daily.png"
+  }
+}

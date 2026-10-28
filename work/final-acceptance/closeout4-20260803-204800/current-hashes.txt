@@ -1,0 +1,4 @@
+6dd2267bfec490ddab718be2e1630e61196f1097be04786d8eee20f28f0bc885 *D:/Vanta-pro/工作台/prisma/workbench.sqlite
+2b6e949078e5220003155534480cbf0c5df37ef8d9574eb44284fb5607d1273f *D:/Vanta-pro/工作台/frontend/index.html
+b082ce5add8c041e21241ba356f844552be106248a39f01c9258b0c8a3ad3569 *D:/Vanta-pro/工作台/tests/ui-regression.mjs
+9b6edd47170cd6b5e7ae6c091844541ca700a5e45df591d4642f6ba71b5626b3 *D:/Vanta-pro/工作台/.workbench-assets/sync-entry.js

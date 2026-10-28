@@ -1,0 +1,11 @@
+{
+  "status":"passed_for_run",
+  "consoleErrors":[],
+  "pageErrors":[],
+  "requestFailures":[],
+  "unhandledPromises":[],
+  "horizontalOverflow":false,
+  "viewports":"nine established viewports",
+  "persistence":"retained true; corrupt JSON blocked true; mainHasKey false",
+  "source":"npm run test:ui"
+}

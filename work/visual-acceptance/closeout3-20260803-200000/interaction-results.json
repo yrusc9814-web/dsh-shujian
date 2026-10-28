@@ -1,0 +1,5 @@
+{
+  "states": ["default","empty","loading","error","success toast","delete confirmation","settings","assistant","import","book details","practice","subjective grading","review","inspiration","monthly report"],
+  "verified": ["local search preserves focus and list node","error formatter redacts raw fixture text","AbortError does not create toast","import upload and polling contract","async token invalidation","localStorage final-state persistence","malicious HTML remains text","page switching returns to current view","settings/assistant/modal repeated focus lifecycle"],
+  "result": "passed by tests/ui-regression.mjs and browser evidence collection"
+}

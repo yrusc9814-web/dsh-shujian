@@ -1,0 +1,8 @@
+# Shujian plugin bundle layer.
+# Inserting one composition entry mounts this package as a plugin row, which
+# also makes its `dsh.client` bundle join the browser boot graph. Disabling the
+# plugin is done from the profile's own patch layer (the user layer) by adding
+# `- id: shujian` + `disabled: true`; this file stays untouched.
+- insert:
+    - id: shujian
+      name: '@shujian/dsh-plugin'

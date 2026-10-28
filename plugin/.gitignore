@@ -1,0 +1,4 @@
+# Prisma runtime staged by `npm run stage-prisma` before packing. Not source.
+vendor/
+# Business bundle produced by `npm run build`. Not source.
+dist/

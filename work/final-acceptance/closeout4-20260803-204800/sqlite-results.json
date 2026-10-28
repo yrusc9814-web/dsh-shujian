@@ -1,0 +1,6 @@
+{
+  "status":"partial",
+  "verified":["database tests 4 passed","migration from empty temporary database","transaction rollback","foreign keys and uniqueness","temporary SQLite copy backup/restore","formal database hash unchanged"],
+  "not_independently_verified":["restart of a separately launched backend against an isolated database","concurrent write stress","all requested sidecar lifecycle permutations"],
+  "formalDatabase":{"path":"prisma/workbench.sqlite","sha256":"6dd2267bfec490ddab718be2e1630e61196f1097be04786d8eee20f28f0bc885","wal":"absent","shm":"absent"}
+}

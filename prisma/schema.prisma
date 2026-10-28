@@ -1,0 +1,953 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id                  String              @id @default(uuid())
+  externalKey         String              @unique @map("external_key")
+  displayName         String              @map("display_name")
+  createdAt           DateTime            @default(now()) @map("created_at")
+  updatedAt           DateTime            @updatedAt @map("updated_at")
+  learningProfile     LearningProfile?
+  learningPreferences LearningPreferences?
+  books               Book[]
+  learningSessions    LearningSession[]
+  answerAttempts      ObjectiveAnswerAttempt[]
+  gradingRecords      LearningGradingRecord[]
+  reviewItems         ReviewItem[]
+  answerRecords       LearningAnswerRecord[]
+  masteryRecords      KnowledgeMastery[]
+  learningDays        LearningDay[]
+  learningPaths       LearningPath[]
+  inspirationDays     DailyInspirationDay[]
+  inspirations        DailyInspiration[]
+  monthlyReports      MonthlyReport[]
+  legacyBooks         LegacyBook[]
+  legacyNotes         LegacyReadingNote[]
+  legacyQuotes        LegacyQuote[]
+  bookImports         BookImport[]
+  bookTrainingPools   BookTrainingPool[]
+  trainingRuns        TrainingRun[]
+  poolGradingRecords  PoolGradingRecord[]
+  poolAnswerRecords   PoolAnswerRecord[]
+
+  @@map("users")
+}
+
+model LearningProfile {
+  userId        String   @id @map("user_id")
+  goals         String   @default("[]")
+  level         String?
+  timezone      String   @default("Asia/Shanghai")
+  weeklyMinutes Int      @default(0) @map("weekly_minutes")
+  createdAt     DateTime @default(now()) @map("created_at")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("learning_profiles")
+}
+
+model LearningPreferences {
+  userId          String   @id @map("user_id")
+  language        String   @default("zh-CN")
+  reminderEnabled Boolean  @default(false) @map("reminder_enabled")
+  reminderTime    String?  @map("reminder_time")
+  contentTypes    String   @default("[]") @map("content_types")
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("learning_preferences")
+}
+
+model Book {
+  id              String        @id @default(uuid())
+  userId          String?       @map("user_id")
+  title           String
+  displayTitle    String?       @map("display_title")
+  categoryId      String        @default("other") @map("category_id")
+  normalizedTitle String        @map("normalized_title")
+  authors         String        @default("[]")
+  language        String        @default("zh-CN")
+  externalProvider String?      @map("external_provider")
+  externalWorkId  String?       @map("external_work_id")
+  externalVolumeId String?      @map("external_volume_id")
+  metadata        String        @default("{}")
+  createdAt       DateTime      @default(now()) @map("created_at")
+  updatedAt       DateTime      @updatedAt @map("updated_at")
+  user            User?         @relation(fields: [userId], references: [id], onDelete: SetNull)
+  editions        BookEdition[]
+  learningSessions LearningSession[]
+  learningQuestions LearningQuestion[]
+  knowledgePoints KnowledgePoint[]
+  inspirations DailyInspiration[]
+  reviewItems ReviewItem[]
+  answerRecords LearningAnswerRecord[]
+  learningPaths LearningPath[]
+  imports         BookImport[]
+  trainingPools   BookTrainingPool[]
+  poolQuestions   PoolQuestion[]
+  trainingRuns    TrainingRun[]
+  poolAnswerRecords PoolAnswerRecord[]
+
+  @@unique([userId, normalizedTitle])
+  @@index([normalizedTitle])
+  @@map("books")
+}
+
+model BookImport {
+  id                     String       @id @default(uuid())
+  userId                 String       @map("user_id")
+  originalFileName       String       @map("original_file_name")
+  fileType               String       @map("file_type")
+  fileSize               Int          @map("file_size")
+  fileHash               String       @map("file_hash")
+  normalizedContentHash  String?      @map("normalized_content_hash")
+  detectedEncoding       String?      @map("detected_encoding")
+  internalFilePath       String       @map("internal_file_path")
+  status                 String       @default("queued")
+  progress               Int          @default(0)
+  claimToken             String?      @map("claim_token")
+  claimedAt              DateTime?    @map("claimed_at")
+  heartbeatAt            DateTime?    @map("heartbeat_at")
+  attempt                Int          @default(0)
+  bookId                 String?      @map("book_id")
+  editionId              String?      @map("edition_id")
+  sourceId               String?      @map("source_id")
+  chapterCount           Int          @default(0) @map("chapter_count")
+  evidenceCount          Int          @default(0) @map("evidence_count")
+  characterCount         Int          @default(0) @map("character_count")
+  warningJson            String       @default("[]") @map("warning_json")
+  failureCode            String?      @map("failure_code")
+  failureMessage         String?      @map("failure_message")
+  coverPath              String?      @map("cover_path")
+  coverMime              String?      @map("cover_mime")
+  duplicateOfImportId    String?      @map("duplicate_of_import_id")
+  startedAt              DateTime?    @map("started_at")
+  completedAt            DateTime?    @map("completed_at")
+  createdAt              DateTime     @default(now()) @map("created_at")
+  updatedAt              DateTime     @updatedAt @map("updated_at")
+  user                   User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  book                   Book?        @relation(fields: [bookId], references: [id], onDelete: SetNull)
+  edition                BookEdition? @relation(fields: [editionId], references: [id], onDelete: SetNull)
+  source                 BookSource?  @relation(fields: [sourceId], references: [id], onDelete: SetNull)
+  duplicateOf            BookImport?  @relation("BookImportDuplicate", fields: [duplicateOfImportId], references: [id], onDelete: SetNull)
+  duplicates             BookImport[] @relation("BookImportDuplicate")
+
+  @@index([userId, createdAt])
+  @@index([userId, status])
+  @@index([userId, fileHash])
+  @@index([normalizedContentHash])
+  @@map("book_imports")
+}
+
+model BookEdition {
+  id              String        @id @default(uuid())
+  bookId          String        @map("book_id")
+  provider        String?
+  providerEditionId String?     @map("provider_edition_id")
+  isbn            String?
+  language        String        @default("zh-CN")
+  publisher       String?
+  publicationYear Int?          @map("publication_year")
+  format          String?
+  metadata        String        @default("{}")
+  createdAt       DateTime      @default(now()) @map("created_at")
+  updatedAt       DateTime      @updatedAt @map("updated_at")
+  book            Book          @relation(fields: [bookId], references: [id], onDelete: Cascade)
+  sources         BookSource[]
+  chapters        BookChapter[]
+  inspirations    DailyInspiration[]
+  imports         BookImport[]
+
+  @@unique([bookId, isbn, language, publisher])
+  @@map("book_editions")
+}
+
+model BookSource {
+  id                String              @id @default(uuid())
+  editionId         String              @map("edition_id")
+  type              String
+  url               String
+  provider          String
+  licenseStatus     String              @map("license_status")
+  accessStatus      String              @map("access_status")
+  grade             String              @default("C")
+  checkedAt         DateTime?           @map("checked_at")
+  cannotLearnReason String?             @map("cannot_learn_reason")
+  retrievalStatus  String                @default("not_attempted") @map("retrieval_status")
+  fetchedAt        DateTime?             @map("fetched_at")
+  contentHash      String?               @map("content_hash")
+  metadata          String              @default("{}")
+  edition           BookEdition         @relation(fields: [editionId], references: [id], onDelete: Cascade)
+  evidence          BookEvidenceChunk[]
+  imports           BookImport[]
+
+  @@unique([editionId, url])
+  @@map("book_sources")
+}
+
+model BookChapter {
+  id           String              @id @default(uuid())
+  editionId    String              @map("edition_id")
+  number       Int
+  orderIndex   Int?              @map("order_index")
+  title        String
+  locator      String?
+  availability String              @default("unknown")
+  edition      BookEdition         @relation(fields: [editionId], references: [id], onDelete: Cascade)
+  evidence     BookEvidenceChunk[]
+  learningQuestions LearningQuestion[]
+  inspirations DailyInspiration[]
+  reviewItems ReviewItem[]
+  answerRecords LearningAnswerRecord[]
+  poolQuestions   PoolQuestion[]
+  poolAnswerRecords PoolAnswerRecord[]
+
+  @@unique([editionId, number])
+  @@map("book_chapters")
+}
+
+model BookEvidenceChunk {
+  id                 String       @id @default(uuid())
+  sourceId           String       @map("source_id")
+  chapterId          String?      @map("chapter_id")
+  kind               String
+  locator            String?
+  content            String?
+  contentHash        String?      @map("content_hash")
+  paragraphStart     Int?         @map("paragraph_start")
+  paragraphEnd       Int?         @map("paragraph_end")
+  sequence           Int?
+  characterCount     Int?         @map("character_count")
+  provenance         String
+  allowedForLearning Boolean      @default(false) @map("allowed_for_learning")
+  fetchedAt          DateTime?    @map("fetched_at")
+  isActive           Boolean      @default(true) @map("is_active")
+  retiredAt          DateTime?    @map("retired_at")
+  createdAt          DateTime     @default(now()) @map("created_at")
+  updatedAt          DateTime     @updatedAt @map("updated_at")
+  source             BookSource   @relation(fields: [sourceId], references: [id], onDelete: Cascade)
+  chapter            BookChapter? @relation(fields: [chapterId], references: [id], onDelete: SetNull)
+  knowledgePoints    KnowledgePoint[]
+  learningQuestions  LearningQuestion[]
+  inspirations       DailyInspiration[]
+  reviewItems        ReviewItem[]
+  answerRecords      LearningAnswerRecord[]
+  masteryRecords     KnowledgeMastery[]
+  poolQuestions      PoolQuestion[]
+  poolAnswerRecords  PoolAnswerRecord[]
+
+  @@index([sourceId, contentHash])
+  @@index([sourceId, isActive])
+  @@index([chapterId, isActive, sequence])
+  @@map("book_evidence_chunks")
+}
+
+model KnowledgePoint {
+  id         String            @id @default(uuid())
+  bookId     String            @map("book_id")
+  evidenceId String            @map("evidence_id")
+
+  // 核心训练内容 (Phase B)
+  title      String
+  content    String            // 原有字段保留，用于简短描述
+  principle  String?           // 核心原则
+
+  // 识别与应用 (Phase B)
+  trigger    String?           // 什么情况下应该想到这个原则
+  signals    String?           // 现实识别信号 (JSON array)
+
+  // 行动指导 (Phase B)
+  wrongPatterns      String?   // 常见错误行为 (JSON array)
+  recommendedAction  String?   // 推荐行动
+  reasoning          String?   // 为什么应该这样做
+  boundaries         String?   // 边界/例外情况
+
+  // 元数据
+  difficulty         Int       @default(1)
+
+  // Evidence 追溯 (Phase B - 增强)
+  sourceChapterIds   String?   @map("source_chapter_ids") // JSON array
+  sourceChunkIds     String?   @map("source_chunk_ids")   // JSON array
+  sourceQuotes       String?   @map("source_quotes")      // JSON array of verified quotes
+
+  createdAt  DateTime          @default(now()) @map("created_at")
+  updatedAt  DateTime          @updatedAt @map("updated_at")
+
+  book       Book              @relation(fields: [bookId], references: [id], onDelete: Cascade)
+  evidence   BookEvidenceChunk @relation(fields: [evidenceId], references: [id], onDelete: Restrict)
+  learningQuestions LearningQuestion[]
+  reviewItems ReviewItem[]
+  masteryRecords KnowledgeMastery[]
+  poolQuestions PoolQuestion[]
+
+  @@index([bookId])
+  @@index([evidenceId])
+  @@map("knowledge_points")
+}
+
+model LearningSession {
+  id                  String             @id @default(uuid())
+  userId              String             @map("user_id")
+  bookId              String             @map("book_id")
+  localDate           String             @map("local_date")
+  timezone            String
+  topic               String
+  sourceGrades        String             @default("[]") @map("source_grades")
+  coveredChapterIds   String             @default("[]") @map("covered_chapter_ids")
+  questionCount       Int                @map("question_count")
+  newQuestionCount    Int                @default(0) @map("new_question_count")
+  reviewQuestionCount Int                @default(0) @map("review_question_count")
+  estimatedMinutes    Int                @default(0) @map("estimated_minutes")
+  status              String             @default("ready")
+  createdAt           DateTime           @default(now()) @map("created_at")
+  updatedAt           DateTime           @updatedAt @map("updated_at")
+  user                User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  book                Book               @relation(fields: [bookId], references: [id], onDelete: Cascade)
+  questions           LearningQuestion[]
+  reviewItems         ReviewItem[]
+  answerRecords       LearningAnswerRecord[]
+
+  @@unique([userId, bookId, localDate, questionCount])
+  @@index([userId, localDate])
+  @@index([bookId, localDate])
+  @@map("learning_sessions")
+}
+
+model LearningQuestion {
+  id                    String                   @id @default(uuid())
+  sessionId             String                   @map("session_id")
+  bookId                String                   @map("book_id")
+  chapterId             String                   @map("chapter_id")
+  evidenceId            String                   @map("evidence_id")
+  evidenceHash          String                   @map("evidence_hash")
+  sourceGrade           String                   @map("source_grade")
+  sequence              Int
+  type                  String
+  category              String
+
+  // Phase B: 场景化训练
+  scenario              String?                  // 现实场景描述
+  prompt                String
+  options               String                   @default("[]")
+  optionExplanations    String                   @default("{}") @map("option_explanations")
+  referenceAnswer       String                   @map("reference_answer")
+  explanation           String
+  commonMistake         String?                  @map("common_mistake") // Phase B: 常见错误解释
+
+  scoringRule           String                   @map("scoring_rule")
+  difficulty            String
+  isReview              Boolean                  @default(false) @map("is_review")
+  reviewItemId          String?                  @map("review_item_id")
+  knowledgePointId      String?                  @map("knowledge_point_id")
+
+  // Phase B: Evidence 追溯增强
+  sourceChunkIds        String?                  @map("source_chunk_ids")  // JSON array
+  sourceQuotes          String?                  @map("source_quotes")     // JSON array of verified quotes
+
+  createdAt             DateTime                 @default(now()) @map("created_at")
+  updatedAt             DateTime                 @updatedAt @map("updated_at")
+  session               LearningSession          @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  book                  Book                     @relation(fields: [bookId], references: [id], onDelete: Restrict)
+  chapter               BookChapter              @relation(fields: [chapterId], references: [id], onDelete: Restrict)
+  evidence              BookEvidenceChunk        @relation(fields: [evidenceId], references: [id], onDelete: Restrict)
+  knowledgePoint        KnowledgePoint?         @relation(fields: [knowledgePointId], references: [id], onDelete: SetNull)
+  reviewItem            ReviewItem?             @relation(fields: [reviewItemId], references: [id], onDelete: SetNull)
+  originalReviewItems   ReviewItem[]            @relation("OriginalQuestion")
+  attempts              ObjectiveAnswerAttempt[]
+  gradingRecords        LearningGradingRecord[]
+  answerRecords         LearningAnswerRecord[]
+
+  @@unique([sessionId, sequence])
+  @@index([bookId, chapterId])
+  @@index([evidenceId])
+  @@index([reviewItemId])
+  @@index([knowledgePointId])
+  @@map("learning_questions")
+}
+
+model LearningGradingRecord {
+  id                      String           @id @default(uuid())
+  userId                  String           @map("user_id")
+  questionId              String           @map("question_id")
+  answer                  String
+  score                   Int?
+  isCorrect               Boolean?         @map("is_correct")
+  status                  String           @default("graded")
+  rationale               String           @default("")
+  dimensionScores         String           @default("{}") @map("dimension_scores")
+  referenceAnswerSnapshot String           @map("reference_answer_snapshot")
+  rubricSnapshot          String           @default("") @map("rubric_snapshot")
+  evidenceIdSnapshot      String           @map("evidence_id_snapshot")
+  evidenceHashSnapshot    String           @map("evidence_hash_snapshot")
+  promptVersion           String           @default("objective-v1") @map("prompt_version")
+  modelName               String?          @map("model_name")
+  gradedAt                DateTime?        @map("graded_at")
+  createdAt               DateTime         @default(now()) @map("created_at")
+  updatedAt               DateTime         @updatedAt @map("updated_at")
+  user                    User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  question                LearningQuestion @relation(fields: [questionId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, questionId])
+  @@index([userId, status, gradedAt])
+  @@index([questionId])
+  @@map("learning_grading_records")
+}
+
+model ReviewItem {
+  id                    String            @id @default(uuid())
+  userId                String            @map("user_id")
+  originalQuestionId    String?           @map("original_question_id")
+  originalQuestionKey   String            @map("original_question_key")
+  questionSnapshot      String            @map("question_snapshot")
+  questionType          String            @map("question_type")
+  referenceAnswer       String            @map("reference_answer")
+  lastAnswer            String            @default("") @map("last_answer")
+  lastRationale         String            @default("") @map("last_rationale")
+  sessionId             String            @map("session_id")
+  bookId                String            @map("book_id")
+  chapterId             String            @map("chapter_id")
+  evidenceId            String            @map("evidence_id")
+  knowledgePointId      String?           @map("knowledge_point_id")
+  evidenceHash          String            @map("evidence_hash")
+  evidenceSnapshot      String            @map("evidence_snapshot")
+  firstWrongAt          DateTime          @map("first_wrong_at")
+  nextReviewDate        String            @map("next_review_date")
+  stage                 Int               @default(0)
+  consecutiveCorrect    Int               @default(0) @map("consecutive_correct")
+  reviewCount           Int               @default(0) @map("review_count")
+  lastResult            String            @default("wrong") @map("last_result")
+  lastReviewedAt        DateTime?         @map("last_reviewed_at")
+  masteryConfirmation   Boolean           @default(false) @map("mastery_confirmation")
+  status                String            @default("active")
+  pauseReason           String?           @map("pause_reason")
+  createdAt             DateTime          @default(now()) @map("created_at")
+  updatedAt             DateTime          @updatedAt @map("updated_at")
+  user                  User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  session               LearningSession   @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  book                  Book              @relation(fields: [bookId], references: [id], onDelete: Restrict)
+  chapter               BookChapter       @relation(fields: [chapterId], references: [id], onDelete: Restrict)
+  evidence              BookEvidenceChunk @relation(fields: [evidenceId], references: [id], onDelete: Restrict)
+  knowledgePoint        KnowledgePoint?  @relation(fields: [knowledgePointId], references: [id], onDelete: SetNull)
+  originalQuestion      LearningQuestion? @relation("OriginalQuestion", fields: [originalQuestionId], references: [id], onDelete: SetNull)
+  questions             LearningQuestion[]
+  answerRecords         LearningAnswerRecord[]
+  poolQuestionId        String?           @map("pool_question_id")
+  poolId                String?           @map("pool_id")
+  poolQuestion          PoolQuestion?     @relation(fields: [poolQuestionId], references: [id], onDelete: SetNull)
+  pool                  BookTrainingPool? @relation(fields: [poolId], references: [id], onDelete: SetNull)
+  poolAnswerRecords     PoolAnswerRecord[]
+
+  @@unique([userId, originalQuestionKey])
+  @@index([originalQuestionId])
+  @@index([userId, status, nextReviewDate])
+  @@index([bookId, chapterId, status])
+  @@index([evidenceId])
+  @@map("review_items")
+}
+
+model LearningAnswerRecord {
+  id                    String            @id @default(uuid())
+  userId                String            @map("user_id")
+  questionId            String            @map("question_id")
+  sessionId             String            @map("session_id")
+  reviewItemId          String?           @map("review_item_id")
+  bookId                String            @map("book_id")
+  chapterId             String            @map("chapter_id")
+  evidenceId            String            @map("evidence_id")
+  evidenceHash          String            @map("evidence_hash")
+  localDate             String            @map("local_date")
+  timezone              String
+  questionType          String            @map("question_type")
+  source                String
+  answer                String
+  score                 Int?
+  isCorrect             Boolean?         @map("is_correct")
+  status                String
+  isFinal               Boolean           @default(true) @map("is_final")
+  rationale             String            @default("")
+  dimensionScores       String            @default("{}") @map("dimension_scores")
+  answeredAt            DateTime          @default(now()) @map("answered_at")
+  user                  User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  question              LearningQuestion @relation(fields: [questionId], references: [id], onDelete: Cascade)
+  session               LearningSession  @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  reviewItem            ReviewItem?      @relation(fields: [reviewItemId], references: [id], onDelete: SetNull)
+  book                  Book              @relation(fields: [bookId], references: [id], onDelete: Restrict)
+  chapter               BookChapter       @relation(fields: [chapterId], references: [id], onDelete: Restrict)
+  evidence              BookEvidenceChunk @relation(fields: [evidenceId], references: [id], onDelete: Restrict)
+
+  @@unique([userId, questionId, localDate])
+  @@index([userId, localDate, source])
+  @@index([userId, bookId, chapterId])
+  @@index([reviewItemId])
+  @@map("learning_answer_records")
+}
+
+model KnowledgeMastery {
+  id                    String            @id @default(uuid())
+  userId                String            @map("user_id")
+  knowledgePointId      String            @map("knowledge_point_id")
+  bookId                String            @map("book_id")
+  chapterId             String            @map("chapter_id")
+  evidenceId            String            @map("evidence_id")
+  status                String            @default("unseen")
+
+  // 练习统计
+  appearanceCount       Int               @default(0) @map("appearance_count")
+  correctCount          Int               @default(0) @map("correct_count")
+  consecutiveCorrect    Int               @default(0) @map("consecutive_correct")
+  intervalReviewCount   Int               @default(0) @map("interval_review_count")
+
+  // 掌握度评分 (Phase B: 0-100)
+  masteryScore          Int               @default(0) @map("mastery_score")
+
+  // 历史记录
+  recentScores          String            @default("[]") @map("recent_scores")
+  recentResults         String            @default("[]") @map("recent_results")
+  dimensionScores       String            @default("{}") @map("dimension_scores")
+
+  // 复习调度 (Phase B)
+  lastAnsweredDate      String?           @map("last_answered_date")
+  lastPracticedAt       DateTime?         @map("last_practiced_at")  // Phase B: 精确时间
+  nextReviewAt          DateTime?         @map("next_review_at")     // Phase B: 下次复习时间
+
+  overdue               Boolean           @default(false)
+  updatedAt             DateTime          @updatedAt @map("updated_at")
+
+  user                  User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  knowledgePoint        KnowledgePoint   @relation(fields: [knowledgePointId], references: [id], onDelete: Restrict)
+  evidence              BookEvidenceChunk @relation(fields: [evidenceId], references: [id], onDelete: Restrict)
+
+  @@unique([userId, knowledgePointId])
+  @@index([userId, status])
+  @@index([userId, bookId, chapterId])
+  @@index([nextReviewAt])
+  @@map("knowledge_mastery")
+}
+
+model LearningDay {
+  id                    String   @id @default(uuid())
+  userId                String   @map("user_id")
+  localDate             String   @map("local_date")
+  timezone              String
+  practiceCount         Int      @default(0) @map("practice_count")
+  answerCount           Int      @default(0) @map("answer_count")
+  newAnswerCount        Int      @default(0) @map("new_answer_count")
+  reviewAnswerCount     Int      @default(0) @map("review_answer_count")
+  inspirationCount      Int      @default(0) @map("inspiration_count")
+  streakDays            Int      @default(0) @map("streak_days")
+  createdAt             DateTime @default(now()) @map("created_at")
+  updatedAt             DateTime @updatedAt @map("updated_at")
+  user                  User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, localDate])
+  @@index([userId, localDate])
+  @@map("learning_days")
+}
+
+model LearningPath {
+  id                    String   @id @default(uuid())
+  userId                String   @map("user_id")
+  bookId                String   @map("book_id")
+  chapterIds            String   @default("[]") @map("chapter_ids")
+  currentChapterId     String?  @map("current_chapter_id")
+  learnedChapterIds     String   @default("[]") @map("learned_chapter_ids")
+  createdAt             DateTime @default(now()) @map("created_at")
+  updatedAt             DateTime @updatedAt @map("updated_at")
+  user                  User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  book                  Book     @relation(fields: [bookId], references: [id], onDelete: Restrict)
+
+  @@unique([userId, bookId])
+  @@index([userId, updatedAt])
+  @@map("learning_paths")
+}
+model DailyInspirationDay {
+  id              String             @id @default(uuid())
+  userId          String             @map("user_id")
+  localDate       String             @map("local_date")
+  timezone        String
+  currentRevision Int                @default(0) @map("current_revision")
+  createdAt       DateTime           @default(now()) @map("created_at")
+  updatedAt       DateTime           @updatedAt @map("updated_at")
+  user            User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  revisions       DailyInspiration[]
+
+  @@unique([userId, localDate])
+  @@index([userId, localDate])
+  @@map("daily_inspiration_days")
+}
+
+model DailyInspiration {
+  id                 String              @id @default(uuid())
+  dayId              String              @map("day_id")
+  revision           Int
+  userId             String              @map("user_id")
+  bookId             String              @map("book_id")
+  editionId          String              @map("edition_id")
+  chapterId          String              @map("chapter_id")
+  evidenceId         String              @map("evidence_id")
+  evidenceHash       String              @map("evidence_hash")
+  sourceLanguage     String              @map("source_language")
+  originalText       String              @map("original_text")
+  translation        String?
+  insight            String
+  plainExplanation   String              @default("") @map("plain_explanation")
+  realWorldApplication String            @default("") @map("real_world_application")
+  reflectionQuestion String              @default("") @map("reflection_question")
+  modelName          String?             @map("model_name")
+  favorite           Boolean             @default(false)
+  reflection         String              @default("")
+  createdAt          DateTime            @default(now()) @map("created_at")
+  updatedAt          DateTime            @updatedAt @map("updated_at")
+  day               DailyInspirationDay @relation(fields: [dayId], references: [id], onDelete: Cascade)
+  user              User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  book              Book                @relation(fields: [bookId], references: [id], onDelete: Restrict)
+  edition           BookEdition         @relation(fields: [editionId], references: [id], onDelete: Restrict)
+  chapter           BookChapter         @relation(fields: [chapterId], references: [id], onDelete: Restrict)
+  evidence          BookEvidenceChunk   @relation(fields: [evidenceId], references: [id], onDelete: Restrict)
+
+  @@unique([dayId, revision])
+  @@unique([id, userId])
+  @@index([userId, createdAt])
+  @@index([evidenceId])
+  @@map("daily_inspirations")
+}
+
+model MonthlyReport {
+  id                    String   @id @default(uuid())
+  userId                String   @map("user_id")
+  month                 String
+  sourceSignature       String   @map("source_signature")
+  analysisStatus        String   @default("not_generated") @map("analysis_status")
+  analysis              String?  @map("analysis_json")
+  generatedAt           DateTime? @map("generated_at")
+  planDraft             String?  @map("plan_draft_json")
+  planConfirmedAt       DateTime? @map("plan_confirmed_at")
+  createdAt             DateTime @default(now()) @map("created_at")
+  updatedAt             DateTime @updatedAt @map("updated_at")
+  user                  User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, month])
+  @@index([userId, month])
+  @@map("monthly_reports")
+}
+
+model LegacyBook {
+  id                    String              @id @default(uuid())
+  userId                String              @map("user_id")
+  legacyId              String              @map("legacy_id")
+  title                 String
+  author                String              @default("")
+  totalPages            Int                 @default(0) @map("total_pages")
+  readPages             Int                 @default(0) @map("read_pages")
+  status                String              @default("unknown")
+  startDate             String?             @map("start_date")
+  planEnd               String?             @map("plan_end")
+  rating                Int                 @default(0)
+  importedAt            DateTime            @default(now()) @map("imported_at")
+  updatedAt             DateTime            @updatedAt @map("updated_at")
+  user                  User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  notes                 LegacyReadingNote[]
+  quotes                LegacyQuote[]
+
+  @@unique([userId, legacyId])
+  @@index([userId, status])
+  @@map("legacy_books")
+}
+
+model LegacyReadingNote {
+  id                    String     @id @default(uuid())
+  userId                String     @map("user_id")
+  legacyId              String     @map("legacy_id")
+  legacyBookId          String?    @map("legacy_book_id")
+  title                 String
+  chapter               String     @default("")
+  content               String
+  thought               String     @default("")
+  tags                  String     @default("[]")
+  createdAt             DateTime   @default(now()) @map("created_at")
+  updatedAt             DateTime   @updatedAt @map("updated_at")
+  user                  User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  book                  LegacyBook? @relation(fields: [legacyBookId], references: [id], onDelete: SetNull)
+
+  @@unique([userId, legacyId])
+  @@index([userId, legacyBookId])
+  @@map("legacy_reading_notes")
+}
+
+model LegacyQuote {
+  id                    String     @id @default(uuid())
+  userId                String     @map("user_id")
+  legacyId              String     @map("legacy_id")
+  legacyBookId          String?    @map("legacy_book_id")
+  text                  String
+  chapter               String     @default("")
+  page                  String     @default("")
+  feeling               String     @default("")
+  createdAt             DateTime   @default(now()) @map("created_at")
+  updatedAt             DateTime   @updatedAt @map("updated_at")
+  user                  User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  book                  LegacyBook? @relation(fields: [legacyBookId], references: [id], onDelete: SetNull)
+
+  @@unique([userId, legacyId])
+  @@index([userId, legacyBookId])
+  @@map("legacy_quotes")
+}
+
+model ObjectiveAnswerAttempt {
+  id          String           @id @default(uuid())
+  userId      String           @map("user_id")
+  questionId  String           @map("question_id")
+  answer      String
+  isCorrect   Boolean          @map("is_correct")
+  answeredAt  DateTime         @default(now()) @map("answered_at")
+  user        User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  question    LearningQuestion @relation(fields: [questionId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, questionId])
+  @@index([userId, isCorrect, answeredAt])
+  @@map("objective_answer_attempts")
+}
+
+// ============ Phase D-2：训练池（V3 读书会）============
+
+// 每本书的训练池任务状态机（照抄 BookImport 模式：claim/heartbeat/attempt/recovery）。
+// status: queued | generating | ready | partial | failed
+model BookTrainingPool {
+  id           String            @id @default(uuid())
+  userId       String            @map("user_id")
+  bookId       String            @map("book_id")
+  status       String            @default("queued")
+  targetCount  Int               @default(30) @map("target_count")
+  readyCount   Int               @default(0) @map("ready_count")
+  claimToken   String?           @map("claim_token")
+  claimedAt    DateTime?         @map("claimed_at")
+  heartbeatAt  DateTime?         @map("heartbeat_at")
+  attempt      Int               @default(0)
+  lastError    String?           @map("last_error")
+  startedAt    DateTime?         @map("started_at")
+  completedAt  DateTime?         @map("completed_at")
+  createdAt    DateTime          @default(now()) @map("created_at")
+  updatedAt    DateTime          @updatedAt @map("updated_at")
+  user         User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  book         Book              @relation(fields: [bookId], references: [id], onDelete: Cascade)
+  questions    PoolQuestion[]
+  runs         TrainingRun[]
+  gradingRecords PoolGradingRecord[]
+  poolAnswerRecords PoolAnswerRecord[]
+  reviewItems  ReviewItem[]
+
+  @@index([userId, status])
+  @@index([userId, bookId])
+  @@index([bookId])
+  @@map("book_training_pools")
+}
+
+// 训练池题目：内容字段对齐 LearningQuestion 的内容部分 + 池关联。
+// 引文必须命中证据（evidence-verification 归一化逐字校验）后才会入库。
+model PoolQuestion {
+  id                 String             @id @default(uuid())
+  poolId             String             @map("pool_id")
+  bookId             String             @map("book_id")
+  chapterId          String?            @map("chapter_id")
+  evidenceId         String?            @map("evidence_id")
+  evidenceHash       String?            @map("evidence_hash")
+  sourceGrade        String?            @map("source_grade")
+  knowledgePointId   String?            @map("knowledge_point_id")
+  isReview           Boolean            @default(false) @map("is_review")
+  sequence           Int
+  type               String
+  category           String
+  scenario           String?
+  prompt             String
+  options            String             @default("[]")
+  optionExplanations String             @default("{}") @map("option_explanations")
+  referenceAnswer    String             @map("reference_answer")
+  explanation        String
+  commonMistake      String?            @map("common_mistake")
+  scoringRule        String             @map("scoring_rule")
+  difficulty         String
+  sourceChunkIds     String?            @map("source_chunk_ids")
+  sourceQuotes       String?            @map("source_quotes")
+  createdAt          DateTime           @default(now()) @map("created_at")
+  updatedAt          DateTime           @updatedAt @map("updated_at")
+  pool               BookTrainingPool   @relation(fields: [poolId], references: [id], onDelete: Cascade)
+  book               Book               @relation(fields: [bookId], references: [id], onDelete: Restrict)
+  chapter            BookChapter?       @relation(fields: [chapterId], references: [id], onDelete: SetNull)
+  evidence           BookEvidenceChunk? @relation(fields: [evidenceId], references: [id], onDelete: SetNull)
+  knowledgePoint     KnowledgePoint?    @relation(fields: [knowledgePointId], references: [id], onDelete: SetNull)
+  gradingRecords     PoolGradingRecord[]
+  answerRecords      PoolAnswerRecord[]
+  reviewItems        ReviewItem[]
+
+  @@unique([poolId, sequence])
+  @@index([bookId])
+  @@index([evidenceId])
+  @@index([knowledgePointId])
+  @@map("pool_questions")
+}
+
+// 一次训练运行：游标 + 跳过集合 + 题目快照（中断恢复锚点）。
+model TrainingRun {
+  id                      String            @id @default(uuid())
+  userId                  String            @map("user_id")
+  poolId                  String            @map("pool_id")
+  bookId                  String            @map("book_id")
+  status                  String            @default("active")
+  cursor                  Int               @default(0)
+  questionIdsJson         String            @default("[]") @map("question_ids_json")
+  skippedQuestionIdsJson  String            @default("[]") @map("skipped_question_ids_json")
+  startedAt               DateTime          @default(now()) @map("started_at")
+  completedAt             DateTime?         @map("completed_at")
+  createdAt               DateTime          @default(now()) @map("created_at")
+  updatedAt               DateTime          @updatedAt @map("updated_at")
+  user                    User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  pool                    BookTrainingPool  @relation(fields: [poolId], references: [id], onDelete: Cascade)
+  book                    Book              @relation(fields: [bookId], references: [id], onDelete: Restrict)
+
+  @@index([userId, status])
+  @@index([userId, bookId, status])
+  @@index([poolId])
+  @@map("training_runs")
+}
+
+// 池答题判分记录（镜像 LearningGradingRecord，userId+poolQuestionId 唯一）。
+model PoolGradingRecord {
+  id                      String             @id @default(uuid())
+  userId                  String             @map("user_id")
+  poolQuestionId          String             @map("pool_question_id")
+  poolId                  String             @map("pool_id")
+  answer                  String
+  score                   Int?
+  isCorrect               Boolean?           @map("is_correct")
+  status                  String             @default("graded")
+  rationale               String             @default("")
+  dimensionScores         String             @default("{}") @map("dimension_scores")
+  referenceAnswerSnapshot String             @map("reference_answer_snapshot")
+  rubricSnapshot          String             @default("") @map("rubric_snapshot")
+  evidenceIdSnapshot      String             @map("evidence_id_snapshot")
+  evidenceHashSnapshot    String             @map("evidence_hash_snapshot")
+  promptVersion           String             @default("objective-v1") @map("prompt_version")
+  modelName               String?            @map("model_name")
+  gradedAt                DateTime?          @map("graded_at")
+  createdAt               DateTime           @default(now()) @map("created_at")
+  updatedAt               DateTime           @updatedAt @map("updated_at")
+  user                    User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  poolQuestion            PoolQuestion       @relation(fields: [poolQuestionId], references: [id], onDelete: Cascade)
+  pool                    BookTrainingPool   @relation(fields: [poolId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, poolQuestionId])
+  @@index([userId, status, gradedAt])
+  @@index([poolQuestionId])
+  @@map("pool_grading_records")
+}
+
+// 池作答历史（镜像 LearningAnswerRecord）——池作答统一学习历史的载体。
+model PoolAnswerRecord {
+  id                 String              @id @default(uuid())
+  userId             String              @map("user_id")
+  poolQuestionId     String              @map("pool_question_id")
+  poolId             String              @map("pool_id")
+  reviewItemId       String?             @map("review_item_id")
+  bookId             String              @map("book_id")
+  chapterId          String?             @map("chapter_id")
+  evidenceId         String?             @map("evidence_id")
+  evidenceHash       String?             @map("evidence_hash")
+  knowledgePointId   String?             @map("knowledge_point_id")
+  localDate          String              @map("local_date")
+  timezone           String
+  questionType       String              @map("question_type")
+  source             String              @default("pool")
+  answer             String
+  score              Int?
+  isCorrect          Boolean?            @map("is_correct")
+  status             String
+  isFinal            Boolean             @default(true) @map("is_final")
+  rationale          String              @default("")
+  dimensionScores    String              @default("{}") @map("dimension_scores")
+  answeredAt         DateTime            @default(now()) @map("answered_at")
+  user               User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  poolQuestion       PoolQuestion        @relation(fields: [poolQuestionId], references: [id], onDelete: Cascade)
+  pool               BookTrainingPool    @relation(fields: [poolId], references: [id], onDelete: Cascade)
+  reviewItem         ReviewItem?         @relation(fields: [reviewItemId], references: [id], onDelete: SetNull)
+  book               Book                @relation(fields: [bookId], references: [id], onDelete: Restrict)
+  chapter            BookChapter?        @relation(fields: [chapterId], references: [id], onDelete: SetNull)
+  evidence           BookEvidenceChunk?  @relation(fields: [evidenceId], references: [id], onDelete: SetNull)
+
+  @@unique([userId, poolQuestionId, localDate])
+  @@index([userId, localDate, source])
+  @@index([userId, bookId])
+  @@index([poolQuestionId])
+  @@index([reviewItemId])
+  @@map("pool_answer_records")
+}
+
+// ---------------------------------------------------------------------------
+// B-1: Multi Provider Profile / Model Catalog / Device State (Phase B-1)
+// 约定：
+// - runtime 唯一默认来源 = AiProviderState(device).defaultProfileId
+// - legacyCredentialsProfileId 仅服务旧 /v1/credentials 兼容，runtime 不得读取
+// - defaultModel 允许 null draft；default Profile 必须非空（由 service 层保证）
+// - catalogStale 仅表示上次 refresh 失败；catalogFetchedAt==null 表示从未获取
+// - Model Catalog 只表达发现/availability，不得推断任何 capability
+// ---------------------------------------------------------------------------
+
+model AiProviderProfile {
+  id               String    @id @default(uuid())
+  name             String
+  normalizedName   String    @unique @map("normalized_name")
+  apiUrl           String    @map("api_url")
+  apiType          String    @map("api_type")
+  credentialRef    String    @unique @map("credential_ref")
+  defaultModel     String?   @map("default_model")
+  enabled          Boolean   @default(true)
+  catalogFetchedAt DateTime? @map("catalog_fetched_at")
+  catalogStale     Boolean   @default(false) @map("catalog_stale")
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @updatedAt @map("updated_at")
+  models           AiProviderModel[]
+  stateAsDefault   AiProviderState?   @relation("AiProviderStateDefaultProfile")
+  stateAsLegacy    AiProviderState?   @relation("AiProviderStateLegacyCredentialsProfile")
+
+  @@map("ai_provider_profiles")
+}
+
+model AiProviderModel {
+  profileId   String   @map("profile_id")
+  modelId     String   @map("model_id")
+  position    Int
+  available   Boolean  @default(true)
+  /// Provider `/models` 声明的图片输入能力（null = 未声明 → fail-closed，绝不当作支持）。
+  supportsImageInput Boolean? @map("supports_image_input")
+  /// Provider 声明的 reasoning 档位（JSON 数组字符串，如 ["low","medium","high"]；null = 未声明）。
+  reasoningEfforts   String?  @map("reasoning_efforts")
+  /// Provider 是否声明支持推理（如 Step 的 enable_reason）；null = 未声明。
+  supportsReasoning  Boolean? @map("supports_reasoning")
+  /// Provider 声明的最大输入 token（null = 未声明）。
+  maxInputTokens     Int?     @map("max_input_tokens")
+  firstSeenAt DateTime @map("first_seen_at")
+  lastSeenAt  DateTime @map("last_seen_at")
+  profile     AiProviderProfile @relation(fields: [profileId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@id([profileId, modelId])
+  @@index([modelId])
+  @@map("ai_provider_models")
+}
+
+model AiProviderState {
+  id                         String   @id @default("device")
+  defaultProfileId           String?  @unique @map("default_profile_id")
+  legacyCredentialsProfileId String?  @unique @map("legacy_credentials_profile_id")
+  createdAt                  DateTime @default(now()) @map("created_at")
+  updatedAt                  DateTime @updatedAt @map("updated_at")
+  defaultProfile             AiProviderProfile? @relation("AiProviderStateDefaultProfile", fields: [defaultProfileId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  legacyCredentialsProfile   AiProviderProfile? @relation("AiProviderStateLegacyCredentialsProfile", fields: [legacyCredentialsProfileId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+
+  @@map("ai_provider_state")
+}

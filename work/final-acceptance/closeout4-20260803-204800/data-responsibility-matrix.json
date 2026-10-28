@@ -1,0 +1,7 @@
+[
+  {"category":"浏览器工作台数据","location":"浏览器 localStorage: sheep_workbench_data；旧 API Key 兼容键 sheep_wb_ai_key 仅迁移过渡","owner":"frontend/index.html","ordinaryBackup":"包含浏览器业务数据，不含 API Key","clear":"仅清空当前浏览器栏目或浏览器工作台数据","delete":"不影响 SQLite、原始附件、后端配置"},
+  {"category":"API 配置","location":"由 CREDENTIAL_FILE_PATH 指向的本机 ai-config.json（默认 APPDATA/SheepWorkbench）","owner":"backend CredentialStore 与 credential routes","ordinaryBackup":"不包含","clear":"不受浏览器清空影响","delete":"DELETE /v1/credentials/key 只删除 Key，保留 URL、模型、enabled"},
+  {"category":"SQLite 读书会正式数据","location":"prisma/workbench.sqlite；迁移位于 prisma/migrations","owner":"backend Prisma modules","ordinaryBackup":"不包含","clear":"不受浏览器清空影响","delete":"仅影响当前已有的导入记录删除契约，不提供全库删除"},
+  {"category":"原始上传附件与导入副本","location":"IMPORT_STORAGE_DIR，含 temp、originals、covers","owner":"BookImportService/storage","ordinaryBackup":"不包含","clear":"不受浏览器清空影响","delete":"仅按当前导入删除行为处理，已完成导入不可删除"},
+  {"category":"验收证据与历史备份","location":"work/final-acceptance、work/visual-acceptance、C:/Users/VIVI/.claude/rollback","owner":"验收流程","ordinaryBackup":"不包含","clear":"不受应用清空影响","delete":"本段未删除或覆盖"}
+]

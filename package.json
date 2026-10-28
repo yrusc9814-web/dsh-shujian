@@ -1,0 +1,46 @@
+{
+  "name": "shujian",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20.18.1"
+  },
+  "scripts": {
+    "dev": "tsx watch backend/src/server.ts",
+    "dev:frontend": "node scripts/serve-frontend.mjs",
+    "build": "tsc",
+    "start": "node dist/backend/src/server.js",
+    "typecheck": "tsc --noEmit && npm --prefix plugin run typecheck",
+    "prisma:validate": "prisma validate",
+    "prisma:generate": "prisma generate",
+    "db:migrate": "prisma migrate deploy",
+    "check:acceptance-readiness": "tsx scripts/acceptance-readiness.ts",
+    "test:unit": "vitest run --no-file-parallelism --maxWorkers=1",
+    "test:db": "vitest run tests/backend-db.test.ts --no-file-parallelism --maxWorkers=1",
+    "test:ui": "node tests/ui-regression.mjs",
+    "test:books:live": "set LIVE_BOOK_PROVIDER_TESTS=1&& vitest run tests/books-live.test.ts"
+  },
+  "dependencies": {
+    "@earendil-works/pi-ai": "0.84.4",
+    "@fastify/cors": "^10.0.2",
+    "@fastify/multipart": "^10.1.0",
+    "@prisma/client": "^6.16.0",
+    "dotenv": "^17.2.1",
+    "fastify": "^5.4.0",
+    "htmlparser2": "^12.0.0",
+    "yauzl": "^3.4.0",
+    "zod": "^4.0.17"
+  },
+  "devDependencies": {
+    "@deepseek-ai/schemastery": "3.18.4",
+    "@types/node": "^24.0.0",
+    "@types/yauzl": "^3.4.0",
+    "fastify-plugin": "^5.0.1",
+    "playwright": "^1.62.0",
+    "prisma": "^6.16.0",
+    "tsx": "^4.20.3",
+    "typescript": "^5.9.2",
+    "vitest": "^3.2.4",
+    "yazl": "^3.3.1"
+  }
+}
