@@ -1,8 +1,11 @@
-import type { LearningAiClient, StructuredAiRequest } from './ai-client.js';
+import type { LearningAiClient, LearningAiClientSeam, StructuredAiRequest } from './ai-client.js';
 import { createLearningAiClient, LearningAiError } from './ai-client.js';
 import { callAi } from './ai-http-client.js';
 import { LearningRequestError } from './errors.js';
 import type { ResolvedAiConfig } from './schema.js';
+import type { ProfileRuntimeResolver } from '../ai-assistant/pi-adapter/types.js';
+import type { CredentialStore } from '../credentials/store.js';
+import { createLegacyLearningRuntimeResolver, resolveLearningAiConfig } from './training-pool/ai-config.js';
 import { randomUUID } from 'node:crypto';
 
 /**
@@ -72,5 +75,26 @@ export function createStandaloneLearningAiClientResolver(
   return async (temporary) => {
     const config = await resolveConfig(temporary);
     return config ? createStandaloneLearningAiClient(config) : null;
+  };
+}
+
+/**
+ * The standalone route seam: build the two AI client resolvers the shared
+ * learning routes call, from this composition's credential/profile runtime.
+ * A host that owns its own model transport (DSH) supplies its own seam instead,
+ * which is why the shared routes no longer construct one themselves.
+ */
+export function createStandaloneLearningAiSeam(credentials: CredentialStore, runtimeResolver?: ProfileRuntimeResolver): LearningAiClientSeam {
+  const profileRuntime = runtimeResolver ?? createLegacyLearningRuntimeResolver(credentials);
+  return {
+    resolveTemporary: async (temporary) => {
+      const snapshot = await profileRuntime.resolveRuntimeSnapshot();
+      if (!snapshot) throw new LearningRequestError('尚未配置 AI：请在设置中指定默认 Provider Profile、模型与 API Key 后重试。', 502);
+      return createStandaloneLearningAiClient({ url: temporary.url, model: temporary.model, apiKey: snapshot.apiKey, protocol: temporary.protocol ?? snapshot.apiType });
+    },
+    resolveRuntime: async () => {
+      const config = await resolveLearningAiConfig(profileRuntime);
+      return config ? createStandaloneLearningAiClient(config) : null;
+    },
   };
 }

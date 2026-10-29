@@ -293,6 +293,10 @@ img{display:block}
 .set-content{flex:1 1 auto;min-width:0;overflow-y:auto;padding:.85rem 1.05rem 1rem}
 .set-tab[data-set-panel="ai"]{height:100%}
 .set-foot{flex:0 0 auto;display:flex;justify-content:flex-end;align-items:center;gap:.5rem;padding:.6rem 1.1rem;border-top:1px solid rgba(149,174,214,.22);background:rgba(248,250,254,.92)}
+/* DSH：设置只剩「昵称 / 模型」两项，收成紧凑对话框，不再占满工作区 */
+.set-panel.is-dsh-compact{width:min(600px,calc(100vw - 32px));height:auto;max-height:min(600px,calc(100dvh - 64px))}
+.set-panel.is-dsh-compact .set-nav{flex:0 0 112px}
+.set-panel.is-dsh-compact .set-content{min-height:280px;max-height:calc(100dvh - 250px)}
 .set-item{display:flex;align-items:center;justify-content:space-between;padding:var(--spacing-sm) var(--spacing-md);border-radius:var(--radius-md);background:rgba(255,255,255,.42);border:var(--card-border);margin-bottom:.5rem;cursor:pointer;transition:all .18s}
 .set-item:hover{background:rgba(255,255,255,.75);box-shadow:var(--sh-sm)}
 .set-item.no-click{cursor:default}
@@ -688,10 +692,25 @@ body{font-size:14px;line-height:1.55;letter-spacing:0}
         <div class="brand-sub">读书 · 练习 · 成长 ✨</div>
       </div>
     </div>
-    <div class="nav-title">阅读</div>
-    <button type="button" class="nav-item active" data-page="books">
+    <button type="button" class="nav-item active" data-page="books" data-section="today">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v3m0 12v3M3 12h3m12 0h3"/><circle cx="12" cy="12" r="4"/></svg>
+      <span>今日训练</span>
+    </button>
+    <button type="button" class="nav-item" data-page="books" data-section="shelf">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
-      <span>书见</span>
+      <span>我的书架</span>
+    </button>
+    <button type="button" class="nav-item" data-page="books" data-section="review">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/><path d="M12 8v4l3 2"/></svg>
+      <span>温故知新</span>
+    </button>
+    <button type="button" class="nav-item" data-page="books" data-section="inspiration">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M19 16l.9 2.1L22 19l-2.1.9L19 22l-.9-2.1L16 19l2.1-.9z"/></svg>
+      <span>每日灵感</span>
+    </button>
+    <button type="button" class="nav-item" data-page="books" data-section="growth">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>
+      <span>成长数据</span>
     </button>
   </aside>
 
@@ -801,6 +820,8 @@ function normalizeBookTab(tab){return bookTabGroup(tab).tabs.includes(tab)?tab:'
 let DB=JSON.parse(JSON.stringify(DEFAULT_DATA));
 let saveTimer=null;
 let page='books';
+/* 侧栏「温故知新」下的四个栏目：today / shelf / growth / inspiration */
+let v3Section='today';
 let noteQ='';
 let editingId=null;
 
@@ -1341,7 +1362,8 @@ function vBooks(){
   if(v3TrainingMode)return v3TrainingHtml();
   if(v3ReviewMode)return v3ReviewHtml();
   const requestedBookTab=normalizeBookTab(DB.settings.bookTab);
-  const activeBookTab=requestedBookTab;
+  const REVIEW_TABS=['practice','reviews','notes','quotes'];
+  const activeBookTab=v3Section==='inspiration'?'inspiration':(v3Section==='review'?(REVIEW_TABS.indexOf(requestedBookTab)>=0?requestedBookTab:'practice'):requestedBookTab);
   const activeBookGroup=bookTabGroup(activeBookTab);
   const bookTabButton=function(tab,label){
     const active=activeBookTab===tab;
@@ -1354,38 +1376,39 @@ function vBooks(){
   const reading=DB.books.filter(b=>b.status==='reading');
   const finished=DB.books.filter(b=>b.status==='finished');
   const cur=reading[0]||null;
+  const showToday=v3Section==='today',showShelf=v3Section==='shelf',showGrowth=v3Section==='growth',showInspiration=v3Section==='inspiration',showReview=v3Section==='review';
   return `
   <div class="page">
-    <h1 class="p-title">书见</h1>
-    <div class="p-sub">今日训练、我的书架和成长数据，都在这里</div>
-    ${dshAiNoticeHtml()}
 
     <!-- 区1 今日训练 -->
-    <section class="glass glass-2 v3-zone" id="v3TodayZone" aria-label="今日训练">
+    ${showToday?`<section class="glass glass-2 v3-zone" id="v3TodayZone" aria-label="今日训练">
       <div class="v3-zone-head">
         <div class="sec-t" style="margin:0">今日训练</div>
         <div style="display:flex;gap:.5rem;align-items:center;flex-wrap:wrap"><button class="btn btn-s btn-sm" id="v3TodayRefresh" type="button">刷新</button>${practiceBooks.length?'<button class="btn btn-s btn-sm" id="bookImportShortcut" type="button">每日练习（经典）</button>':'<button class="btn btn-s btn-sm" id="bookImportShortcut" type="button">导入第一本书</button>'}</div>
       </div>
       <div id="v3TodayCard">${v3TodayHtml()}</div>
-    </section>
+    </section>`:''}
 
     <!-- 区2 我的书架 -->
-    <section class="glass glass-2 v3-zone" id="v3BooksZone" aria-label="我的书架">
+    ${showShelf?`<section class="glass glass-2 v3-zone" id="v3BooksZone" aria-label="我的书架">
       <div class="v3-zone-head">
         <div class="sec-t" style="margin:0">我的书架${practiceBooks.length?' <span class="sub">'+practiceBooks.length+' 本</span>':''}</div>
         <button class="btn btn-s btn-sm" id="v3BooksImportEntry" type="button">＋ 导入书籍</button>
       </div>
       <div id="v3BooksGrid">${v3BooksGridHtml()}</div>
-    </section>
+    </section>`:''}
 
-    <!-- 区3 成长数据 -->
-    <section class="glass glass-2 v3-zone" id="v3GrowthZone" aria-label="成长数据">
-      <div class="v3-zone-head"><div class="sec-t" style="margin:0">成长数据</div></div>
+    <!-- 区3 成长数据 / 每日灵感 / 温故知新 -->
+    ${(showGrowth||showInspiration||showReview)?`<section class="glass glass-2 v3-zone" id="v3GrowthZone" aria-label="${showInspiration?'每日灵感':(showReview?'温故知新':'成长数据')}">
+      ${showReview?`<div class="v3-zone-head"><div class="sec-t" style="margin:0">温故知新</div></div>`:''}
+      ${showGrowth?`<div class="v3-zone-head"><div class="sec-t" style="margin:0">成长数据</div></div>
       <div id="v3GrowthData">${v3GrowthDataHtml()}</div>
       <nav class="v3-growth-nav" id="v3GrowthNav" aria-label="成长记录功能入口">${v3GrowthNavHtml()}</nav>
-      <div id="v3GrowthMore">${v3GrowthMoreHtml(notes.length)}</div>
+      <div id="v3GrowthMore">${v3GrowthMoreHtml(notes.length)}</div>`:''}
       <div class="v3-classic">
-        <div class="book-tabs hidden" id="bookTabs" role="tablist" aria-label="书见功能导航"><section class="book-tab-group ${activeBookGroup.id==='classic'?'is-active':''}" data-group="classic"><div class="book-tab-list">${activeBookGroup.tabs.map(t=>bookTabButton(t,(({practice:'每日练习',inspiration:'每日灵感',reviews:'错题复习',mastery:'掌握情况',history:'学习历史',report:'月度报告',notes:'读书笔记',quotes:'金句'})[t]||t))).join('')}</div></section></div>
+        ${showReview
+          ?`<div class="book-tabs" id="bookTabs" role="tablist" aria-label="温故知新导航"><section class="book-tab-group is-active" data-group="classic"><div class="book-tab-list">${REVIEW_TABS.map(t=>bookTabButton(t,({practice:'每日练习',reviews:'错题复习',notes:'读书笔记',quotes:'金句'})[t])).join('')}</div></section></div>`
+          :`<div class="book-tabs hidden" id="bookTabs" role="tablist" aria-label="书见功能导航"><section class="book-tab-group ${activeBookGroup.id==='classic'?'is-active':''}" data-group="classic"><div class="book-tab-list">${activeBookGroup.tabs.map(t=>bookTabButton(t,(({practice:'每日练习',inspiration:'每日灵感',reviews:'错题复习',mastery:'掌握情况',history:'学习历史',report:'月度报告',notes:'读书笔记',quotes:'金句'})[t]||t))).join('')}</div></section></div>`}
 
     <div class="tab-pane hidden" id="book-pane-import" data-pane="import" role="tabpanel" aria-labelledby="book-tab-import"><div id="localImportPanel" class="hidden"></div></div>
 
@@ -1547,7 +1570,7 @@ function vBooks(){
       </div>
     </div>
       </div>
-    </section>
+    </section>`:''}
   </div>`;
 }
 
@@ -1604,11 +1627,111 @@ function bindDshAiNotice(){
   };
 }
 function practiceApiBase(){if(isDshMode())return window.location.origin;return (window.PRACTICE_API_BASE||localStorage.getItem('sheep_practice_api_base')||'http://127.0.0.1:3310').replace(/\/$/,'')}
+
+/* ===== DSH 模式：书见专用模型 =====
+   只从 DSH 已配置的模型目录里选一条路由给书见用；不配置地址、不配置密钥。
+   留空即跟随 DSH 默认模型。 */
+let dshModelCatalog=null;
+async function dshAiPost(path,payload){return requestJson(practiceApiBase(),path,{method:'POST',body:JSON.stringify(payload||{})},practiceRequestControllers)}
+function dshModelText(source,selection){
+  if(!selection)return '书见还没有可用模型：请在下面选一个，或在 DSH 里设置默认模型。';
+  const where=source==='book'?'书见专用':'跟随 DSH 默认';
+  return '当前：'+selection.provider+' / '+selection.model+(selection.reasoningEffort?' · '+selection.reasoningEffort:'')+'（'+where+'）';
+}
+function dshModelFillProviders(){
+  const providerSel=$('#dshModelProvider');if(!providerSel||!dshModelCatalog)return;
+  const current=dshModelCatalog.selection;
+  providerSel.innerHTML=(dshModelCatalog.providers||[]).map(function(p){return '<option value="'+esc(p.id)+'">'+esc(p.name||p.id)+'</option>'}).join('');
+  if(current&&(dshModelCatalog.providers||[]).some(function(p){return p.id===current.provider}))providerSel.value=current.provider;
+  dshModelFillModels(current);
+}
+function dshModelFillModels(current){
+  const providerSel=$('#dshModelProvider'),modelSel=$('#dshModelName');
+  if(!providerSel||!modelSel||!dshModelCatalog)return;
+  const provider=(dshModelCatalog.providers||[]).find(function(p){return p.id===providerSel.value});
+  const models=(provider&&provider.models)||[];
+  modelSel.innerHTML=models.map(function(m){return '<option value="'+esc(m.id)+'">'+esc(m.name||m.id)+'</option>'}).join('');
+  if(current&&current.provider===providerSel.value&&models.some(function(m){return m.id===current.model}))modelSel.value=current.model;
+  void dshModelLoadEffort(current);
+}
+async function dshModelLoadEffort(current){
+  const providerSel=$('#dshModelProvider'),modelSel=$('#dshModelName'),effortSel=$('#dshModelEffort');
+  if(!providerSel||!modelSel||!effortSel)return;
+  let info=null;
+  try{info=await dshAiPost('/api/shujian/ai/selection',{op:'info',provider:providerSel.value,model:modelSel.value})}catch(error){info=null}
+  const efforts=(info&&info.reasoningEfforts)||[];
+  effortSel.innerHTML=efforts.length?efforts.map(function(e){return '<option value="'+esc(e.id)+'">'+esc(e.name||e.id)+'</option>'}).join(''):'<option value="">（该模型无推理档位）</option>';
+  const want=(current&&current.provider===providerSel.value&&current.model===modelSel.value&&current.reasoningEffort)||(info&&info.defaultEffort)||'';
+  if(want&&efforts.some(function(e){return e.id===want}))effortSel.value=want;
+}
+async function dshModelRender(){
+  const status=$('#dshModelStatus');
+  try{dshModelCatalog=await dshAiPost('/api/shujian/ai/models',{})}
+  catch(error){if(status)status.textContent='无法读取 DSH 模型目录：'+(error.message||'未知错误');return}
+  if(status)status.textContent=dshModelText(dshModelCatalog.selectionSource,dshModelCatalog.selection);
+  dshModelFillProviders();
+  const providers=dshModelCatalog.providers||[];
+  const totalModels=providers.reduce(function(n,p){return n+((p.models||[]).length)},0);
+  if(!totalModels&&status)status.textContent='DSH 当前没有返回可选的模型列表（'+providers.length+' 个服务）。把这个现象告诉维护者，可改用静态候选。';
+}
+function mountDshModelTab(){
+  if(!isDshMode())return;
+  const shellPanel=$('#setPanel');
+  if(shellPanel)shellPanel.classList.add('is-dsh-compact');
+  const nav=document.querySelector('#setPanel .set-nav'),content=$('#setContent');
+  if(!nav||!content||document.querySelector('#setPanel [data-set-tab="model"]'))return;
+  const navBtn=document.createElement('button');
+  navBtn.className='set-nav-item';navBtn.type='button';navBtn.setAttribute('data-set-tab','model');navBtn.textContent='模型';
+  // 设置弹窗的导航监听是启动时一次性绑定的，后追加的项必须自己绑。
+  navBtn.addEventListener('click',function(){activateSettingsTab('model')});
+  nav.appendChild(navBtn);
+  const section=document.createElement('section');
+  section.className='set-tab hidden';section.setAttribute('data-set-panel','model');section.id='setTabModel';
+  section.innerHTML=[
+    '<div class="set-field"><label class="set-l" for="dshModelProvider">模型服务</label><select class="f-input" id="dshModelProvider"></select></div>',
+    '<div class="set-field"><label class="set-l" for="dshModelName">模型</label><select class="f-input" id="dshModelName"></select></div>',
+    '<div class="set-field"><label class="set-l" for="dshModelEffort">推理强度</label><select class="f-input" id="dshModelEffort"></select><div class="set-d" id="dshModelStatus" role="status" aria-live="polite"></div></div>',
+    '<div style="display:flex;gap:.5rem;margin-top:.4rem"><button class="btn btn-p btn-sm" type="button" id="dshModelApply">应用到书见</button><button class="btn btn-s btn-sm" type="button" id="dshModelReset">跟随 DSH 默认模型</button></div>',
+    '<div class="set-d">这里只选择 DSH 已经配置好的模型；地址与密钥由 DSH 管理，书见不另存。推理强度越低通常越快。</div>'
+  ].join('');
+  content.appendChild(section);
+  $('#dshModelProvider').onchange=function(){dshModelFillModels(null)};
+  $('#dshModelName').onchange=function(){void dshModelLoadEffort(null)};
+  $('#dshModelApply').onclick=async function(){
+    const button=this;button.disabled=true;
+    try{
+      const result=await dshAiPost('/api/shujian/ai/selection',{op:'save',provider:$('#dshModelProvider').value,model:$('#dshModelName').value,reasoningEffort:$('#dshModelEffort').value});
+      $('#dshModelStatus').textContent=dshModelText(result.selectionSource,result.selection);
+      toast('书见的模型已更新','success');
+      void refreshDshAiStatus();
+    }catch(error){toast(error.message||'模型设置保存失败','error')}
+    finally{button.disabled=false}
+  };
+  $('#dshModelReset').onclick=async function(){
+    const button=this;button.disabled=true;
+    try{
+      const result=await dshAiPost('/api/shujian/ai/selection',{op:'reset'});
+      $('#dshModelStatus').textContent=dshModelText(result.selectionSource,result.selection);
+      toast('书见已改为跟随 DSH 默认模型','success');
+      void refreshDshAiStatus();
+    }catch(error){toast(error.message||'重置失败','error')}
+    finally{button.disabled=false}
+  };
+  void dshModelRender();
+}
 const DSH_API={
-  'GET /learning/practice-books':{method:'POST',path:'/api/shujian/books/list'},
   'GET /books/imports':{method:'POST',path:'/api/shujian/imports/list'},
   'POST /books/import':{method:'POST',path:'/api/shujian/imports/upload'}
 };
+/* 未单独映射的原接口统一走 dispatch 信封：method 与原路径（含 query）原样保留，
+   Host 端按原 Fastify 路由模板派发。不为每个接口维护第二张映射表。 */
+function dshDispatch(path,method,options){
+  const payload={method:method,path:String(path||'')};
+  if(options&&typeof options.body==='string'&&options.body){
+    try{payload.body=JSON.parse(options.body)}catch(e){payload.body=options.body}
+  }
+  return {method:'POST',path:'/api/shujian/dispatch',body:payload};
+}
 function dshApiTarget(path,options){
   const method=((options&&options.method)||'GET').toUpperCase();
   const clean=String(path||'').split('?')[0];
@@ -1626,7 +1749,7 @@ function dshApiTarget(path,options){
   if(clean==='/evidence'&&method==='GET'){const id=new URLSearchParams(String(path).split('?')[1]||'').get('id');return {method:'POST',path:'/api/shujian/evidence/get',body:{id:id||''}};}
   match=clean.match(/^\/evidence\/([^/]+)$/);
   if(match&&method==='GET')return {method:'POST',path:'/api/shujian/evidence/get',body:{id:decodeURIComponent(match[1])}};
-  return null;
+  return dshDispatch(path,method,options);
 }
 async function requestJson(base,path,options,controllers,timeoutMs){
   const controller=new AbortController();controllers.add(controller);const timer=setTimeout(function(){controller.abort()},Number(timeoutMs)>0?Number(timeoutMs):45000);
@@ -1866,8 +1989,8 @@ function v3BooksGridHtml(){
   return continueHtml+'<div class="v3-shelf-categories">'+categories+'</div>';
 }
 function v3GrowthNavHtml(){
-  const due=v3GrowthData.dueTotal||reviewDueTotal();
-  const entries=[['practice','每日练习','经典模式',''],['inspiration','每日灵感','',''],['reviews','错题复习','',due>0?String(due):''],['mastery','掌握情况','','']];
+  // 每日练习 / 每日灵感 / 错题复习 已有各自侧栏入口，这里只保留掌握情况，避免重复入口。
+  const entries=[['mastery','掌握情况','','']];
   const active=normalizeBookTab(DB.settings.bookTab);
   return entries.map(function(entry){const isActive=active===entry[0];return '<button type="button" class="v3-growth-tile'+(isActive?' on':'')+'" data-v3-growth="'+entry[0]+'" aria-pressed="'+String(isActive)+'"><span class="v3-growth-main"><span class="v3-growth-label">'+entry[1]+'</span>'+(entry[2]?'<span class="v3-growth-sub">'+entry[2]+'</span>':'')+'</span>'+(entry[3]?'<span class="v3-growth-count">'+entry[3]+'</span>':'')+'</button>';}).join('');
 }
@@ -2791,7 +2914,8 @@ function bindPageBase(){
       loadV3Home();
     }
     const bookTabs=$('#bookTabs');
-    $('#bookImportShortcut').onclick=function(){if(practiceBooks.length)switchBookTab('practice');else v3OpenImportModal();};
+    const bookImportShortcut=$('#bookImportShortcut');
+    if(bookImportShortcut)bookImportShortcut.onclick=function(){if(practiceBooks.length)switchBookTab('practice');else v3OpenImportModal();};
     // 错题数预取：进读书会页拉一次 /reviews/today，成功后只更新角标与快捷按钮文字；URL 拼法与 loadReviews 一致；失败静默
     if(!isDshMode()&&!reviewPrefetchDone){reviewPrefetchDone=true;practiceRequest('/reviews/today?userName='+encodeURIComponent(identityUserName())).then(function(result){if(page!=='books')return;reviewToday=result;updateReviewShortcuts()}).catch(function(){/* 静默：预取失败不打扰用户 */})}
     const bookAddBtn=$('#bookAdd');
@@ -2817,6 +2941,8 @@ function bindPageBase(){
     }
     const activateBookTab=function(tab){
       const next=normalizeBookTab(tab);
+      // 分栏目后，页签容器只在「成长数据 / 每日灵感」里渲染；从别的栏目切过来时先跳过去。
+      if(!bookTabs){DB.settings.bookTab=next;saveSoon();v3Section='growth';go('books');return;}
       const btn=bookTabs.querySelector('.tab-btn[data-tab="'+next+'"]');
       if(!btn)return;
       DB.settings.bookTab=next;
@@ -2858,10 +2984,10 @@ function bindPageBase(){
     const mybooksEntry=$('#mybooksImportEntry');if(mybooksEntry)mybooksEntry.onclick=function(){activateBookTab('import');};
     const reviewShortcut=$('#practiceReviewShortcut');if(reviewShortcut)reviewShortcut.onclick=function(){window.openV3ReviewPage&&window.openV3ReviewPage();};
     updateReviewShortcuts();
-    $('#noteAdd').onclick=()=>openNoteModal(null);
-    $('#noteQ').oninput=e=>{noteQ=e.target.value.toLowerCase();renderPage();const inp=$('#noteQ');inp.focus();inp.setSelectionRange(inp.value.length,inp.value.length)};
-    $('#quoteAdd').onclick=openQuoteModal;
-    $('#discSave').onclick=()=>{
+    const noteAddBtn=$('#noteAdd');if(noteAddBtn)noteAddBtn.onclick=()=>openNoteModal(null);
+    const noteQInput=$('#noteQ');if(noteQInput)noteQInput.oninput=e=>{noteQ=e.target.value.toLowerCase();renderPage();const inp=$('#noteQ');if(inp){inp.focus();inp.setSelectionRange(inp.value.length,inp.value.length)}};
+    const quoteAddBtn=$('#quoteAdd');if(quoteAddBtn)quoteAddBtn.onclick=openQuoteModal;
+    const discSaveBtn=$('#discSave');if(discSaveBtn)discSaveBtn.onclick=()=>{
       let d=DB.weeklySummaries.find(s=>s.type==='bookClub');
       if(!d){d={id:uid('bc'),type:'bookClub',createdAt:nowISO(),updatedAt:nowISO()};DB.weeklySummaries.push(d)}
       d.time=$('#dcTime').value.trim();d.topic=$('#dcTopic').value.trim();d.members=$('#dcMembers').value.trim();d.question=$('#dcQ').value.trim();d.log=$('#dcLog').value.trim();
@@ -3194,7 +3320,7 @@ const SENSITIVE_FIELD_RE=/^(?:aiKey|authorization|token|secret|api[_-]?key|acces
     });
   }
 
-  function updateNav(){document.querySelectorAll('.nav-item').forEach(function(item){const active=item.dataset.page===page;item.classList.toggle('active',active);if(active)item.setAttribute('aria-current','page');else item.removeAttribute('aria-current');});}
+  function updateNav(){document.querySelectorAll('.nav-item').forEach(function(item){const active=item.dataset.page===page&&(!item.dataset.section||item.dataset.section===v3Section);item.classList.toggle('active',active);if(active)item.setAttribute('aria-current','page');else item.removeAttribute('aria-current');});}
 
 ;
 ;
@@ -3612,6 +3738,14 @@ let activeSettingsTab='nickname'; // 设置弹窗当前左侧导航项
      profileId 定位必须等 AI Profiles 权威列表加载完成后再匹配：未命中（已删除 / dangling / 加载失败）
      只停留在 AI 服务页，绝不按名称猜、绝不报错。设置已打开时再次进入：不重置表单与快照，保护未保存修改。 */
   function openSettingsEnhanced(options){
+    // DSH 模式下模型由 DSH 自身管理：隐藏「AI 服务」导航，且不去请求不存在的 /v1/ai/*，
+    // 否则点开会直接报错。activateSettingsTab 本身会跳过 hidden 的导航项。
+    if(isDshMode()){
+      // 视觉隐藏必须用 style：.set-nav-item{display:block} 会覆盖 [hidden] 的 display:none。
+      const aiNav=document.querySelector('#setPanel .set-nav-item[data-set-tab="ai"]');
+      if(aiNav){aiNav.hidden=true;aiNav.style.display='none'}
+      void dshModelRender();
+    }
     const opts=(options&&typeof options==='object')?options:{};
     const targetTab=(typeof opts.tab==='string'&&opts.tab)?opts.tab:'nickname';
     rememberFocus();const panel=$('#setPanel'),mask=$('#settingsMask');
@@ -3625,7 +3759,7 @@ let activeSettingsTab='nickname'; // 设置弹窗当前左侧导航项
     }
     activateSettingsTab(targetTab);
     // AI 服务：页面打开自动读取（十九），列表与编辑区都来自权威后端状态；loadAiProfiles 返回在途加载 promise
-    const profilesSettled=loadAiProfiles();
+    const profilesSettled=isDshMode()?Promise.resolve():loadAiProfiles();
     if(targetTab==='ai'&&typeof opts.profileId==='string'&&opts.profileId.trim()){
       const focusId=opts.profileId.trim();
       Promise.resolve(profilesSettled).then(function(){
@@ -3797,12 +3931,12 @@ let activeSettingsTab='nickname'; // 设置弹窗当前左侧导航项
     return (aiRuntimeProfile&&aiRuntimeProfile.id===aiProfileDefaultId)?aiRuntimeProfile:null;
   }
   /* 「当前 AI 是否真的可用」的唯一判断（Runtime SoT）。 */
-  function aiRuntimeReady(){return aiProfileReady(aiRuntimeDefaultProfile());}
+  function aiRuntimeReady(){if(isDshMode())return !!(dshAiStatus&&dshAiStatus.state==='ready');return aiProfileReady(aiRuntimeDefaultProfile());}
   /* 当前模型名（Context Ring / chip / Popover 第三行）同样只认 Runtime SoT 且要求 readiness 成立：
      default Profile 被停用 / 无 Key / defaultModel 为空时 Runtime 本身就会 fail-closed（AI_NOT_CONFIGURED），
      UI 也必须同步不显示任何「当前模型」，否则又回到「看起来在用某个模型但实际不可用」的不一致。 */
-  function aiCurrentRuntimeModel(){if(!aiRuntimeReady())return '';const profile=aiRuntimeDefaultProfile();return profile?String(profile.defaultModel||'').trim():'';}
-  function aiRuntimeActionHint(){return '请先在设置中选择当前 AI 服务';}
+  function aiCurrentRuntimeModel(){if(!aiRuntimeReady())return '';if(isDshMode())return String((dshAiStatus&&dshAiStatus.selection&&dshAiStatus.selection.model)||'').trim();const profile=aiRuntimeDefaultProfile();return profile?String(profile.defaultModel||'').trim():'';}
+  function aiRuntimeActionHint(){if(isDshMode())return '请在 DSH 中选择默认模型，并确认书见首页的 AI 数据使用告知';return '请先在设置中选择当前 AI 服务';}
   function aiProfileMergeView(profile,view){
     if(!profile||!view||typeof view!=='object')return profile;
     const next=Object.assign({},profile);
@@ -4575,7 +4709,7 @@ let activeSettingsTab='nickname'; // 设置弹窗当前左侧导航项
   function initEvents(){
     if(window.__eventsInstalled)return;
     window.__eventsInstalled=true;
-    $$('.nav-item').forEach(function(item){item.onclick=function(){go(item.dataset.page);};});
+    $$('.nav-item').forEach(function(item){item.onclick=function(){if(item.dataset.section)v3Section=item.dataset.section;go(item.dataset.page);};});
     $('#menuBtn').onclick=function(){setSidebarOpen(!$('#sidebar').classList.contains('open'));};
     $('#sideMask').onclick=function(){setSidebarOpen(false);};
     $('#settingsMask').onclick=function(){requestSettingsCancel();};
@@ -4605,7 +4739,10 @@ let activeSettingsTab='nickname'; // 设置弹窗当前左侧导航项
     go(hashPage&&PAGES[hashPage]?hashPage:'books');
   }
   else {renderPage();}
-  if(isDshMode())void refreshDshAiStatus();
+  if(isDshMode()){
+    mountDshModelTab();
+    void refreshDshAiStatus();
+  }
   if(startupReady&&!hashQ.has('nowelcome')&&!localStorage.getItem('sheep_wb_welcomed')){localStorage.setItem('sheep_wb_welcomed','1');setTimeout(function(){openModal('欢迎来到书见','<div style="font-size:.86rem;line-height:1.9;color:var(--text2)">导入一本 TXT 或 EPUB，就可以开始生成练习、证据与每日灵感。</div>','<button class="btn btn-p" id="mCancel">开始体验</button>');$('#mCancel').onclick=closeModal;},400);}
 
 </script>

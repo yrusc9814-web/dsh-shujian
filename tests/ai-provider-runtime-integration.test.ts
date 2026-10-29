@@ -27,6 +27,7 @@ import { AiProviderProfileService, type ProfileKeyVault } from '../backend/src/m
 import type { ProfileRuntimeResolver } from '../backend/src/modules/ai-assistant/pi-adapter/types.js';
 import { resolveLearningAiConfig } from '../backend/src/modules/learning/training-pool/ai-config.js';
 import { learningRoutes } from '../backend/src/modules/learning/routes.js';
+import { createStandaloneLearningAiSeam } from '../backend/src/modules/learning/standalone-ai.js';
 import { practiceUser, type LearningAiMonthlyAnalyzer } from '../backend/src/modules/learning/service.js';
 import type { ResolvedAiConfig } from '../backend/src/modules/learning/schema.js';
 import { StandaloneTrainingPoolService as TrainingPoolService } from '../backend/src/modules/learning/standalone-training-pool.js';
@@ -150,7 +151,7 @@ async function fixture(options: FixtureOptions = {}) {
   };
 
   const app = Fastify();
-  await app.register(async (instance) => learningRoutes(instance, client, credentials, undefined, undefined, undefined, undefined, monthlyAnalyzer, undefined, service));
+  await app.register(async (instance) => learningRoutes(instance, client, credentials, undefined, undefined, undefined, undefined, monthlyAnalyzer, undefined, createStandaloneLearningAiSeam(credentials, service)));
   await app.ready();
   apps.push(app);
 

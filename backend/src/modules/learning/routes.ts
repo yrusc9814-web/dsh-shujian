@@ -6,34 +6,25 @@ import { generateDailyInspiration, generateInspirationPracticeQuestion, getDaily
 import { answerQuestionParamsSchema, answerQuestionSchema, generateSessionSchema, gradeSubjectiveSchema, historyQuerySchema, inspirationEvidenceQuerySchema, inspirationGenerateSchema, inspirationIdParamsSchema, inspirationPracticeQuestionSchema, inspirationReplaceSchema, inspirationTodayQuerySchema, inspirationUpdateSchema, legacyImportSchema, legacyQuerySchema, learningConfigSchema, masteryQuerySchema, monthlyAnalysisSchema, monthlyPlanConfirmationSchema, monthlyReportQuerySchema, pathQuerySchema, reviewAnswerSchema, reviewConfirmationSchema, reviewCreateSchema, reviewIdParamsSchema, reviewMistakesQuerySchema, reviewTodayQuerySchema, sessionParamsSchema, sessionQuerySchema, submitAnswersSchema, todaySessionQuerySchema, poolRegenerateParamsSchema, poolRegenerateBodySchema, trainingRunCreateSchema, trainingRunParamsSchema, trainingRunAnswerSchema, homeQuerySchema } from './schema.js';
 import type { TrainingPoolService } from './training-pool/service.js';
 import { answerTrainingRunQuestion, getTrainingRun, learningHome, nextTrainingRunQuestion, skipTrainingRunQuestion, startTrainingRun, trainingRunSummary } from './training-pool/runs.js';
-import { createLegacyLearningRuntimeResolver, resolveLearningAiConfig } from './training-pool/ai-config.js';
-import { createStandaloneLearningAiClient } from './standalone-ai.js';
 import { listActivePools } from './training-pool/active.js';
 import { LearningRequestError } from './errors.js';
-import type { TemporaryAiConfig } from './schema.js';
-import type { ProfileRuntimeResolver } from '../ai-assistant/pi-adapter/types.js';
+import type { LearningAiClientSeam } from './ai-client.js';
 
 /**
  * Learning 路由的 runtime AI 配置解析（Phase B-1 Wave 2）。
  *
- * - 唯一来源：`runtimeResolver`（生产 = AiProviderProfileService，即 AiProviderState(device).defaultProfileId
- *   的 runtime 快照）。绝不读 legacyCredentialsProfileId，也不把旧 CredentialStore 当第二事实源。
- * - 未注入时走显式 legacy 兼容桥（仅既有注入式测试 fixture / 迁移期，会打印结构化告警）。
- * - 既有临时 ai:{url,model,protocol} 语义谨慎兼容：url/model 仍以请求体为准，apiKey 一律来自
- *   快照（Profile/Vault），protocol = 请求体显式值 ?? 快照 apiType；临时参数不写 Profile/Vault/catalog/pointer。
+ * - 唯一来源：组合根注入的 `LearningAiClientSeam`。独立版由
+ *   `createStandaloneLearningAiSeam` 实现（Profile resolver + legacy 桥），DSH 由
+ *   plugin/src/dsh-ai.ts 的宿主客户端实现。
+ * - 本文件不再静态依赖独立版 HTTP 传输：共享代码只消费接口，不构造传输。
+ * - 未注入 seam 时 AI 路由 fail closed（503），绝不悄悄换第二条传输。
  */
-export async function learningRoutes(app: FastifyInstance, prisma: PrismaClient, credentials: CredentialStore, generator: LearningAiGenerator = openAiCompatibleGenerator, grader: LearningAiGrader = openAiCompatibleGrader, inspirationGenerator: LearningAiInspirationGenerator = openAiCompatibleInspirationGenerator, inspirationPracticeGenerator: LearningAiInspirationPracticeGenerator = openAiCompatibleInspirationPracticeGenerator, monthlyAnalyzer: LearningAiMonthlyAnalyzer = openAiCompatibleMonthlyAnalyzer, trainingPool?: TrainingPoolService, runtimeResolver?: ProfileRuntimeResolver) {
+export async function learningRoutes(app: FastifyInstance, prisma: PrismaClient, credentials: CredentialStore, generator: LearningAiGenerator = openAiCompatibleGenerator, grader: LearningAiGrader = openAiCompatibleGrader, inspirationGenerator: LearningAiInspirationGenerator = openAiCompatibleInspirationGenerator, inspirationPracticeGenerator: LearningAiInspirationPracticeGenerator = openAiCompatibleInspirationPracticeGenerator, monthlyAnalyzer: LearningAiMonthlyAnalyzer = openAiCompatibleMonthlyAnalyzer, trainingPool?: TrainingPoolService, aiClientSeam?: LearningAiClientSeam) {
   trainingPool?.startPeriodicRecovery();
-  const profileRuntime = runtimeResolver ?? createLegacyLearningRuntimeResolver(credentials);
-  const resolveTemporaryClient = async (temporary: TemporaryAiConfig) => {
-    const snapshot = await profileRuntime.resolveRuntimeSnapshot();
-    if (!snapshot) throw new LearningRequestError('尚未配置 AI：请在设置中指定默认 Provider Profile、模型与 API Key 后重试。', 502);
-    return createStandaloneLearningAiClient({ url: temporary.url, model: temporary.model, apiKey: snapshot.apiKey, protocol: temporary.protocol ?? snapshot.apiType });
-  };
-  const resolveRuntimeClient = async () => {
-    const config = await resolveLearningAiConfig(profileRuntime);
-    return config ? createStandaloneLearningAiClient(config) : null;
-  };
+  const resolveTemporaryClient = aiClientSeam?.resolveTemporary ?? (async (): Promise<never> => {
+    throw new LearningRequestError('AI 客户端未配置：宿主组合必须提供 LearningAiClientSeam。', 503);
+  });
+  const resolveRuntimeClient = aiClientSeam?.resolveRuntime ?? (async () => null);
   app.post('/v1/learning-config', async (request, reply) => {
     const input = learningConfigSchema.parse(request.body);
     const result = await upsertLearningConfig(prisma, input);

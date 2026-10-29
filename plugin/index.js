@@ -39,6 +39,9 @@ const PING_PATH = `/api/${PING_ENDPOINT}`
 const DELAY_PATH = `/api/${DELAY_ENDPOINT}`
 const STATE_PATH = `/api/${STATE_ENDPOINT}`
 const DB_PATH = `/api/${DB_ENDPOINT}`
+/** 书见's own model picker: a catalog read and a selection write. */
+const AI_MODELS_PATH = '/api/shujian/ai/models'
+const AI_SELECTION_PATH = '/api/shujian/ai/selection'
 
 /** Upper bound on one delayed ping; a caller cancel is what the probe exercises. */
 const DELAY_CAP_MS = 15000
@@ -357,29 +360,84 @@ function createStateRoute() {
 export const inject = ['connection', 'profileContext']
 
 /**
+ * Read the DSH default selection without letting a missing service break the
+ * caller: it is only a display/fallback value.
+ */
+function safeDefaultSelection(service) {
+  try {
+    const value = service?.currentSelection?.()
+    if (!value || typeof value.provider !== 'string' || typeof value.model !== 'string') return null
+    return { provider: value.provider, model: value.model, ...(value.reasoningEffort ? { reasoningEffort: value.reasoningEffort } : {}) }
+  } catch { return null }
+}
+
+/** One POST route carrying a JSON body, mirroring the shared-channel convention. */
+function createAiRoute(path, handler) {
+  return {
+    path,
+    methods: ['POST'],
+    requestBody: 'buffered',
+    async fetch(request) {
+      let body = {}
+      try {
+        const parsed = await request.json()
+        if (parsed && typeof parsed === 'object') body = parsed
+      } catch { /* an empty body is a read */ }
+      try {
+        return Response.json(await handler(body))
+      } catch (error) {
+        return Response.json({ error: { code: 'AI_SETTINGS_FAILED', message: error instanceof Error ? error.message : '设置保存失败' } }, { status: 400 })
+      }
+    },
+  }
+}
+
+/**
  * Mount this plugin's Host contributions.
  * @param {import('@deepseek-ai/cordis').Context} ctx - Host plugin context.
  */
 export function apply(ctx, config) {
   let settings = null
+  let llmService = null
+  let defaultModelService = null
+
+  /** The settings service keys forms by the patch-level id (`entry.options.id`). */
+  const settingsEntryId = () => {
+    const entry = ctx.fiber.entry
+    if (!settings || !entry) throw new Error('settings unavailable')
+    const entryId = entry.options?.id ?? entry.id
+    if (typeof entryId !== 'string' || !entryId) throw new Error('settings entry id unavailable')
+    return entryId
+  }
+
+  /**
+   * 书见's own model route. Kept in memory so a save takes effect on the very
+   * next call without waiting for a config round-trip, and seeded from the
+   * persisted config so it survives a reload.
+   */
+  const pinnedModel = {
+    provider: typeof config.aiProvider?.get === 'function' ? String(config.aiProvider.get() ?? '') : '',
+    model: typeof config.aiModel?.get === 'function' ? String(config.aiModel.get() ?? '') : '',
+    reasoningEffort: typeof config.aiReasoningEffort?.get === 'function' ? String(config.aiReasoningEffort.get() ?? '') : '',
+  }
+  const pinnedSelection = () => {
+    const provider = pinnedModel.provider.trim()
+    const model = pinnedModel.model.trim()
+    if (!provider || !model) return null
+    const effort = pinnedModel.reasoningEffort.trim()
+    return { provider, model, ...(effort ? { reasoningEffort: effort } : {}) }
+  }
+
   const ai = new DshAi({
     version: () => config.aiDataNoticeVersion.get(),
     writable: () => settings?.writable === true && ctx.fiber.entry !== undefined,
     acknowledge: async (version) => {
-      const entry = ctx.fiber.entry
-      if (!settings || !entry) {
-        throw new Error('settings unavailable')
-      }
       // The settings service keys forms by the patch-level id (`entry.options.id`),
       // not the loader's fully qualified id (`include:shujian`). Using the qualified
       // id makes write() fail with "No configurable plugin entry".
-      const entryId = entry.options?.id ?? entry.id
-      if (typeof entryId !== 'string' || !entryId) {
-        throw new Error('settings entry id unavailable')
-      }
-      await settings.update(entryId, { aiDataNoticeVersion: version })
+      await settings.update(settingsEntryId(), { aiDataNoticeVersion: version })
     },
-  })
+  }, (info) => journal('ai-call', info), pinnedSelection)
   ctx.inject(['settings'], (child) => {
     settings = child.settings
     child.effect(() => child.settings.configure({ auto: false }, ctx.fiber))
@@ -387,8 +445,85 @@ export function apply(ctx, config) {
   })
   ctx.inject(['llm', 'agentDefaultModel'], (child) => {
     const detach = ai.attach({ llm: child.llm, agentDefaultModel: child.agentDefaultModel })
+    llmService = child.llm
+    defaultModelService = child.agentDefaultModel
+    // Durable evidence that the Host model services are wired: the live default
+    // selection is only readable once `attach` has the real services.
+    const status = ai.status()
+    journal('ai-attached', {
+      serviceAvailable: status.serviceAvailable,
+      selection: status.selection,
+      selectionSource: status.selectionSource,
+      defaultSelection: safeDefaultSelection(defaultModelService),
+      code: status.code,
+    })
     child.effect(() => detach)
+    child.effect(() => () => { llmService = null; defaultModelService = null })
   })
+
+  // 书见's model picker reads DSH's own catalog, so nothing here names a
+  // provider URL or key — only a route DSH already serves.
+  const listModelsHandler = async () => {
+    const status = ai.status()
+    if (!llmService) return { providers: [], selection: status.selection, selectionSource: status.selectionSource, defaultSelection: null, state: 'AI_SERVICE_UNAVAILABLE' }
+    const providers = []
+    for (const provider of llmService.listProviders()) {
+      let models = []
+      try { models = await llmService.listModels(provider.id) } catch { models = [] }
+      providers.push({ id: provider.id, name: provider.name, models: models.map((model) => ({ id: model.id, name: model.name })) })
+    }
+    return {
+      providers,
+      selection: status.selection,
+      selectionSource: status.selectionSource,
+      defaultSelection: safeDefaultSelection(defaultModelService),
+      state: status.state,
+    }
+  }
+
+  const selectionHandler = async (body) => {
+    const op = typeof body.op === 'string' ? body.op : 'read'
+    if (op === 'read') {
+      const status = ai.status()
+      return { selection: status.selection, selectionSource: status.selectionSource, state: status.state }
+    }
+    if (op === 'info') {
+      const provider = String(body.provider ?? '').trim()
+      const model = String(body.model ?? '').trim()
+      if (!llmService || !provider || !model) throw new Error('请选择模型服务与模型')
+      const info = await llmService.resolveModelInfo(provider, model)
+      return { reasoningEfforts: info.reasoning?.efforts ?? [], defaultEffort: info.reasoning?.defaultEffort ?? null }
+    }
+    if (!settings?.writable) throw new Error('当前 Profile 不允许写入插件设置')
+    if (op === 'reset') {
+      await settings.update(settingsEntryId(), { aiProvider: '', aiModel: '', aiReasoningEffort: '' })
+      pinnedModel.provider = ''
+      pinnedModel.model = ''
+      pinnedModel.reasoningEffort = ''
+    } else if (op === 'save') {
+      const provider = String(body.provider ?? '').trim()
+      const model = String(body.model ?? '').trim()
+      const reasoningEffort = String(body.reasoningEffort ?? '').trim()
+      if (!provider || !model) throw new Error('请选择模型服务与模型')
+      if (!llmService) throw new Error('DSH 模型服务尚未就绪')
+      let info = null
+      try { info = await llmService.resolveModelInfo(provider, model) } catch { info = null }
+      if (!info) throw new Error(`DSH 中没有可用的模型：${provider} / ${model}`)
+      if (reasoningEffort) {
+        const efforts = (info.reasoning?.efforts ?? []).map((effort) => effort.id)
+        if (efforts.length && !efforts.includes(reasoningEffort)) throw new Error(`该模型不支持推理强度 ${reasoningEffort}`)
+      }
+      await settings.update(settingsEntryId(), { aiProvider: provider, aiModel: model, aiReasoningEffort: reasoningEffort })
+      pinnedModel.provider = provider
+      pinnedModel.model = model
+      pinnedModel.reasoningEffort = reasoningEffort
+    } else {
+      throw new Error(`未知操作：${op}`)
+    }
+    const next = ai.status()
+    journal('ai-selection', { selection: next.selection, selectionSource: next.selectionSource })
+    return { selection: next.selection, selectionSource: next.selectionSource, state: next.state }
+  }
   // This host-only seam gives later learning composition the same trusted owner and AI client.
   ctx.provide('shujian', {
     get owner() { return database.owner },
@@ -406,9 +541,11 @@ export function apply(ctx, config) {
   const disposeDelay = ctx.connection.fetch.register(createDelayRoute(logger))
   const disposeState = ctx.connection.fetch.register(createStateRoute())
   const disposeDb = ctx.connection.fetch.register(createRpcRoute(DB_PATH, DB_ENDPOINT, dbHandler, logger))
-  counters.routesRegistered += 4
-  journal('routes-registered', { paths: [PING_PATH, DELAY_PATH, STATE_PATH, DB_PATH] })
-  logger?.info?.(`shujian: host routes registered (${PING_PATH}, ${DELAY_PATH}, ${STATE_PATH}, ${DB_PATH})`)
+  const disposeAiModels = ctx.connection.fetch.register(createAiRoute(AI_MODELS_PATH, listModelsHandler))
+  const disposeAiSelection = ctx.connection.fetch.register(createAiRoute(AI_SELECTION_PATH, selectionHandler))
+  counters.routesRegistered += 6
+  journal('routes-registered', { paths: [PING_PATH, DELAY_PATH, STATE_PATH, DB_PATH, AI_MODELS_PATH, AI_SELECTION_PATH] })
+  logger?.info?.(`shujian: host routes registered (${PING_PATH}, ${DELAY_PATH}, ${STATE_PATH}, ${DB_PATH}, ${AI_MODELS_PATH}, ${AI_SELECTION_PATH})`)
 
   // The profile directory is the only path input. The database is ready only
   // after its migrations and owner row succeed; failure is reported, not repaired.
@@ -431,7 +568,7 @@ export function apply(ctx, config) {
       journal('database-closed-before-ready', { ownerId: opened.owner.id })
       return
     }
-    business = createShujianHost(opened, { uiDir: hostAssetRoot(dirname(fileURLToPath(import.meta.url))), ai })
+    business = await createShujianHost(opened, { uiDir: hostAssetRoot(dirname(fileURLToPath(import.meta.url))), ai })
     if (unloaded) {
       business.stop()
       await business.drain()
@@ -493,7 +630,7 @@ export function apply(ctx, config) {
       return handle === null ? undefined : closeDatabase(handle)
     }).then(() => {
       journal('database-closed', {})
-      return Promise.allSettled([disposeDb(), disposeState(), disposeDelay(), disposePing()]).then(() => undefined)
+      return Promise.allSettled([disposeAiSelection(), disposeAiModels(), disposeDb(), disposeState(), disposeDelay(), disposePing()]).then(() => undefined)
     })
   }, 'shujian: release waiters, then remove /api RPC routes')
 }

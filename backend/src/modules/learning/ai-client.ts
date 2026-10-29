@@ -36,6 +36,16 @@ export interface LearningAiClient {
   readonly modelName?: string | null;
 }
 
+/**
+ * Composition supplies the transport. Shared learning code never builds a
+ * client, so a host that already owns a model transport (DSH) can hand its own
+ * client in, and the standalone app keeps its HTTP composition unchanged.
+ */
+export type LearningAiClientSeam = {
+  resolveTemporary: (temporary: { url: string; model: string; protocol?: 'chat-completions' | 'responses' }) => Promise<LearningAiClient>;
+  resolveRuntime: () => Promise<LearningAiClient | null>;
+};
+
 const errors = {
   AI_NOTICE_REQUIRED: ['请先确认 AI 数据外发告知，再使用 AI 功能。', 409, 'waiting_disclosure'],
   AI_NOTICE_UNAVAILABLE: ['暂时无法保存 AI 告知确认，请稍后重试。', 503, 'configuration_required'],

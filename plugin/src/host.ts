@@ -8,9 +8,9 @@
 import { DshAi, type AiNoticeStore } from './dsh-ai.js'
 import { LearningAiError } from '../../backend/src/modules/learning/ai-client.js'
 export { DshAi } from './dsh-ai.js'
-import { createReadStream } from 'node:fs'
+import { createReadStream, readdirSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
-import { extname, join, resolve } from 'node:path'
+import { extname, join, relative, resolve, sep } from 'node:path'
 import { Readable } from 'node:stream'
 import { Busboy } from '@fastify/busboy'
 import { listShelfBooks, getBookEvidence, getBookSources, getEvidence, removeOwnedLocalBook, BookRemovalError } from '../../backend/src/modules/books/service.js'
@@ -18,6 +18,12 @@ import { BookImportError } from '../../backend/src/modules/book-import/errors.js
 import { defaultImportLimits } from '../../backend/src/modules/book-import/options.js'
 import { BookImportService, fileTypeForName, type UploadCandidate } from '../../backend/src/modules/book-import/service.js'
 import { createImportStorage, deleteStored, stageUpload, type ImportStorage } from '../../backend/src/modules/book-import/storage.js'
+import { bookRoutes } from '../../backend/src/modules/books/routes.js'
+import { learningRoutes } from '../../backend/src/modules/learning/routes.js'
+import { practiceUser } from '../../backend/src/modules/learning/service.js'
+import { TrainingPoolService } from '../../backend/src/modules/learning/training-pool/service.js'
+import { userRoutes } from '../../backend/src/modules/users/routes.js'
+import { createFastifyShim, dispatcherRoute } from './fastify-shim.js'
 
 type Owner = { id: string; displayName: string; externalKey: string }
 type OpenedDatabase = {
@@ -83,14 +89,25 @@ function requireOwner(owner: Owner) {
   return owner.id
 }
 
-export function createShujianHost(opened: OpenedDatabase, options: { uiDir: string; signal?: AbortSignal; ai?: DshAi; notice?: AiNoticeStore } ): ShujianHost {
-  const owner = opened.owner
+export async function createShujianHost(opened: OpenedDatabase, options: { uiDir: string; signal?: AbortSignal; ai?: DshAi; notice?: AiNoticeStore } ): Promise<ShujianHost> {
+  const profile = opened.owner
   const ai = options.ai ?? new DshAi(options.notice ?? { version: () => 0, writable: () => false, acknowledge: async () => { throw new LearningAiError('AI_NOTICE_UNAVAILABLE') } })
   const storage = createImportStorage(opened.paths.root)
+
+  // Books and learning records must resolve to the SAME user row: the generator
+  // filters eligible evidence by `book.userId`, so an owner-only id would leave
+  // every generation with no text at all. The page identifies itself with the
+  // owner's displayName (`local:user:<name>`), so that is the data identity here.
+  const practice = await practiceUser(opened.prisma, profile.displayName)
+  const owner: Owner = { ...profile, id: practice.id }
+
+  const trainingPool = new TrainingPoolService(opened.prisma, async () => ai.client, {})
+
   const imports = new BookImportService(opened.prisma, {
     storage,
     limits: defaultImportLimits,
     ownerScope: owner.id,
+    onImportCompleted: (userId, book) => trainingPool.enqueueFromImport(userId, book),
   })
   imports.startPeriodicRecovery()
   const uploads = new Set<AbortController>()
@@ -104,6 +121,22 @@ export function createShujianHost(opened: OpenedDatabase, options: { uiDir: stri
     for (const controller of uploads) controller.abort()
   }
   options.signal?.addEventListener('abort', stop, { once: true })
+
+  // The shared business modules register themselves on this Fastify-shaped
+  // collector, unchanged. One POST endpoint then serves all of them by original
+  // path, because the fetch registry matches exact paths only.
+  const shim = createFastifyShim()
+  const businessApp = shim.app as unknown as Parameters<typeof learningRoutes>[0]
+  await learningRoutes(
+    businessApp,
+    opened.prisma,
+    { rememberLearningAi: async () => undefined } as unknown as Parameters<typeof learningRoutes>[2],
+    undefined, undefined, undefined, undefined, undefined,
+    trainingPool,
+    { resolveTemporary: async () => ai.client, resolveRuntime: async () => ai.client },
+  )
+  bookRoutes(businessApp, opened.prisma)
+  await userRoutes(businessApp, opened.prisma)
 
   const routes: HostRoute[] = [
     post('/ai/status', async () => json(ai.status())),
@@ -179,6 +212,7 @@ export function createShujianHost(opened: OpenedDatabase, options: { uiDir: stri
         return new Response(cover.bytes, { headers: { 'content-type': cover.mime, 'cache-control': 'private, max-age=3600' } })
       },
     },
+    dispatcherRoute(shim.routes),
     ...uiRoutes(options.uiDir, owner),
   ]
 
@@ -311,11 +345,22 @@ async function acceptFile(stream: Readable, filename: string, fileCount: number,
   }
 }
 
+/**
+ * Every file under `dist/ui`, not just index.html. The page references
+ * `assets/images/*.webp` and `assets/*.svg`, and the route registry keys on the
+ * exact path, so an unregistered asset answers 404 inside the iframe.
+ */
+function listUiFiles(root: string): string[] {
+  const files = readdirSync(root, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => relative(root, join(entry.parentPath ?? root, entry.name)).split(sep).join('/'))
+  return files.sort((a, b) => (a === 'index.html' ? -1 : b === 'index.html' ? 1 : a.localeCompare(b)))
+}
+
 function uiRoutes(uiDir: string, owner: Owner): HostRoute[] {
   const root = resolve(uiDir)
-  const files = ['index.html']
-  return files.map((name) => ({
-    path: name === 'index.html' ? `${API}/ui/index.html` : `${API}/ui/${name}`,
+  return listUiFiles(root).map((name) => ({
+    path: `${API}/ui/${name}`,
     methods: ['GET', 'HEAD'] as const,
     requestBody: 'buffered' as const,
     fetch: async (request: Request) => serveUi(root, name, request.method, owner),
@@ -324,7 +369,7 @@ function uiRoutes(uiDir: string, owner: Owner): HostRoute[] {
 
 async function serveUi(root: string, name: string, method: string, owner: Owner) {
   const file = resolve(root, name)
-  if (!file.startsWith(root)) return new Response('not found', { status: 404 })
+  if (!file.startsWith(root + sep)) return new Response('not found', { status: 404 })
   try {
     const raw = await readFile(file)
     const body = name === 'index.html' ? injectHostMarker(raw.toString('utf8'), owner) : raw

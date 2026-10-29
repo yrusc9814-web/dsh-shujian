@@ -33,6 +33,9 @@ export type AiNoticeStore = {
   acknowledge: (version: number) => Promise<void>
 }
 
+/** One completed model call, reported without any prompt or answer text. */
+export type AiCallTrace = { kind?: string; ok: boolean; ms: number; model?: string; code?: string }
+
 function modelSelection(services: DshAiServices | null): LearningModelSelection | null {
   try {
     const value = services?.agentDefaultModel.currentSelection()
@@ -61,8 +64,22 @@ export class DshAi {
   private shutdown = new AbortController()
   private pending = new Set<Promise<unknown>>()
 
-  constructor(private readonly notice: AiNoticeStore) {
+  constructor(private readonly notice: AiNoticeStore, private readonly trace?: (info: AiCallTrace) => void, private readonly pinned?: () => LearningModelSelection | null) {
     this.client = createLearningAiClient((request) => this.call(request))
+  }
+
+  /**
+   * The model 书见 runs on: an explicitly pinned route wins, otherwise the DSH
+   * default follows. The pinned value is re-read per call, so changing it takes
+   * effect on the next request without reloading the plugin.
+   */
+  private pickSelection(services: DshAiServices | null): { selection: LearningModelSelection | null; source: 'book' | 'default' | null } {
+    try {
+      const pinned = this.pinned?.()
+      if (pinned) return { selection: pinned, source: 'book' }
+    } catch { /* a broken pin falls back to the default rather than failing calls */ }
+    const selection = modelSelection(services)
+    return { selection, source: selection ? 'default' : null }
   }
 
   /** Optional service scopes can disappear independently of the book/import host. */
@@ -79,7 +96,8 @@ export class DshAi {
   }
 
   status() {
-    const selection = modelSelection(this.services)
+    const picked = this.pickSelection(this.services)
+    const selection = picked.selection
     const acknowledged = this.notice.version() === AI_NOTICE_VERSION
     const code = this.shutdown.signal.aborted ? 'AI_STOPPED'
       : !acknowledged ? 'AI_NOTICE_REQUIRED'
@@ -90,6 +108,7 @@ export class DshAi {
       notice: { version: AI_NOTICE_VERSION, text: AI_NOTICE_TEXT, acknowledged, writable: this.notice.writable() },
       serviceAvailable: this.services !== null,
       selection,
+      selectionSource: picked.source,
       state: error?.state ?? 'ready',
       code,
       message: error?.message ?? '已连接 DSH 默认模型；凭据在实际调用时由宿主验证。',
@@ -122,11 +141,23 @@ export class DshAi {
   }
 
   private async run(request: LearningAiRequest): Promise<LearningAiResponse> {
+    const startedAt = Date.now()
+    try {
+      const response = await this.runOnce(request)
+      this.trace?.({ kind: request.kind, ok: true, ms: Date.now() - startedAt, model: response.selection?.model })
+      return response
+    } catch (error) {
+      this.trace?.({ kind: request.kind, ok: false, ms: Date.now() - startedAt, code: error instanceof LearningAiError ? error.code : 'AI_UNEXPECTED_RESPONSE' })
+      throw error
+    }
+  }
+
+  private async runOnce(request: LearningAiRequest): Promise<LearningAiResponse> {
     if (this.shutdown.signal.aborted) throw new LearningAiError('AI_STOPPED')
     if (this.notice.version() !== AI_NOTICE_VERSION) throw new LearningAiError('AI_NOTICE_REQUIRED')
     const services = this.services
     if (!services) throw new LearningAiError('AI_SERVICE_UNAVAILABLE')
-    const selection = modelSelection(services)
+    const selection = this.pickSelection(services).selection
     if (!selection) throw new LearningAiError('AI_MODEL_MISSING')
     const limit = request.kind === 'knowledge' ? 90_000 : 45_000
     const timeoutMs = Number.isFinite(request.timeout) && request.timeout! > 0 ? Math.min(request.timeout!, limit) : Math.min(45_000, limit)

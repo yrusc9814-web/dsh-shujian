@@ -22,7 +22,7 @@ import { userRoutes } from './modules/users/routes.js';
 import type { BookProvider } from './modules/books/schema.js';
 import type { LearningAiGenerator, LearningAiGrader, LearningAiInspirationGenerator, LearningAiInspirationPracticeGenerator, LearningAiMonthlyAnalyzer } from './modules/learning/service.js';
 import { StandaloneTrainingPoolService as TrainingPoolService } from './modules/learning/standalone-training-pool.js';
-import { createStandaloneLearningAiClient, createStandaloneLearningAiClientFactory, createStandaloneLearningAiClientResolver } from './modules/learning/standalone-ai.js';
+import { createStandaloneLearningAiClient, createStandaloneLearningAiClientFactory, createStandaloneLearningAiClientResolver, createStandaloneLearningAiSeam } from './modules/learning/standalone-ai.js';
 import { resolveLearningAiConfig } from './modules/learning/training-pool/ai-config.js';
 import type { LearningAiClient } from './modules/learning/ai-client.js';
 import type { TemporaryAiConfig } from './modules/learning/schema.js';
@@ -130,7 +130,7 @@ export function buildApp(options: BuildAppOptions = {}) {
   app.register(async (instance) => healthRoutes(instance, database));
   app.register(async (instance) => credentialRoutes(instance, credentials, corsOrigins, aiProfileService ?? undefined));
   if (aiProfileService) app.register(async (instance) => aiProfileRoutes(instance, aiProfileService, corsOrigins, credentials));
-  app.register(async (instance) => learningRoutes(instance, database, credentials, options.learningAiGenerator, options.learningAiGrader, options.learningAiInspirationGenerator, options.learningAiInspirationPracticeGenerator, options.learningAiMonthlyAnalyzer, trainingPool ?? undefined, aiProfileService ?? undefined));
+  app.register(async (instance) => learningRoutes(instance, database, credentials, options.learningAiGenerator, options.learningAiGrader, options.learningAiInspirationGenerator, options.learningAiInspirationPracticeGenerator, options.learningAiMonthlyAnalyzer, trainingPool ?? undefined, createStandaloneLearningAiSeam(credentials, aiProfileService ?? undefined)));
   app.register(async (instance) => bookRoutes(instance, database, options.bookProvider));
   app.register(async (instance) => bookImportRoutes(instance, database, importService));
   app.register(async (instance) => userRoutes(instance, database));

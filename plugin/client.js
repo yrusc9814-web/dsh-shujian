@@ -191,16 +191,8 @@ window.__ModuleLoader__.load({
           return ctx.slots.register({ name: 'sidebar.panellist', id: PANEL_ID, order: 40, label: () => '书见' }, ShujianIcon)
         })
 
-        // Selecting after registration settles gives the click-less entry point
-        // used by the acceptance script; a failure is recorded, never fatal.
-        setTimeout(() => {
-          try {
-            ctx.layout.selectPanel(PANEL_ID)
-            state.selectPanel = 'selected'
-          } catch (error) {
-            state.selectPanel = `error: ${String(error)}`
-          }
-        }, 300)
+        // No panel auto-selection: a shipped plugin must not take the main area
+        // away from whatever the user was already looking at.
 
         ctx.effect(() => () => {
           // Release the caller-side controller so a disabled plugin holds no
