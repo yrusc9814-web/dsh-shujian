@@ -34,9 +34,18 @@ export interface LocalBookChapter {
 
 /** 对齐选项。 */
 export interface AlignQuestionsOptions {
-  readonly signal?: AbortSignal;
+  /**
+   * 结构化取消信号：只声明用到的 `aborted` 形状，不依赖 DOM / Node 全局类型。
+   * 浏览器、React Native、Workers 与 Node 的 `AbortSignal` 都天然满足。
+   */
+  readonly signal?: EvidenceAbortSignal;
   /** 每扫描多少个段落让出一次事件循环，默认 128，必须为正整数 */
   readonly yieldEveryParagraphs?: number;
+}
+
+/** 平台无关的取消信号最小形状。 */
+export interface EvidenceAbortSignal {
+  readonly aborted: boolean;
 }
 
 /**
@@ -95,17 +104,29 @@ function resolveYieldEveryParagraphs(value: number | undefined): number {
   return value;
 }
 
+/** 宿主定时器最小形状：Hermes、Cloudflare Workers 与 Node 都提供。 */
+type HostSetTimeout = (handler: () => void, ms?: number) => unknown;
+
+/**
+ * 从全局作用域取 `setTimeout`。
+ *
+ * `packages/core` 的 `lib` 只有 `ES2022`、`types: []`，不引入 DOM / Node 全局类型；
+ * 这里只声明实际用到的宿主能力，调用时 `this` 仍是 `globalThis`。
+ */
+const hostSetTimeout = (globalThis as unknown as { readonly setTimeout: HostSetTimeout })
+  .setTimeout;
+
 /** 让出一次事件循环，避免长扫描卡住 UI / 请求线程。 */
 function yieldToEventLoop(): Promise<void> {
   return new Promise<void>((resolve) => {
-    setTimeout(() => {
+    hostSetTimeout(() => {
       resolve();
     }, 0);
   });
 }
 
 /** 响应取消信号。 */
-function throwIfAborted(signal: AbortSignal | undefined): void {
+function throwIfAborted(signal: EvidenceAbortSignal | undefined): void {
   if (signal?.aborted === true) {
     throw new EvidenceAlignmentAbortedError();
   }
