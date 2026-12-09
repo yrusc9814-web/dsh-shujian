@@ -1,0 +1,400 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      signing_mode:
+        description: 'release = 使用仓库 Secrets 正式签名; probe_dryrun = Runner 内一次性临时密钥，仅验证编译链路'
+        type: choice
+        required: true
+        default: release
+        options: [release, probe_dryrun]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-android-${{ github.ref }}-${{ inputs.signing_mode }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      EXPO_NO_TELEMETRY: 1
+      CI: 1
+      GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Setup Node
+        uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 24
+          cache: 'npm'
+
+      - name: Setup Java
+        uses: actions/setup-java@v6.3.0
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6.4.1
+
+      - name: Install Android SDK components (platform 36, build-tools 36, NDK 27, CMake)
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDKMGR="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMGR" ]; then
+            echo "::error::sdkmanager not found at $SDKMGR"
+            exit 1
+          fi
+          yes | "$SDKMGR" --licenses > /dev/null 2>&1 || true
+          PACKAGES=(
+            "platforms;android-36"
+            "build-tools;36.0.0"
+            "ndk;27.1.12297006"
+            "cmake;3.22.1"
+          )
+          for attempt in 1 2 3; do
+            if "$SDKMGR" --install --sdk_root="$ANDROID_HOME" "${PACKAGES[@]}"; then
+              break
+            fi
+            echo "sdkmanager attempt $attempt failed, retrying..."
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::Failed to install Android SDK components."
+              exit 1
+            fi
+            sleep 10
+          done
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          ls -1 "$ANDROID_HOME/platforms" | tail -5
+          ls -1 "$ANDROID_HOME/build-tools" | tail -5
+          ls -1 "$ANDROID_HOME/ndk" | tail -5
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Architecture check
+        run: npm run check:arch
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Tests
+        run: npm test
+
+      - name: Verify release secrets present (release mode only)
+        if: inputs.signing_mode == 'release'
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for VAR in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!VAR:-}" ]; then
+              echo "::error::Required secret $VAR is empty or unset (signing_mode=release)."
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+          echo "All 4 signing secrets are present (values never printed)."
+
+      - name: Prepare signing material
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.signing_mode }}" = "release" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/glint-release.keystore"
+            # Verify keystore readability without printing the password or certs.
+            keytool -list -keystore "$RUNNER_TEMP/glint-release.keystore" \
+              -storepass "$ANDROID_KEYSTORE_PASSWORD" > /dev/null 2>&1 \
+              || { echo "::error::Keystore unreadable: base64 decode or store password invalid."; exit 1; }
+            # All four values must reach later steps (the injector reads them from
+            # the environment); masks keep them out of the log.
+            {
+              echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/glint-release.keystore"
+              echo "ANDROID_KEYSTORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD"
+              echo "ANDROID_KEY_ALIAS=$ANDROID_KEY_ALIAS"
+              echo "ANDROID_KEY_PASSWORD=$ANDROID_KEY_PASSWORD"
+            } >> "$GITHUB_ENV"
+            echo "::add-mask::$ANDROID_KEYSTORE_PASSWORD"
+            echo "::add-mask::$ANDROID_KEY_PASSWORD"
+            echo "Release keystore prepared and verified."
+          else
+            # probe_dryrun: one-off throwaway key. Lives only on this runner,
+            # destroyed with the runner, never committed, never installable
+            # as a trusted signing identity. For compile-chain verification only.
+            PROBE_STORE_PASS=$(openssl rand -hex 16)
+            PROBE_KEY_PASS=$(openssl rand -hex 16)
+            keytool -genkeypair -v \
+              -keystore "$RUNNER_TEMP/glint-probe-dryrun.keystore" \
+              -alias glint-probe \
+              -keyalg RSA -keysize 2048 -validity 1 \
+              -storepass "$PROBE_STORE_PASS" -keypass "$PROBE_KEY_PASS" \
+              -dname "CN=Glint Probe Dry Run, OU=M0-4, O=Glint, L=CI, ST=CI, C=CN" \
+              > /dev/null 2>&1 \
+              || { echo "::error::keytool -genkeypair failed for probe_dryrun keystore."; exit 1; }
+            {
+              echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/glint-probe-dryrun.keystore"
+              echo "ANDROID_KEYSTORE_PASSWORD=$PROBE_STORE_PASS"
+              echo "ANDROID_KEY_ALIAS=glint-probe"
+              echo "ANDROID_KEY_PASSWORD=$PROBE_KEY_PASS"
+            } >> "$GITHUB_ENV"
+            echo "probe_dryrun throwaway keystore generated (random passwords, not printed)."
+          fi
+
+      - name: Expo prebuild (android, clean)
+        working-directory: apps/mobile
+        shell: bash
+        env:
+          EXPO_NO_GIT_STATUS: 1
+        run: |
+          set -euo pipefail
+          # CI checkout is clean; guard against local android/ residue anyway.
+          rm -rf android
+          npx expo prebuild --platform android --clean
+
+      - name: Lock ABI to arm64-v8a and tune Gradle memory
+        shell: bash
+        run: |
+          set -euo pipefail
+          PROPS=apps/mobile/android/gradle.properties
+          # Drop every existing reactNativeArchitectures= line, then write ours.
+          grep -v '^reactNativeArchitectures=' "$PROPS" > "$PROPS.tmp" || true
+          mv "$PROPS.tmp" "$PROPS"
+          echo 'reactNativeArchitectures=arm64-v8a' >> "$PROPS"
+          grep -qx 'reactNativeArchitectures=arm64-v8a' "$PROPS" \
+            || { echo "::error::Failed to lock reactNativeArchitectures=arm64-v8a."; exit 1; }
+          # Bump Gradle heap to avoid OOM on release builds (keep other props intact).
+          sed -i 's/^org.gradle.jvmargs=.*/org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1024m/' "$PROPS"
+          grep -qx 'org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1024m' "$PROPS" \
+            || { echo "::error::Failed to set org.gradle.jvmargs."; exit 1; }
+          # Legacy packaging must stay off; fail loudly if the prop was lost.
+          grep -qx 'expo.useLegacyPackaging=false' "$PROPS" \
+            || { echo "::error::expo.useLegacyPackaging=false missing after edit."; exit 1; }
+          echo "gradle.properties updated (arm64-v8a only, 4g heap)."
+
+      - name: Inject release signing and print measured SDK versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/inject-android-signing.mjs --gradle-file apps/mobile/android/app/build.gradle
+          # DESIGN.md expects minSdk 26; the RN 0.86 template default is 24.
+          # Override via expoLibs-supported gradle.properties (cloud-only, not committed).
+          PROPS=apps/mobile/android/gradle.properties
+          if grep -q '^android.minSdkVersion=' "$PROPS"; then
+            sed -i 's/^android.minSdkVersion=.*/android.minSdkVersion=26/' "$PROPS"
+          else
+            echo 'android.minSdkVersion=26' >> "$PROPS"
+          fi
+          grep -qx 'android.minSdkVersion=26' "$PROPS" \
+            || { echo "::error::Failed to set android.minSdkVersion=26."; exit 1; }
+          OUTPUT=$( (cd apps/mobile/android && ./gradlew -q :app:printGlintSdkVersions --no-daemon) 2>&1 ) || {
+            echo "::error::printGlintSdkVersions task failed."
+            printf '%s\n' "$OUTPUT"
+            exit 1
+          }
+          printf '%s\n' "$OUTPUT"
+          echo "$OUTPUT" >> "$GITHUB_STEP_SUMMARY"
+          # No `head` here: SIGPIPE + `set -o pipefail` would fail the step.
+          MIN_SDK=$(printf '%s\n' "$OUTPUT" | awk -F= '/GLINT_SDK minSdk=/{print $2; exit}')
+          COMPILE_SDK=$(printf '%s\n' "$OUTPUT" | awk -F= '/GLINT_SDK compileSdk=/{print $2; exit}')
+          TARGET_SDK=$(printf '%s\n' "$OUTPUT" | awk -F= '/GLINT_SDK targetSdk=/{print $2; exit}')
+          NDK_VER=$(printf '%s\n' "$OUTPUT" | awk -F= '/GLINT_SDK ndk=/{print $2; exit}')
+          BUILD_TOOLS=$(printf '%s\n' "$OUTPUT" | awk -F= '/GLINT_SDK buildTools=/{print $2; exit}')
+          echo "MEASURED minSdk=${MIN_SDK:-UNKNOWN} compileSdk=${COMPILE_SDK:-UNKNOWN} targetSdk=${TARGET_SDK:-UNKNOWN} ndk=${NDK_VER:-UNKNOWN} buildTools=${BUILD_TOOLS:-UNKNOWN}"
+          echo "ASSERT: compileSdk=36, targetSdk=36 required; minSdk=26 expected per DESIGN.md (RN template default is 24)."
+          if [ "${MIN_SDK:-}" != "26" ]; then
+            echo "EXPECTED minSdk 26 per DESIGN.md — measured minSdk=${MIN_SDK:-UNKNOWN} (RN 0.86 template default is 24). Not failing; android.minSdkVersion=26 override applied to gradle.properties."
+          fi
+          [ "${COMPILE_SDK:-}" = "36" ] || { echo "::error::compileSdk expected 36, measured ${COMPILE_SDK:-UNKNOWN}."; exit 1; }
+          [ "${TARGET_SDK:-}" = "36" ] || { echo "::error::targetSdk expected 36, measured ${TARGET_SDK:-UNKNOWN}."; exit 1; }
+          echo "SDK assertion passed: compileSdk=36, targetSdk=36."
+
+      - name: Verify CNG adaptive icons
+        shell: bash
+        run: |
+          set -euo pipefail
+          RES=apps/mobile/android/app/src/main/res
+          ls -1 "$RES" | grep '^mipmap-' || { echo "::error::No mipmap-* directories generated."; exit 1; }
+          MIPMAP_COUNT=$(ls -1 "$RES" | grep -c '^mipmap-' || true)
+          if [ "$MIPMAP_COUNT" -lt 5 ]; then
+            echo "::error::Expected at least 5 mipmap directories, found $MIPMAP_COUNT."
+            exit 1
+          fi
+          {
+            echo ""
+            echo "## CNG adaptive icon manifest"
+            echo ""
+            echo "| density | file | bytes |"
+            echo "| --- | --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for D in "$RES"/mipmap-*; do
+            echo "== $(basename "$D") =="
+            for F in "$D"/ic_launcher*; do
+              [ -e "$F" ] || continue
+              SIZE=$(stat -c%s "$F")
+              echo "  $(basename "$F") ($SIZE bytes)"
+              echo "| $(basename "$D") | \`$(basename "$F")\` | $SIZE |" >> "$GITHUB_STEP_SUMMARY"
+            done
+          done
+          ICO_LINES=$(grep -n 'android:icon\|android:roundIcon' apps/mobile/android/app/src/main/AndroidManifest.xml) \
+            || { echo "::error::AndroidManifest.xml missing android:icon/roundIcon."; exit 1; }
+          printf '%s\n' "$ICO_LINES"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' "$ICO_LINES" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          [ -f "$RES/mipmap-anydpi-v26/ic_launcher.xml" ] \
+            || { echo "::error::mipmap-anydpi-v26/ic_launcher.xml missing (CNG adaptive icon not generated)."; exit 1; }
+          [ -f "$RES/mipmap-anydpi-v26/ic_launcher_round.xml" ] \
+            || { echo "::error::mipmap-anydpi-v26/ic_launcher_round.xml missing."; exit 1; }
+          echo "CNG icon verification passed ($MIPMAP_COUNT mipmap dirs, anydpi-v26 adaptive icons present)."
+
+      - name: Assemble release APK (arm64-v8a)
+        working-directory: apps/mobile/android
+        shell: bash
+        run: |
+          set -euo pipefail
+          START=$(date +%s)
+          ./gradlew assembleRelease --no-daemon -PreactNativeArchitectures=arm64-v8a
+          END=$(date +%s)
+          BUILD_SECONDS=$((END - START))
+          echo "BUILD_SECONDS=$BUILD_SECONDS"
+          {
+            echo "| metric | value |"
+            echo "| --- | --- |"
+            echo "| build seconds | $BUILD_SECONDS |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify APK signature with apksigner
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK=apps/mobile/android/app/build/outputs/apk/release/app-release.apk
+          [ -f "$APK" ] || { echo "::error::app-release.apk not found."; exit 1; }
+          APK_SIZE=$(stat -c%s "$APK")
+          [ "$APK_SIZE" -gt 0 ] || { echo "::error::app-release.apk is empty."; exit 1; }
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)
+          [ -n "$APKSIGNER" ] || { echo "::error::apksigner not found under ANDROID_HOME/build-tools."; exit 1; }
+          "$APKSIGNER" verify --print-certs "$APK" \
+            || { echo "::error::apksigner verify failed: APK signature invalid."; exit 1; }
+          echo "APK signature verified ($APK_SIZE bytes)."
+
+      - name: APK size and largest entries report
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK=apps/mobile/android/app/build/outputs/apk/release/app-release.apk
+          [ -f "$APK" ] || { echo "::error::app-release.apk missing for size report."; exit 1; }
+          BYTES=$(stat -c%s "$APK")
+          MB=$(awk -v b="$BYTES" 'BEGIN { printf "%.2f", b / 1024 / 1024 }')
+          echo "APK_BYTES=$BYTES"
+          echo "APK_MB=$MB"
+          if awk -v m="$MB" 'BEGIN { exit !(m > 45) }'; then
+            echo "45MB_REDLINE: FAIL"
+            {
+              echo "## APK report"
+              echo ""
+              echo "| metric | value |"
+              echo "| --- | --- |"
+              echo "| exact bytes | $BYTES |"
+              echo "| size (MB) | $MB |"
+              echo "| 45MB redline | FAIL |"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "45MB_REDLINE: PASS"
+            {
+              echo "## APK report"
+              echo ""
+              echo "| metric | value |"
+              echo "| --- | --- |"
+              echo "| exact bytes | $BYTES |"
+              echo "| size (MB) | $MB |"
+              echo "| 45MB redline | PASS |"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo ""
+          echo "## Largest 15 entries (uncompressed)" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| uncompressed bytes | entry |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| --- | --- |" >> "$GITHUB_STEP_SUMMARY"
+          # unzip -l columns: Length Date Time Name(rest of line). Parse from the
+          # 4th field onward so paths containing spaces survive, skip headers.
+          unzip -l "$APK" \
+            | awk 'NR>3 && $1 ~ /^[0-9]+$/ && $2 ~ /-/ && NF >= 4 {
+                     name = $4;
+                     for (i = 5; i <= NF; i++) name = name " " $i;
+                     print $1 "\t" name
+                   }' \
+            | sort -rn -k1,1 \
+            > "$RUNNER_TEMP/apk-entries.tsv"
+          awk -F'\t' 'NR<=15 { printf "| %s | `%s` |\n", $1, $2 }' "$RUNNER_TEMP/apk-entries.tsv" \
+            >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "## Native libraries (.so)" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          awk -F'\t' '$2 ~ /\.so$/ { printf "%12d  %s\n", $1, $2 }' "$RUNNER_TEMP/apk-entries.tsv" \
+            >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "## Fonts (.ttf)" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          awk -F'\t' '$2 ~ /\.ttf$/ { printf "%12d  %s\n", $1, $2 }' "$RUNNER_TEMP/apk-entries.tsv" \
+            >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+          # Console echo of the same evidence, so it is visible in the raw log too.
+          echo "--- top 15 entries ---"
+          awk -F'\t' 'NR<=15 { printf "%12d  %s\n", $1, $2 }' "$RUNNER_TEMP/apk-entries.tsv"
+          echo "--- .so entries ---"
+          awk -F'\t' '$2 ~ /\.so$/ { printf "%12d  %s\n", $1, $2 }' "$RUNNER_TEMP/apk-entries.tsv"
+          echo "--- .ttf entries ---"
+          TTF_LINES=$(awk -F'\t' '$2 ~ /\.ttf$/ { printf "%12d  %s\n", $1, $2 }' "$RUNNER_TEMP/apk-entries.tsv")
+          if [ -n "$TTF_LINES" ]; then
+            printf '%s\n' "$TTF_LINES"
+          else
+            echo "WARNING: no .ttf entry found in APK — check expo-font asset packaging."
+          fi
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ inputs.signing_mode == 'release' && 'glint-release-arm64-v8a' || 'glint-probe-dryrun-DO-NOT-INSTALL-arm64' }}
+          path: apps/mobile/android/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Cleanup sensitive material
+        if: always()
+        shell: bash
+        run: |
+          rm -f "$RUNNER_TEMP/glint-release.keystore" "$RUNNER_TEMP/glint-probe-dryrun.keystore"
+          {
+            echo "ANDROID_KEYSTORE_FILE="
+            echo "ANDROID_KEYSTORE_PASSWORD="
+            echo "ANDROID_KEY_ALIAS="
+            echo "ANDROID_KEY_PASSWORD="
+            echo "ANDROID_KEYSTORE_BASE64="
+          } >> "$GITHUB_ENV" || true
+          echo "cleanup done"

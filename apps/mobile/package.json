@@ -9,11 +9,13 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@expo-google-fonts/noto-serif-sc": "^0.4.4",
     "@glint/core": "*",
     "@gorhom/bottom-sheet": "^5.2.14",
     "@shopify/react-native-skia": "2.6.2",
     "expo": "~57.0.34",
     "expo-constants": "~57.0.25",
+    "expo-font": "~57.0.4",
     "expo-haptics": "~57.0.3",
     "expo-linking": "~57.0.14",
     "expo-notifications": "~57.0.26",

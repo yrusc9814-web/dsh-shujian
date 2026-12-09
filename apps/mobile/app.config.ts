@@ -34,6 +34,12 @@ const config: ExpoConfig = {
         imageWidth: 200,
       },
     ],
+    /*
+    expo-font 无 props 时是 no-op。移动端的思源宋体走运行时 useFonts 加载
+    （@expo-google-fonts/noto-serif-sc 的 TTF 会作为 Metro asset 打进 APK），
+    因此这里只需要让插件参与 prebuild 顺序，不嵌入额外原生字体。
+    */
+    'expo-font',
   ],
   experiments: {
     typedRoutes: true,
