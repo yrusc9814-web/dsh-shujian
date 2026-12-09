@@ -1,0 +1,22 @@
+{
+  "name": "@glint/cloud",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Glint Cloudflare Worker: sync, invite and sprint APIs.",
+  "type": "module",
+  "main": "./src/index.ts",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "dry-run": "wrangler deploy --dry-run --outdir dist"
+  },
+  "dependencies": {
+    "@glint/core": "*",
+    "hono": "^5.0.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261207.1",
+    "wrangler": "^4.172.1"
+  }
+}

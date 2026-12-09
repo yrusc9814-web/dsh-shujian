@@ -1,0 +1,25 @@
+{
+  "name": "glint",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Glint - a private reading club for family and friends.",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present",
+    "check:arch": "node scripts/check-arch.mjs"
+  },
+  "devDependencies": {
+    "typescript": "~5.9.3"
+  },
+  "overrides": {
+    "react": "19.2.3",
+    "react-dom": "19.2.3"
+  }
+}

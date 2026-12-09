@@ -1,0 +1,43 @@
+import type { ExpoConfig } from 'expo/config';
+
+const config: ExpoConfig = {
+  name: 'Glint',
+  slug: 'glint',
+  version: '0.1.0',
+  scheme: 'glint',
+  orientation: 'portrait',
+  userInterfaceStyle: 'light',
+  icon: './assets/icon.png',
+  /* newArchEnabled 在 Expo SDK 57 中已默认启用，ExpoConfig 类型不再接受该字段（TS2353），故移除。 */
+  ios: {
+    supportsTablet: false,
+  },
+  android: {
+    package: 'com.glint.reading',
+    adaptiveIcon: {
+      foregroundImage: './assets/adaptive-icon-foreground.png',
+      backgroundColor: '#F7F4EC',
+    },
+    /*
+    edgeToEdgeEnabled 不存在于 Expo SDK 57 的 Android.ExpoConfig 类型（TS2353），
+    故按类型检查结果移除该字段；Edge-to-Edge 在 SDK 57 上为默认行为。
+    */
+    predictiveBackGestureEnabled: false,
+  },
+  plugins: [
+    'expo-router',
+    [
+      'expo-splash-screen',
+      {
+        image: './assets/splash-icon.png',
+        backgroundColor: '#F7F4EC',
+        imageWidth: 200,
+      },
+    ],
+  ],
+  experiments: {
+    typedRoutes: true,
+  },
+};
+
+export default config;

@@ -42,3 +42,7 @@ coverage/
 Thumbs.db
 .vscode/
 .idea/
+
+# Native build folders (generated in cloud CI, never committed)
+apps/mobile/android/
+apps/mobile/ios/
