@@ -122,12 +122,56 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          # Prove the keystore/alias/key can actually be used by AGP.
+          # Two failure modes are caught here instead of 20 minutes later
+          # inside :app:packageRelease:
+          #  1. PKCS12 stores ignore -keypass and protect the key with the store
+          #     password, so a distinct ANDROID_KEY_PASSWORD makes Gradle fail
+          #     with "Given final block not properly padded".
+          #  2. A missing alias fails only at packaging time too.
+          verify_key_readable() {
+            local store="$1" storepass="$2" alias="$3" keypass="$4" label="$5"
+            local listing
+            if ! listing=$(keytool -list -keystore "$store" -storepass "$storepass" 2>/dev/null); then
+              echo "::error::Cannot open keystore ($label mode); base64/store password invalid."
+              exit 1
+            fi
+            local storetype
+            storetype=$(printf '%s\n' "$listing" | awk -F': *' '/Keystore type|密钥库类型/{print $2; exit}')
+            echo "Keystore type ($label mode): ${storetype:-unknown}"
+            if [ "${storetype:-}" = "PKCS12" ] && [ "$storepass" != "$keypass" ]; then
+              echo "::error::PKCS12 keystore ($label mode) cannot use a key password different from its store password. Gradle would fail at :app:packageRelease with 'Given final block not properly padded'. Use ANDROID_KEY_PASSWORD == ANDROID_KEYSTORE_PASSWORD, or re-export the keystore as JKS (-deststoretype JKS)."
+              exit 1
+            fi
+            if ! keytool -list -keystore "$store" -storepass "$storepass" -alias "$alias" > /dev/null 2>&1; then
+              echo "::error::Alias '$alias' is missing from the $label keystore."
+              exit 1
+            fi
+            # Round-trip the private key entry into a JKS store with a fresh
+            # password: this only succeeds if the key material decrypts.
+            local tmpout="$RUNNER_TEMP/glint-keycheck-${label}.jks"
+            if ! keytool -importkeystore \
+              -srckeystore "$store" -srcstorepass "$storepass" \
+              -srcalias "$alias" -srckeypass "$keypass" \
+              -destkeystore "$tmpout" -deststoretype JKS \
+              -deststorepass changeit -destkeypass changeit -noprompt \
+              > /dev/null 2>&1; then
+              rm -f "$tmpout"
+              echo "::error::Private key '$alias' cannot be decrypted with the supplied key password ($label mode)."
+              exit 1
+            fi
+            rm -f "$tmpout"
+            echo "Private key '$alias' decrypts cleanly ($label mode)."
+          }
+
           if [ "${{ inputs.signing_mode }}" = "release" ]; then
             printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/glint-release.keystore"
             # Verify keystore readability without printing the password or certs.
             keytool -list -keystore "$RUNNER_TEMP/glint-release.keystore" \
               -storepass "$ANDROID_KEYSTORE_PASSWORD" > /dev/null 2>&1 \
               || { echo "::error::Keystore unreadable: base64 decode or store password invalid."; exit 1; }
+            verify_key_readable "$RUNNER_TEMP/glint-release.keystore" \
+              "$ANDROID_KEYSTORE_PASSWORD" "$ANDROID_KEY_ALIAS" "$ANDROID_KEY_PASSWORD" "release"
             # All four values must reach later steps (the injector reads them from
             # the environment); masks keep them out of the log.
             {
@@ -143,23 +187,30 @@ jobs:
             # probe_dryrun: one-off throwaway key. Lives only on this runner,
             # destroyed with the runner, never committed, never installable
             # as a trusted signing identity. For compile-chain verification only.
-            PROBE_STORE_PASS=$(openssl rand -hex 16)
-            PROBE_KEY_PASS=$(openssl rand -hex 16)
+            #
+            # JDK 17 defaults to a PKCS12 store, which requires storepass ==
+            # keypass; using two different random values makes Gradle fail with
+            # "Given final block not properly padded" at packaging time.
+            PROBE_PASS=$(openssl rand -hex 24)
             keytool -genkeypair -v \
               -keystore "$RUNNER_TEMP/glint-probe-dryrun.keystore" \
+              -storetype PKCS12 \
               -alias glint-probe \
               -keyalg RSA -keysize 2048 -validity 1 \
-              -storepass "$PROBE_STORE_PASS" -keypass "$PROBE_KEY_PASS" \
+              -storepass "$PROBE_PASS" -keypass "$PROBE_PASS" \
               -dname "CN=Glint Probe Dry Run, OU=M0-4, O=Glint, L=CI, ST=CI, C=CN" \
               > /dev/null 2>&1 \
               || { echo "::error::keytool -genkeypair failed for probe_dryrun keystore."; exit 1; }
+            verify_key_readable "$RUNNER_TEMP/glint-probe-dryrun.keystore" \
+              "$PROBE_PASS" "glint-probe" "$PROBE_PASS" "probe"
             {
               echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/glint-probe-dryrun.keystore"
-              echo "ANDROID_KEYSTORE_PASSWORD=$PROBE_STORE_PASS"
+              echo "ANDROID_KEYSTORE_PASSWORD=$PROBE_PASS"
               echo "ANDROID_KEY_ALIAS=glint-probe"
-              echo "ANDROID_KEY_PASSWORD=$PROBE_KEY_PASS"
+              echo "ANDROID_KEY_PASSWORD=$PROBE_PASS"
             } >> "$GITHUB_ENV"
-            echo "probe_dryrun throwaway keystore generated (random passwords, not printed)."
+            echo "::add-mask::$PROBE_PASS"
+            echo "probe_dryrun throwaway keystore generated (single random password, not printed)."
           fi
 
       - name: Expo prebuild (android, clean)
