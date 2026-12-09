@@ -1,6 +1,0 @@
-{
-  "status":"partial",
-  "verified":["UI regression retained browser data","corrupt JSON was blocked without overwriting original data","browser data excludes complete API Key","browser backup/export/reset wording and scope are separated from SQLite"],
-  "not_independently_verified":["closing and reopening a real browser profile","frontend static service restart","backend stopped/restarted while exercising browser modules","rapid multi-process browser writes"],
-  "source":"npm run test:ui output; existing tests/ui-regression.mjs"
-}

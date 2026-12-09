@@ -1,5 +1,0 @@
-{
-  "status":"partial",
-  "verified":["backend default host is loopback 127.0.0.1","credential status omits complete Key","invalid Origin 403","dynamic user-facing text is escaped in frontend paths covered by regression","import storage uses safe generated paths","formal SQLite and source assets hashes unchanged"],
-  "not_completed_in_this_acceptance":["unique fake Key full-project/runtime artifact scan","complete request/response/log/URL/database/export/backup/screenshot/temp scan","all upload overwrite and error-stack permutations"]
-}

@@ -1,5 +1,0 @@
-{
-  "status":"verified_by_UI_regression",
-  "verified":["backup label explicitly says browser data","export excludes API Key, SQLite, imported originals and backend paths","clear operations use confirmation and scoped mutations","browser reset preserves SQLite and API configuration","backup is created before clear/reset"],
-  "source":"tests/ui-regression.mjs and frontend/index.html"
-}

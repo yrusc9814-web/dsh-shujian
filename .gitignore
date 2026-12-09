@@ -1,165 +1,44 @@
 # ──────────────────────────────────────────
-# 依赖与构建输出
+# Glint V1 — 基础忽略规则
+# 旧版 Shujian 已归档到标签 archive/shujian-legacy
 # ──────────────────────────────────────────
+
+# 依赖与构建产物
 node_modules/
+.expo/
 dist/
 build/
 coverage/
 .cache/
+.wrangler/
 
-# ──────────────────────────────────────────
 # 环境变量与凭据
-# ──────────────────────────────────────────
 .env
 .env.*
 !.env.example
-ai-config.json
-**/ai-config.json
-*credential*
-*credentials*
-!backend/src/modules/credentials/
-!backend/src/modules/credentials/routes.ts
-!backend/src/modules/credentials/store.ts
-!backend/src/modules/credentials/vault.ts
-!backend/src/modules/credentials/dpapi.ts
-!backend/src/modules/credentials/endpoint.ts
-!backend/src/modules/credentials/connection-probe.ts
-!tests/credentials-api.test.ts
-!tests/credentials-vault-v2.test.ts
-!work/final-acceptance/closeout4-20260803-204800/credential-persistence-results.json
-*secret*
-*secrets*
-*apikey*
-*api-key*
+*.keystore
+*.jks
+*.pem
+*.key
+*.p12
 
-# ──────────────────────────────────────────
-# 数据库文件（正式 SQLite 不进 Git）
-# ──────────────────────────────────────────
+# 本地数据库
 *.sqlite
-*.sqlite-journal
-*.sqlite-wal
-*.sqlite-shm
+*.sqlite-*
 *.db
-*.db-wal
-*.db-shm
+*.db-*
+*-wal
+*-shm
 
-# ──────────────────────────────────────────
-# 用户原始书籍与导入文件（隐私数据，不入库）
-# ──────────────────────────────────────────
-# 注意：源仓库此处使用未锚定的 `books/`，会把 `backend/src/modules/books/`
-# 这一真实源码目录一起隐藏（既不在 git ls-files 也不在 git status），
-# 导致复制出的仓库无法通过 typecheck。本仓库改为锚定到根目录，只忽略根级数据目录。
-/books/
-/books0--副本/
-*.epub
-/data/imports/
-/prisma/imports/
-/imports/
-/uploads/
-/storage/imports/
-/tmp/
-/temp/
-
-# ──────────────────────────────────────────
-# 测试截图（体积大，不入库）
-# ──────────────────────────────────────────
-tests/screenshots/
-
-# ──────────────────────────────────────────
-# 本机专用脚本（含硬编码本机路径，不适合跨机使用）
-# ──────────────────────────────────────────
-.workbench-assets/sync-entry.js
-.workbench-assets/second-round-integrate.js
-
-# ──────────────────────────────────────────
-# 运行时验收脚本（含本机绝对路径）
-# ──────────────────────────────────────────
-work/closeout4-runtime/
-
-# ──────────────────────────────────────────
-# 旧版备份 HTML
-# ──────────────────────────────────────────
-*.bak.html
-小羊咩咩工作台-claude-V1.html
-小羊咩咩工作台-claude-v2.html
-
-# ──────────────────────────────────────────
-# 日志与运行时文件
-# ──────────────────────────────────────────
+# 日志与临时文件
 *.log
-logs/
-*.pid
-typecheck.log
+.tmp/
 
-# ──────────────────────────────────────────
-# Claude 私有数据与 rollback 目录
-# ──────────────────────────────────────────
-.claude/
-rollback/
-**/rollback/
-pre-phase*/
-pre-closeout*/
+# 本地运行状态
+.local-state/
 
-# ──────────────────────────────────────────
-# Prisma 生成缓存
-# ──────────────────────────────────────────
-.prisma/
-
-# ──────────────────────────────────────────
 # 编辑器与 OS 文件
-# ──────────────────────────────────────────
 .DS_Store
 Thumbs.db
 .vscode/
 .idea/
-
-# ──────────────────────────────────────────
-# DSH-书见 baseline 安全补充（VAN-61）
-# 源仓库 vivi-workbench 的 .tmp-* / backups / data / test-results 未被忽略，
-# 是已确认的持续性风险；新仓库在此封堵，防止误提交。
-# ──────────────────────────────────────────
-.tmp-*
-.tmp/
-backups/
-/data/
-# 锚定到仓库根：源仓库的 test-results 产物都在根目录；
-# work/ 下存在已 tracked 的 test-results.json 验收证据，不能被忽略。
-/test-results/
-/test-results.*
-/test-result.txt
-work/books-import-staging-*/
-books-import-staging-*/
-
-# 运行态与凭据材料
-*.sqlite.bak*
-*.sqlite.backup*
-*.sqlite.bak-before-*
-*-wal
-*-shm
-vault/
-**/vault/
-vault-v2/
-**/vault-v2/
-*.pem
-*.key
-*.pfx
-*credential*.json
-*credentials*.json
-.env
-.env.local
-.env.*.local
-
-# 本仓库本地运行态（VAN-61 隔离：凭据 / 天气配置 / 导入数据都落在这里）
-.local-state/
-
-# Agent / 工具产物
-.claude/
-.finch/
-.cursor/
-worktrees/
-
-# ──────────────────────────────────────────
-# 末尾白名单（必须放在最后：gitignore 后匹配者优先）
-# 覆盖上面 *credential*.json 等宽泛规则，放行已确认的非凭据内容。
-# ──────────────────────────────────────────
-!work/final-acceptance/closeout4-20260803-204800/credential-persistence-results.json

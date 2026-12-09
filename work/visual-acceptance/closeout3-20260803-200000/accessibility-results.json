@@ -1,7 +1,0 @@
-{
-  "keyboard": ["week tabs ArrowLeft/ArrowRight/Home/End","news title Enter","side footer Enter","Escape for settings/assistant/modal/sidebar"],
-  "focusManagement": ["settings entry/trap/Escape/restore","assistant entry/trap/Escape/restore","ordinary modal entry/trap/Escape/restore"],
-  "structure": ["duplicate IDs: 0","broken aria references: 0","unnamed controls: 0","small controls: 0","focus-visible present"],
-  "forms": ["labels associated","invalid field aria-invalid and role=alert","invalid field receives focus","error clears after correction"],
-  "result": "passed in existing UI regression"
-}

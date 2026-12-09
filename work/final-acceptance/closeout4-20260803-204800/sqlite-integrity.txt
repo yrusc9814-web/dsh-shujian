@@ -1,3 +1,0 @@
-D:/Vanta-pro/工作台/prisma/workbench.sqlite|503808|2026-07-31 14:54:02.337837000 +0800
-WAL|absent
-SHM|absent

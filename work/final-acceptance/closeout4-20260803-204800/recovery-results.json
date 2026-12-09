@@ -1,5 +1,0 @@
-{
-  "status":"partial",
-  "verified_by_existing_tests":["corrupt browser JSON is blocked","invalid Origin is rejected","import stale task recovery is implemented","temporary database cleanup is covered in tests"],
-  "not_completed_in_this_acceptance":["SQLite/config/import-directory permission failures","non-JSON/400/404/409/422/429/500/timeout/cancel full matrix","recovery of an in-flight import after actual backend restart"]
-}
