@@ -4,7 +4,7 @@
  * 只从 `../index` 导入，确保对外出口完整。
  * 所有弯引号与特殊标点一律用 `\uXXXX` 转义书写，禁止直接粘贴智能引号。
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   alignQuestionToLocalBook,
@@ -453,6 +453,59 @@ describe('alignQuestionToLocalBook -- 取消与参数校验', () => {
       await expect(
         alignQuestionToLocalBook(question, CHAPTERS, { yieldEveryParagraphs: invalid }),
       ).rejects.toBeInstanceOf(RangeError);
+    }
+  });
+
+  it('宿主 setTimeout 缺失时安全退化为微任务（扫描仍正确完成）', async () => {
+    // 惰性读取的意义：模块加载后置空全局定时器也必须走到退化分支。
+    vi.stubGlobal('setTimeout', undefined);
+    try {
+      const question: AlignableQuestion = {
+        id: 'q-no-timer',
+        evidenceQuote: '第二章第三段',
+        chapterIndex: 1,
+      };
+      // yieldEveryParagraphs: 1 → 每扫一段就让出一次，必然走进退化分支。
+      const alignment = await alignQuestionToLocalBook(
+        question,
+        [
+          chapter(0, '小章', '无关内容。'),
+          chapter(1, '第二章', '第二章第一段。', '第二章第二段。', '第二章第三段。'),
+        ],
+        { yieldEveryParagraphs: 1 },
+      );
+      expect(alignment.status).toBe('aligned');
+      expect(alignment.locator).toEqual({ chapterIndex: 1, paragraphIndex: 2 });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('宿主 setTimeout 缺失时退化分支同样响应取消（让出后检查 aborted）', async () => {
+    vi.stubGlobal('setTimeout', undefined);
+    try {
+      const big = chapter(
+        0,
+        '大章',
+        ...Array.from({ length: 30 }, (_unused, i) => `第${i}段内容。`),
+      );
+      // 前几次 aborted 检查放行，让扫描真实走到「让出」这一步后再置位取消。
+      let checks = 0;
+      const signal = {
+        get aborted() {
+          checks += 1;
+          return checks >= 5;
+        },
+      };
+      const promise = alignQuestionToLocalBook(
+        { id: 'q-no-timer-abort', evidenceQuote: '不存在的引文', chapterIndex: 0 },
+        [big],
+        { signal, yieldEveryParagraphs: 1 },
+      );
+      await expect(promise).rejects.toBeInstanceOf(EvidenceAlignmentAbortedError);
+      expect(checks).toBeGreaterThanOrEqual(5);
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 });

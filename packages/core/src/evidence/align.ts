@@ -108,16 +108,18 @@ function resolveYieldEveryParagraphs(value: number | undefined): number {
 type HostSetTimeout = (handler: () => void, ms?: number) => unknown;
 
 /**
- * 从全局作用域取 `setTimeout`。
+ * 让出一次事件循环，避免长扫描卡住 UI / 请求线程。
  *
  * `packages/core` 的 `lib` 只有 `ES2022`、`types: []`，不引入 DOM / Node 全局类型；
- * 这里只声明实际用到的宿主能力，调用时 `this` 仍是 `globalThis`。
+ * 这里只声明实际用到的宿主能力。`setTimeout` 每次调用时从 `globalThis`
+ * **惰性**读取（不在模块加载时捕获）：测试用 `vi.stubGlobal` 把定时器置空，
+ * 或宿主缺失时安全退化成微任务，绝不抛「not a function」。
  */
-const hostSetTimeout = (globalThis as unknown as { readonly setTimeout: HostSetTimeout })
-  .setTimeout;
-
-/** 让出一次事件循环，避免长扫描卡住 UI / 请求线程。 */
 function yieldToEventLoop(): Promise<void> {
+  const hostSetTimeout = (globalThis as { setTimeout?: HostSetTimeout }).setTimeout;
+  if (typeof hostSetTimeout !== 'function') {
+    return Promise.resolve();
+  }
   return new Promise<void>((resolve) => {
     hostSetTimeout(() => {
       resolve();

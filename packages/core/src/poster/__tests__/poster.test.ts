@@ -103,6 +103,29 @@ function numbersInPathD(d: string): number[] {
   return [...d.matchAll(/-?\d+(?:\.\d+)?/g)].map((match) => Number.parseFloat(match[0]));
 }
 
+/**
+ * 是否含孤立代理码元（合法代理对不算）。
+ *
+ * 正则 `[\uD800-\uDFFF]` 会同时命中合法代理对的两半，因此必须按码元成对判定。
+ */
+function hasLoneSurrogate(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    const unit = text.charCodeAt(i);
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      const next = text.charCodeAt(i + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) {
+        return true;
+      }
+      i += 1;
+      continue;
+    }
+    if (unit >= 0xdc00 && unit <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
 describe('海报色板与 WCAG 对比度', () => {
   it('11 个 hue 键与 hex 逐字等于 DESIGN.md', () => {
     expect(Object.keys(POSTER_HUES).sort()).toEqual(Object.keys(EXPECTED_HUE_HEX).sort());
@@ -560,8 +583,7 @@ describe('变体规则与 XML 安全', () => {
     expect(svg.slice(textStart, textEnd).indexOf('<', 1)).toBe(-1);
   });
 
-  it('超长 title 截断到 18 字符 + …（截断发生在转义之前）', () => {
-    const longTitle = '一二三四五六七八九十甲乙丙丁戊己庚辛壬癸';
+  it('超长 title 截断到 18 字符 + …（截断发生在转义之前）', () => {    const longTitle = '一二三四五六七八九十甲乙丙丁戊己庚辛壬癸';
     expect(longTitle.length).toBe(20);
     const spec = generatePosterCoverSpec(posterInput({ title: longTitle }));
     expect(spec.text?.content).toBe('一二三四五六七八九十甲乙丙丁戊己庚辛…');
@@ -574,6 +596,32 @@ describe('变体规则与 XML 安全', () => {
     expect(title.length).toBe(18);
     const spec = generatePosterCoverSpec(posterInput({ title }));
     expect(spec.text?.content).toBe(title);
+  });
+
+  it('按 Unicode 码点截断：第 18 位为双码元汉字时绝不切裂代理对', () => {
+    // `𠮷`（U+20BB7）占 2 个 UTF-16 码元，是第 18 个「字符」。
+    const title = '一二三四五六七八九十甲乙丙丁戊己庚\u{20BB7}末';
+    expect([...title]).toHaveLength(19);
+    expect(title.length).toBe(20); // UTF-16 码元数比码点数多 1。
+    const spec = generatePosterCoverSpec(posterInput({ title }));
+    const content = spec.text?.content ?? '';
+    expect(content).toBe('一二三四五六七八九十甲乙丙丁戊己庚\u{20BB7}…');
+    // 无孤立代理码元（合法代理对必须保留），且码点完整。
+    expect(hasLoneSurrogate(content)).toBe(false);
+    expect([...content]).toHaveLength(19);
+    expect([...content][17]).toBe('\u{20BB7}');
+    // 渲染出的 SVG 同样不含孤立代理。
+    const svg = renderPosterCoverSvg(posterInput({ title }));
+    expect(hasLoneSurrogate(svg)).toBe(false);
+  });
+
+  it('恰好 18 个码点但含双码元汉字：不截断、不追加省略号', () => {
+    const title = '一二三四五六七八九十甲乙丙丁戊己\u{20BB7}庚';
+    expect([...title]).toHaveLength(18);
+    expect(title.length).toBe(19);
+    const spec = generatePosterCoverSpec(posterInput({ title }));
+    expect(spec.text?.content).toBe(title);
+    expect(hasLoneSurrogate(spec.text?.content ?? '')).toBe(false);
   });
 
   it('空白 title 的 large 不输出 <text>', () => {

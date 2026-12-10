@@ -206,8 +206,12 @@ function assertPosterMotif(motif: PosterMotif): PosterMotif {
 }
 
 /**
- * title 预处理：trim 后为空返回 null（不输出 `<text>`）；否则先截断到
- * 18 字符（截断发生在转义之前）并追加 `…`，转义由组装阶段统一进行。
+ * title 预处理：trim 后为空返回 null（不输出 `<text>`）；否则按 **Unicode 码点**
+ * 截断到 18 个码点（截断发生在转义之前）并追加 `…`，转义由组装阶段统一进行。
+ *
+ * 必须用 `Array.from`（码点数组）而不是 `slice`（UTF-16 码元）：CJK 扩展 B
+ * 汉字（如 `𠮷`，U+20BB7）占 2 个码元，按码元切会把代理对劈成孤立代理，
+ * 渲染出 `�` 并破坏 XML 文本。
  */
 function resolveTitleText(title: string | undefined): string | null {
   if (typeof title !== 'string') {
@@ -217,10 +221,11 @@ function resolveTitleText(title: string | undefined): string | null {
   if (trimmed.length === 0) {
     return null;
   }
-  if (trimmed.length <= TITLE_MAX_CHARS) {
+  const codePoints = Array.from(trimmed);
+  if (codePoints.length <= TITLE_MAX_CHARS) {
     return trimmed;
   }
-  return `${trimmed.slice(0, TITLE_MAX_CHARS)}${TITLE_ELLIPSIS}`;
+  return `${codePoints.slice(0, TITLE_MAX_CHARS).join('')}${TITLE_ELLIPSIS}`;
 }
 
 // ---------------------------------------------------------------------------

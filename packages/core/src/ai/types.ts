@@ -230,7 +230,8 @@ export const DEFAULT_AI_BASE_URLS: Readonly<Record<AiProvider, string>> = {
 /**
  * 解析配置快照：
  * - `apiKey` 原样保留（`trim()` 仅用于判空，不改动存储值，避免破坏签名）；
- * - `model` / `baseUrl` trim 后为空回落厂商默认，`baseUrl` 去掉末尾全部 `/`；
+ * - `model` / `baseUrl` trim 后为空回落厂商默认；`model` 保存 trim 后的值，
+ *   `baseUrl` 保存 trim 后并去掉末尾全部 `/` 的值；
  * - `timeoutMs` 非整数 / 越界（<1 或 >120000）回落默认 20000；
  * - 不在这里做 provider 运行时校验：`buildAiRequest` / `extractAiResponseText`
  *   的 switch `default` 分支负责兜底（provider 在类型上已限定）。
@@ -243,8 +244,10 @@ export function resolveAiConfig(config: AiClientConfig): ResolvedAiConfig {
   return {
     provider: config.provider,
     apiKey: config.apiKey,
-    model: trimmedModel.length === 0 ? fallbackModel : config.model!,
-    baseUrl: trimmedBaseUrl.length === 0 ? fallbackBaseUrl : stripTrailingSlashes(config.baseUrl!),
+    // 保存 trim 后的值：`'  gpt-4o-mini  '` 直接拼进 URL / body 会带上空白。
+    model: trimmedModel.length === 0 ? fallbackModel : trimmedModel,
+    // 先 trim 再剥后缀斜杠：`'  https://proxy.example.com/v1/  '` 必须变成干净 URL。
+    baseUrl: trimmedBaseUrl.length === 0 ? fallbackBaseUrl : stripTrailingSlashes(trimmedBaseUrl),
     timeoutMs: resolveTimeoutMs(config.timeoutMs),
     fetch: config.fetch,
     signal: config.signal,

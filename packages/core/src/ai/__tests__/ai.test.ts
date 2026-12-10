@@ -259,7 +259,7 @@ describe('resolveAiConfig 配置解析', () => {
     }
   });
 
-  it('自定义 model / baseUrl / timeoutMs 原样生效并剥离 baseUrl 末尾斜杠', () => {
+  it('自定义 model / baseUrl / timeoutMs 生效：model 与 baseUrl 保存 trim 后的值', () => {
     const resolved = resolveAiConfig({
       provider: 'openai_compatible',
       apiKey: SECRET,
@@ -267,9 +267,20 @@ describe('resolveAiConfig 配置解析', () => {
       baseUrl: 'https://proxy.example.com/v1///',
       timeoutMs: 5_000,
     });
-    expect(resolved.model).toBe(' my-model ');
+    expect(resolved.model).toBe('my-model');
     expect(resolved.baseUrl).toBe('https://proxy.example.com/v1');
     expect(resolved.timeoutMs).toBe(5_000);
+  });
+
+  it('带首尾空白的 model / baseUrl 被 trim（含末尾斜杠剥离）', () => {
+    const resolved = resolveAiConfig({
+      provider: 'openai_compatible',
+      apiKey: SECRET,
+      model: '  gpt-4o-mini  ',
+      baseUrl: '  https://proxy.example.com/v1/  ',
+    });
+    expect(resolved.model).toBe('gpt-4o-mini');
+    expect(resolved.baseUrl).toBe('https://proxy.example.com/v1');
   });
 
   it('model / baseUrl 空白回落默认，apiKey 原样保留不 trim', () => {
@@ -529,7 +540,7 @@ describe('extractAiResponseText 响应文本提取', () => {
     expect(extractAiResponseText(resolvedFor('gemini'), { candidates: 9 })).toBeNull();
   });
 
-  it('anthropic：content[] 中 type=text 的片段拼接', () => {
+  it('anthropic：content[] 中 type=text 的片段拼接（保留纯空白分段）', () => {
     const payload = {
       content: [
         { type: 'text', text: '{"a":' },
@@ -538,7 +549,36 @@ describe('extractAiResponseText 响应文本提取', () => {
         { type: 'text', text: '   ' },
       ],
     };
-    expect(extractAiResponseText(resolvedFor('anthropic'), payload)).toBe('{"a":1}');
+    expect(extractAiResponseText(resolvedFor('anthropic'), payload)).toBe('{"a":1}   ');
+  });
+
+  it('anthropic / gemini：多块含空格片段拼接后保留块间空白', () => {
+    const anthropicPayload = {
+      content: [
+        { type: 'text', text: 'Hello' },
+        { type: 'text', text: ' ' },
+        { type: 'text', text: 'world' },
+      ],
+    };
+    expect(extractAiResponseText(resolvedFor('anthropic'), anthropicPayload)).toBe('Hello world');
+
+    const geminiPayload = {
+      candidates: [
+        {
+          content: {
+            parts: [{ text: ' 你好' }, { text: '\n' }, { text: '世界 ' }],
+          },
+        },
+      ],
+    };
+    expect(extractAiResponseText(resolvedFor('gemini'), geminiPayload)).toBe(' 你好\n世界 ');
+  });
+
+  it('gemini：纯空白分段拼接后 trim 为空仍判 null', () => {
+    const payload = {
+      candidates: [{ content: { parts: [{ text: ' ' }, { text: '\n' }, { text: '  ' }] } }],
+    };
+    expect(extractAiResponseText(resolvedFor('gemini'), payload)).toBeNull();
   });
 
   it('anthropic：缺 content / content 非数组 / 无文本片段 → null', () => {
@@ -1129,6 +1169,59 @@ describe('performAiRequest 传输层（超时 / 取消 / 状态码 / 网络）',
     const error = await expectAiError(performAiRequest(config, { url: 'https://x', headers: {}, body: '{}' }));
     expect(error.code).toBe('ai.network');
     expect(error.message.includes('stream')).toBe(false);
+  });
+
+  it('200 响应头后 text() 挂起 → 超时仍触发 ai.timeout（不挂起）', async () => {
+    vi.useFakeTimers();
+    const fetchFn = vi.fn(async (): Promise<AiFetchResponse> => ({
+      status: 200,
+      text: () => new Promise<string>(() => undefined),
+    }));
+    const config = configWith(fetchFn, { timeoutMs: 4_000 });
+    const pending = performAiRequest(config, { url: 'https://x', headers: {}, body: '{}' });
+    const assertion = expectAiError(pending).then((error) => {
+      expect(error.code).toBe('ai.timeout');
+      expect(error.statusCode).toBeUndefined();
+      expect(error.message.includes('stream')).toBe(false);
+    });
+    await vi.advanceTimersByTimeAsync(4_000);
+    await assertion;
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+  });
+
+  it('200 响应头后 text() 挂起期间外部 abort → ai.timeout（清理监听）', async () => {
+    let listener: (() => void) | null = null;
+    let abortedFlag = false;
+    const removeEventListener = vi.fn((_type: 'abort', fn: () => void) => {
+      expect(fn).toBe(listener);
+    });
+    const signal: AiAbortSignal = {
+      get aborted() {
+        return abortedFlag;
+      },
+      addEventListener: (type, fn) => {
+        expect(type).toBe('abort');
+        listener = fn;
+      },
+      removeEventListener: (type, fn) => removeEventListener(type, fn),
+    };
+    const fetchFn = vi.fn(async (): Promise<AiFetchResponse> => ({
+      status: 200,
+      text: () => new Promise<string>(() => undefined),
+    }));
+    const config = configWith(fetchFn, { signal });
+    const pending = performAiRequest(config, { url: 'https://x', headers: {}, body: '{}' });
+    const assertion = expectAiError(pending).then((error) => {
+      expect(error.code).toBe('ai.timeout');
+      expect(removeEventListener).toHaveBeenCalledTimes(1);
+    });
+    // 让 fetch 先 resolve、进入 text() 等待，再触发取消。
+    await vi.waitFor(() => {
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+    });
+    abortedFlag = true;
+    listener!();
+    await assertion;
   });
 
   it('resolveHostAiFetch：node 环境返回函数；stub undefined 后返回 null', async () => {

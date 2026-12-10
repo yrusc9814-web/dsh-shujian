@@ -22,7 +22,6 @@ import type {
   AiAbortSignal,
   AiErrorCode,
   AiFetchLike,
-  AiFetchResponse,
   AiProvider,
   ResolvedAiConfig,
 } from './types';
@@ -175,19 +174,25 @@ function isNonEmptyTrimmedText(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
-/** 按序拼接数组元素中所有 string 类型的 `text` 字段；无可拼接内容 → `null`。 */
+/**
+ * 按序拼接数组元素中所有 string 类型的 `text` 字段；拼接后 trim 为空 → `null`。
+ *
+ * 纯空白片段（`' '` / `'\n'`）在流式分段里很常见，绝不能丢弃：直接丢掉会
+ * 把两段词粘在一起（"foo" + " " + "bar" → "foobar"）。是否「空回复」只在
+ * 拼接完成后判定。
+ */
 function joinTextParts(parts: unknown): string | null {
   if (!Array.isArray(parts)) {
     return null;
   }
   const collected: string[] = [];
   for (const part of parts) {
-    if (isPlainRecord(part) && isNonEmptyTrimmedText(part.text)) {
+    if (isPlainRecord(part) && typeof part.text === 'string') {
       collected.push(part.text);
     }
   }
   const joined = collected.join('');
-  return collected.length > 0 ? joined : null;
+  return joined.trim().length === 0 ? null : joined;
 }
 
 /**
@@ -234,14 +239,15 @@ export function extractAiResponseText(config: ResolvedAiConfig, payload: unknown
       if (!isPlainRecord(payload) || !Array.isArray(payload.content)) {
         return null;
       }
+      // 纯空白分段同样保留（理由见 joinTextParts）；空回复统一在拼接后判定。
       const collected: string[] = [];
       for (const block of payload.content) {
-        if (isPlainRecord(block) && block.type === 'text' && isNonEmptyTrimmedText(block.text)) {
+        if (isPlainRecord(block) && block.type === 'text' && typeof block.text === 'string') {
           collected.push(block.text);
         }
       }
       const joined = collected.join('');
-      return collected.length > 0 ? joined : null;
+      return joined.trim().length === 0 ? null : joined;
     }
     default: {
       // 非法 provider：静默返回 null，不抛。
@@ -268,21 +274,30 @@ function mapStatusToErrorCode(status: number): AiErrorCode {
   return 'ai.network';
 }
 
+/** 单条传输成功的产物：响应状态码 + 已读完的文本体。 */
+interface FinishedAiResponse {
+  readonly status: number;
+  readonly bodyText: string;
+}
+
 /** 读取外部取消状态（用函数间接读取，避免 TS 对 readonly 属性的跨 await 收窄）。 */
 function isSignalAborted(signal: AiAbortSignal | undefined): boolean {
   return signal !== undefined && signal.aborted;
 }
 
 /**
- * 执行一次 AI HTTP 请求（单发，无重试）：
- * 1. 解析 fetch 实现（配置注入优先，否则惰性回退宿主 fetch），缺失 → `ai.network`；
- * 2. 外部 signal 已取消 → `ai.timeout`（fetch 0 次）；
- * 3. 定时器（惰性 `globalThis.setTimeout`）与 abort 监听竞速；fetch 的同步抛错经
- *    `Promise.resolve().then(...)` 转为 `ai.network`；
- * 4. 非 2xx 按映射抛：401/403 → `ai.auth_expired`；429 → `ai.too_busy`；
- *    408 → `ai.timeout`；5xx / 其它 → `ai.network`（均带 statusCode）；
- * 5. `text()` 失败 → `ai.network`；空 / 全空白 → `ai.parse_failed`；
- * 6. 响应回来后再查一次 `signal.aborted` → `ai.timeout`（响应后才取消也算取消）。
+ * 执行一次 AI HTTP 请求（单发，无重试）。
+ *
+ * 关键点：**完整传输生命周期**（`fetchImpl(...)` → 状态码判定 → `response.text()`）
+ * 都在同一组超时定时器与同一个 abort 监听（以及同一个 `AbortSignal`）之下竞速：
+ * - 只要上游迟迟不给响应头、或给了 200 后响应体卡住、或读体期间外部取消，
+ *   都会立刻 reject `AiClientError('ai.timeout')`，绝不让 HTTP 请求挂起；
+ * - 定时器 / 监听在唯一收尾点统一清理，不泄漏；
+ * - 任何底层失败（fetch reject / 同步抛错 / text() reject）都转成静态
+ *   `ai.network`，绝不保留 `cause` 或上游内容。
+ *
+ * 状态码映射：401/403 → `ai.auth_expired`；429 → `ai.too_busy`；408 → `ai.timeout`；
+ * 5xx / 其它非 2xx → `ai.network`（均带 statusCode）。空 / 全空白响应体 → `ai.parse_failed`。
  */
 export async function performAiRequest(
   config: ResolvedAiConfig,
@@ -299,22 +314,14 @@ export async function performAiRequest(
     throw new AiClientError('ai.timeout', config.provider);
   }
 
-  const response = await raceAiFetch(config, request, fetchImpl, signal);
+  const finished = await raceAiTransport(config, request, fetchImpl, signal);
 
-  if (response.status < 200 || response.status > 299) {
-    const code = mapStatusToErrorCode(response.status);
-    throw new AiClientError(code, config.provider, { statusCode: response.status });
+  if (finished.status < 200 || finished.status > 299) {
+    const code = mapStatusToErrorCode(finished.status);
+    throw new AiClientError(code, config.provider, { statusCode: finished.status });
   }
 
-  let rawText: string;
-  try {
-    rawText = await response.text();
-  } catch {
-    // 响应体读取失败按网络错误处理（不透传任何底层信息）。
-    throw new AiClientError('ai.network', config.provider);
-  }
-
-  if (rawText.trim().length === 0) {
+  if (finished.bodyText.trim().length === 0) {
     // 空 / 全空白响应体无法解析（契约步骤 7）。
     throw new AiClientError('ai.parse_failed', config.provider);
   }
@@ -324,7 +331,7 @@ export async function performAiRequest(
     throw new AiClientError('ai.timeout', config.provider);
   }
 
-  return rawText;
+  return finished.bodyText;
 }
 
 /** 竞速收尾：清定时器 + 移除已登记的 abort 监听（均需判空，保证分支可覆盖）。 */
@@ -342,18 +349,23 @@ function teardownRace(
 }
 
 /**
- * fetch 竞速：定时器 / abort 监听 / fetch 三方竞速，收尾时清定时器并移除监听。
- * - fetch reject（任何原因）→ `ai.network`（绝不保留 cause）；
+ * 完整传输生命周期竞速：定时器 / abort 监听 / 传输任务三方竞速，收尾时
+ * 清定时器并移除监听（单点收尾，绝不泄漏）。
+ *
+ * 传输任务本身包含 `fetchImpl(...)` → 状态码透传 → `response.text()`：
+ * - 上游迟迟不给响应头 → 超时 / 取消生效；
+ * - 给了 200 但响应体卡住 → 同一个超时 / 取消同样立刻 reject；
+ * - fetch reject / 同步抛错 / `text()` reject → `ai.network`（绝不保留 cause）；
  * - 定时器或 abort 监听先到 → `ai.timeout`；
  * - `setTimeout` 缺失 → `ai.network`。
  */
-function raceAiFetch(
+function raceAiTransport(
   config: ResolvedAiConfig,
   request: AiHttpRequest,
   fetchImpl: AiFetchLike,
   signal: AiAbortSignal | undefined,
-): Promise<AiFetchResponse> {
-  return new Promise<AiFetchResponse>((resolve, reject) => {
+): Promise<FinishedAiResponse> {
+  return new Promise<FinishedAiResponse>((resolve, reject) => {
     const provider = config.provider;
     const setTimeoutFn = readHostSetTimeout();
     if (setTimeoutFn === null) {
@@ -367,13 +379,13 @@ function raceAiFetch(
     let settled = false;
 
     /** 先到者胜：收尾后把结果转交给外层 Promise。 */
-    const finishWith = (outcome: Promise<AiFetchResponse>): void => {
+    const finishWith = (value: FinishedAiResponse): void => {
       if (settled) {
         return;
       }
       settled = true;
       teardownRace(clearTimeoutFn, timer, removeAbortListener);
-      outcome.then(resolve, reject);
+      resolve(value);
     };
 
     /** 先到者胜（失败路径）：收尾后 reject（错误必须是安全表内的静态错误）。 */
@@ -402,27 +414,33 @@ function raceAiFetch(
       }
     }
 
-    // fetch 的同步抛错必须转成 `ai.network`：用微任务包一层。
     const init: AiFetchRequestInitLike = {
       method: 'POST',
       headers: request.headers,
       body: request.body,
       ...(signal !== undefined ? { signal } : {}),
     };
+    // fetch 的同步抛错与 text() reject 都必须转成静态 `ai.network`：
+    // 整条传输链（请求 + 读体）统一收敛，绝不透传底层信息。
+    const failWithNetwork = (): void => {
+      finishWithFailure(new AiClientError('ai.network', provider));
+    };
     void Promise.resolve()
       .then(() => fetchImpl(request.url, init))
       .then(
-        (response) => {
-          finishWith(Promise.resolve(response));
-        },
-        () => {
-          finishWithFailure(new AiClientError('ai.network', provider));
-        },
+        (response) =>
+          response.text().then(
+            (bodyText) => {
+              finishWith({ status: response.status, bodyText });
+            },
+            failWithNetwork,
+          ),
+        failWithNetwork,
       );
   });
 }
 
-/** `raceAiFetch` 内部构造的请求参数形状（复用平台无关类型，避免引入 DOM Headers）。 */
+/** `raceAiTransport` 内部构造的请求参数形状（复用平台无关类型，避免引入 DOM Headers）。 */
 type AiFetchRequestInitLike = {
   readonly method: 'POST';
   readonly headers: Readonly<Record<string, string>>;
