@@ -6,13 +6,20 @@ export default defineConfig({
     include: ['src/**/__tests__/**/*.test.ts'],
     coverage: {
       provider: 'v8',
-      // 显式 include 会把 copy 目录下的全部源码纳入统计（即使个别文件未被测试直接导入），
-      // 因此 100% 阈值是真实的全量覆盖率要求，而不是只覆盖被测到的那部分文件。
-      include: ['src/copy/**/*.ts'],
+      // 显式 include 会把 src 下全部源码纳入统计（即使个别文件未被测试直接导入），
+      // 因此阈值是真实的全量覆盖率要求，而不是只覆盖被测到的那部分文件。
+      include: ['src/**/*.ts'],
       exclude: [
         // 纯 re-export 桶文件不含可执行语句，纳入统计只会显示 0% 噪音。
+        'src/index.ts',
         'src/copy/index.ts',
-        'src/copy/**/__tests__/**',
+        'src/book-pack/index.ts',
+        'src/evidence/index.ts',
+        'src/parser/index.ts',
+        // M1-5 才落地积分规则，当前只有冻结的空壳，不参与本批统计。
+        'src/scoring/index.ts',
+        'src/**/__tests__/**',
+        'src/**/*.d.ts',
       ],
       reporter: ['text'],
       thresholds: {
