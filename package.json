@@ -13,10 +13,15 @@
   "scripts": {
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "npm run test --workspaces --if-present",
-    "check:arch": "node scripts/check-arch.mjs"
+    "check:arch": "node scripts/check-arch.mjs",
+    "check:glyphs": "node scripts/check-serif-glyphs.mjs",
+    "lint": "eslint apps/mobile"
   },
   "devDependencies": {
-    "typescript": "~5.9.3"
+    "@expo-google-fonts/noto-serif-sc": "^0.4.4",
+    "eslint": "9.39.5",
+    "typescript": "~5.9.3",
+    "typescript-eslint": "8.75.0"
   },
   "overrides": {
     "react": "19.2.3",

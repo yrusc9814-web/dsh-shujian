@@ -56,6 +56,7 @@ import {
   minimum,
   round1,
 } from '../src/probe/stats';
+import { SerifText } from '../src/theme';
 
 const FELT = '#0E3B2C';
 const RUST = '#C9500F';
@@ -540,7 +541,7 @@ export default function ReaderProbeScreen(): React.JSX.Element {
 
       <View style={[styles.resultPanel, { paddingBottom: insets.bottom > 0 ? 8 : 12 }]}>
         <View style={styles.resultHeaderRow}>
-          <Text style={styles.resultTitle}>墨滴快照压测</Text>
+          <SerifText style={styles.resultTitle}>墨滴快照压测</SerifText>
           <Text style={styles.resultParam}>
             {`${Math.round(windowWidth)}×${Math.round(windowHeight)} dp · ${phase === 'idle' ? '待机' : phase === 'capturing' ? '快照中' : '扩散中'}`}
           </Text>
@@ -751,7 +752,6 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
   },
   resultTitle: {
-    fontFamily: 'NotoSerifSC_400Regular',
     fontSize: 19.5,
     lineHeight: 25,
     color: '#17171A',

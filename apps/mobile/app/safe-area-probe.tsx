@@ -15,6 +15,8 @@ import { StatusBar } from 'expo-status-bar';
 import { Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { SerifText } from '../src/theme';
+
 const colors = {
   baize: '#0E3B2C',
   onBaize: '#FFFFFF',
@@ -31,8 +33,6 @@ const colors = {
   leaf: '#1F7A4D',
   cobalt: '#2457E6',
 } as const;
-
-const SERIF = 'NotoSerifSC_400Regular';
 
 interface InsetRow {
   readonly key: string;
@@ -81,7 +81,7 @@ export default function SafeAreaProbeScreen(): React.JSX.Element {
           <Text style={styles.headerHint}>targetSdk 36 · edge-to-edge</Text>
         </View>
 
-        <Text style={styles.title}>安全区校验</Text>
+        <SerifText style={styles.title}>安全区校验</SerifText>
         <Text style={styles.subtitle}>
           {`窗口 ${Math.round(width)}×${Math.round(height)} dp · scale ${scale.toFixed(2)} · fontScale ${fontScale.toFixed(2)}`}
         </Text>
@@ -113,7 +113,7 @@ export default function SafeAreaProbeScreen(): React.JSX.Element {
 
           <View style={styles.hairline} />
 
-          <Text style={styles.notesTitle}>判定提示</Text>
+          <SerifText style={styles.notesTitle}>判定提示</SerifText>
           <Text style={styles.note}>
             {`顶部 ${insets.top}dp → 屏幕内容从此处开始，状态栏完整可见、未被绘制内容覆盖。`}
           </Text>
@@ -128,7 +128,7 @@ export default function SafeAreaProbeScreen(): React.JSX.Element {
         </View>
 
         <View style={styles.diagramBlock}>
-          <Text style={styles.diagramTitle}>防遮挡可视化</Text>
+          <SerifText style={styles.diagramTitle}>防遮挡可视化</SerifText>
           <View style={styles.diagramFrame}>
             <View style={[styles.diagramBar, { height: Math.max(insets.top, 6), backgroundColor: colors.rust }]}>
               <Text style={styles.diagramBarText}>top</Text>
@@ -210,7 +210,6 @@ const styles = StyleSheet.create({
     fontSize: 11.5,
   },
   title: {
-    fontFamily: SERIF,
     fontSize: 34,
     lineHeight: 40,
     color: colors.onBaize,
@@ -291,7 +290,6 @@ const styles = StyleSheet.create({
     marginVertical: 14,
   },
   notesTitle: {
-    fontFamily: SERIF,
     fontSize: 19.5,
     lineHeight: 25,
     color: colors.ink,
@@ -308,7 +306,6 @@ const styles = StyleSheet.create({
     marginTop: 20,
   },
   diagramTitle: {
-    fontFamily: SERIF,
     fontSize: 23,
     lineHeight: 28,
     color: colors.onBaize,

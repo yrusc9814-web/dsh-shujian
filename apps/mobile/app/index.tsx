@@ -13,9 +13,9 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { lockBootTiming, type BootTiming } from '../src/probe/boot-timing';
 import { PROBE_COVERS } from '../src/probe/covers';
-import { SERIF_FONT_FAMILY } from '../src/probe/reader-font';
 import { runSqliteWalProbe, type SqliteProbeResult } from '../src/probe/sqlite';
 import { round1 } from '../src/probe/stats';
+import { SerifText } from '../src/theme';
 
 const colors = {
   baize: '#0E3B2C',
@@ -105,13 +105,13 @@ export default function ProbeHomeScreen(): React.JSX.Element {
         contentContainerStyle={[styles.content, { paddingBottom: insets.bottom + 32 }]}
       >
         <View style={styles.feltHeader}>
-          <Text style={styles.brand}>Glint</Text>
+          <SerifText style={styles.brand}>Glint</SerifText>
           <Text style={styles.tagline}>M0-4 Build Spike · 真机自检台</Text>
         </View>
 
         <View style={styles.sheet}>
           <Text style={styles.sheetEyebrow}>SELF CHECK</Text>
-          <Text style={styles.sheetTitle}>四件套自检</Text>
+          <SerifText style={styles.sheetTitle}>四件套自检</SerifText>
 
           <View style={styles.readoutRow}>
             <Text style={styles.readoutLabel}>JS 加载至首帧渲染耗时</Text>
@@ -168,7 +168,7 @@ export default function ProbeHomeScreen(): React.JSX.Element {
         </View>
 
         <View style={styles.entryBlock}>
-          <Text style={styles.feltSectionTitle}>探针入口</Text>
+          <SerifText style={styles.feltSectionTitle}>探针入口</SerifText>
           {PROBE_ENTRIES.map((entry, index) => (
             <Link key={entry.href} href={entry.href} asChild>
               <Pressable
@@ -178,10 +178,10 @@ export default function ProbeHomeScreen(): React.JSX.Element {
               >
                 <View style={styles.entryTextBlock}>
                   <Text style={styles.entryEyebrow}>{entry.eyebrow}</Text>
-                  <Text style={styles.entryTitle}>{entry.title}</Text>
+                  <SerifText style={styles.entryTitle}>{entry.title}</SerifText>
                   <Text style={styles.entryCaption}>{entry.caption}</Text>
                 </View>
-                <Text style={styles.entryIndex}>{`0${index + 1}`}</Text>
+                <SerifText style={styles.entryIndex}>{`0${index + 1}`}</SerifText>
               </Pressable>
             </Link>
           ))}
@@ -212,7 +212,6 @@ const styles = StyleSheet.create({
     paddingBottom: 18,
   },
   brand: {
-    fontFamily: SERIF_FONT_FAMILY,
     fontSize: 42,
     lineHeight: 46,
     color: colors.sheet,
@@ -239,7 +238,6 @@ const styles = StyleSheet.create({
     marginBottom: 6,
   },
   sheetTitle: {
-    fontFamily: SERIF_FONT_FAMILY,
     fontSize: 28,
     lineHeight: 34,
     color: colors.ink,
@@ -316,7 +314,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 8,
   },
   feltSectionTitle: {
-    fontFamily: SERIF_FONT_FAMILY,
     fontSize: 23,
     lineHeight: 28,
     color: colors.sheet,
@@ -348,7 +345,6 @@ const styles = StyleSheet.create({
     color: colors.onBaize3,
   },
   entryTitle: {
-    fontFamily: SERIF_FONT_FAMILY,
     fontSize: 19.5,
     lineHeight: 25,
     color: colors.sheet,
@@ -361,7 +357,6 @@ const styles = StyleSheet.create({
     marginTop: 2,
   },
   entryIndex: {
-    fontFamily: SERIF_FONT_FAMILY,
     fontSize: 22,
     lineHeight: 26,
     color: colors.onBaize3,

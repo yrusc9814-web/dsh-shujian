@@ -17,5 +17,7 @@ jobs:
           cache: 'npm'
       - run: npm ci
       - run: npm run check:arch
+      - run: npm run check:glyphs
+      - run: npm run lint
       - run: npm run typecheck
       - run: npm test

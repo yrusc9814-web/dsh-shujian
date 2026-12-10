@@ -4,17 +4,17 @@
  * 责任：
  * 1. 在任何业务模块之前记录冷启动起点（./src/probe/boot）；
  * 2. 包好 GestureHandlerRootView → SafeAreaProvider → BottomSheetModalProvider；
- * 3. 用 expo-font 加载真实思源宋体 Regular，并保证 SplashScreen 必定收起
- *    （字体失败 / 超时都走兜底，绝不卡死在启动页）；
+ * 3. 用 expo-font 加载构建期裁剪的思源宋体 Regular 子集
+ *    （assets/fonts/GlintSerifSC-Regular.ttf，约 3 MB），并保证 SplashScreen
+ *    必定收起（字体失败 / 超时都走兜底，绝不卡死在启动页）；
  * 4. 台呢底色 #0E3B2C 铺满全屏，状态栏图标用浅色。
  */
 import 'react-native-gesture-handler';
 // 冷启动时间戳必须最先求值，因此紧随 polyfill 之后（ESM 按 import 顺序求值）。
 import '../src/probe/boot';
 
-// 只从 400Regular 子路径导入：包根的 index.js 会 require 全部 8 个字重
-// （约 118 MB），M0-4 只允许带入 Regular 一个 TTF（14,807,636 B）。
-import { NotoSerifSC_400Regular } from '@expo-google-fonts/noto-serif-sc/400Regular';
+// 字体以 Metro 资源方式引入：只把这一个 ~3 MB 子集 TTF 打进包。
+// 严禁改回 @expo-google-fonts/noto-serif-sc（14.8 MB 全量字库）。
 import { BottomSheetModalProvider } from '@gorhom/bottom-sheet';
 import { useFonts } from 'expo-font';
 import { Stack } from 'expo-router';
@@ -25,6 +25,7 @@ import { StyleSheet, View } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
+import GlintSerifSC from '../assets/fonts/GlintSerifSC-Regular.ttf';
 import { SERIF_FONT_FAMILY } from '../src/probe/reader-font';
 
 /** 字体加载兜底：即使字体模块异常，也会在此时长后强制收起启动页。 */
@@ -37,7 +38,7 @@ void SplashScreen.preventAutoHideAsync().catch(() => {
 
 export default function RootLayout(): React.JSX.Element {
   const [fontsLoaded, fontError] = useFonts({
-    [SERIF_FONT_FAMILY]: NotoSerifSC_400Regular,
+    [SERIF_FONT_FAMILY]: GlintSerifSC,
   });
   const [failsafeElapsed, setFailsafeElapsed] = useState(false);
   const hiddenRef = useRef(false);

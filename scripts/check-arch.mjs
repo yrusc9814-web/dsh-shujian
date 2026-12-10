@@ -13,6 +13,9 @@
  *    - apps/mobile 与 apps/cloud 源码目录不得出现文件名含 scoring 的
  *      .ts/.tsx/.js/.jsx/.mjs 文件；
  *    - 不得重复定义积分规则标识符（import 引用 @glint/core 不算违规）。
+ * D. 中文衬线字体子集：
+ *    - apps/mobile/assets/fonts/GlintSerifSC-Regular.ttf 必须存在；
+ *    - 字节数必须落在 1,000,000–4,500,000 之间。
  */
 
 import fs from 'node:fs';
@@ -43,7 +46,13 @@ function extractMajor(version) {
 // A. apps/mobile/package.json 依赖红线
 // ---------------------------------------------------------------------------
 const MOBILE_PKG_PATH = path.join(REPO_ROOT, 'apps', 'mobile', 'package.json');
-const FORBIDDEN_DEPS = ['expo-blur', 'expo-linear-gradient'];
+const FORBIDDEN_DEPS = ['expo-blur', 'expo-linear-gradient', '@expo-google-fonts/noto-serif-sc'];
+const FORBIDDEN_DEP_REASONS = {
+  'expo-blur': '该依赖被架构红线禁止，请改用其他实现方式。',
+  'expo-linear-gradient': '该依赖被架构红线禁止，请改用其他实现方式。',
+  '@expo-google-fonts/noto-serif-sc':
+    '该包携带 14.8MB 全量 TTF，会把整个字体打进 APK；请使用 apps/mobile/assets/fonts/GlintSerifSC-Regular.ttf 构建期子集。',
+};
 const DEP_FIELDS = ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies'];
 const VERSION_RULES = [
   { name: 'expo', expectedMajor: 57 },
@@ -67,7 +76,7 @@ if (mobilePkg) {
     checkedFieldCount++;
     for (const depName of FORBIDDEN_DEPS) {
       if (Object.hasOwn(deps, depName)) {
-        reportViolation(`apps/mobile/package.json 的 ${field} 中出现禁止依赖 "${depName}"（版本 "${deps[depName]}"）。该依赖被架构红线禁止，请改用其他实现方式。`);
+        reportViolation(`apps/mobile/package.json 的 ${field} 中出现禁止依赖 "${depName}"（版本 "${deps[depName]}"）。${FORBIDDEN_DEP_REASONS[depName]}`);
       }
     }
     for (const rule of VERSION_RULES) {
@@ -199,7 +208,29 @@ for (const v of defViolations) {
 }
 
 // ---------------------------------------------------------------------------
-// C. 输出与退出码
+// D. 中文衬线字体子集（构建期产物）
+// ---------------------------------------------------------------------------
+const SERIF_FONT_PATH = path.join(REPO_ROOT, 'apps', 'mobile', 'assets', 'fonts', 'GlintSerifSC-Regular.ttf');
+const SERIF_FONT_MIN_BYTES = 1_000_000;
+const SERIF_FONT_MAX_BYTES = 4_500_000;
+
+try {
+  const stat = fs.statSync(SERIF_FONT_PATH);
+  if (stat.size <= SERIF_FONT_MIN_BYTES || stat.size >= SERIF_FONT_MAX_BYTES) {
+    reportViolation(
+      `apps/mobile/assets/fonts/GlintSerifSC-Regular.ttf 大小为 ${stat.size.toLocaleString('en-US')} 字节，必须落在 ${SERIF_FONT_MIN_BYTES.toLocaleString('en-US')}–${SERIF_FONT_MAX_BYTES.toLocaleString('en-US')} 字节（不含边界）之间；请重跑 python scripts/build-serif-subset.py。`,
+    );
+  } else {
+    reportOk(`apps/mobile/assets/fonts/GlintSerifSC-Regular.ttf 存在，大小 ${stat.size} 字节`);
+  }
+} catch (err) {
+  reportViolation(
+    `缺少 apps/mobile/assets/fonts/GlintSerifSC-Regular.ttf（或无法读取：${err.message}）；请运行 python scripts/build-serif-subset.py 生成子集。`,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// E. 输出与退出码
 // ---------------------------------------------------------------------------
 for (const line of okLines) console.log(line);
 

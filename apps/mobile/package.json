@@ -9,7 +9,6 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@expo-google-fonts/noto-serif-sc": "^0.4.4",
     "@glint/core": "*",
     "@gorhom/bottom-sheet": "^5.2.14",
     "@shopify/react-native-skia": "2.6.2",

@@ -29,6 +29,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { countHanCharacters, PROBE_ARTICLE } from '../src/probe/article';
+import { SerifText } from '../src/theme';
 
 const colors = {
   baize: '#0E3B2C',
@@ -47,8 +48,6 @@ const colors = {
   rust: '#C9500F',
   leaf: '#1F7A4D',
 } as const;
-
-const SERIF = 'NotoSerifSC_400Regular';
 
 const SNAP_POINTS = ['25%', '55%', '88%'] as const;
 /** 档位描述只用于事件日志与读数，避免与吸附点混写。 */
@@ -123,7 +122,7 @@ export default function SheetProbeScreen(): React.JSX.Element {
           </Link>
           <Text style={styles.headerHint}>@gorhom/bottom-sheet v5</Text>
         </View>
-        <Text style={styles.title}>多档抽屉</Text>
+        <SerifText style={styles.title}>多档抽屉</SerifText>
         <Text style={styles.subtitle}>
           三档吸附 · 键盘避让 · 物理返回键优先关闭
         </Text>
@@ -135,7 +134,7 @@ export default function SheetProbeScreen(): React.JSX.Element {
       >
         <View style={styles.card}>
           <Text style={styles.eyebrow}>SNAP POINTS</Text>
-          <Text style={styles.cardTitle}>当前档位：{isOpen ? (SNAP_LABELS[sheetIndex] ?? `index ${sheetIndex}`) : '已关闭'}</Text>
+          <SerifText style={styles.cardTitle}>当前档位：{isOpen ? (SNAP_LABELS[sheetIndex] ?? `index ${sheetIndex}`) : '已关闭'}</SerifText>
           <Text style={styles.cardBody}>
             {`抽屉内置 BottomSheetTextInput，键盘弹起时用 interactive 行为 + adjustResize 验证避让。`}
           </Text>
@@ -170,7 +169,7 @@ export default function SheetProbeScreen(): React.JSX.Element {
 
         <View style={styles.card}>
           <Text style={styles.eyebrow}>EVENT LOG</Text>
-          <Text style={styles.cardTitle}>交互读数</Text>
+          <SerifText style={styles.cardTitle}>交互读数</SerifText>
           {log.length === 0 ? (
             <Text style={styles.cardBody}>还没有交互。打开抽屉、拖档位、按返回键，这里会按时间倒序记录。</Text>
           ) : (
@@ -208,7 +207,7 @@ export default function SheetProbeScreen(): React.JSX.Element {
         }}
       >
         <View style={[styles.sheetContent, { paddingBottom: insets.bottom + 12 }]}>
-          <Text style={styles.sheetTitle}>选择章节</Text>
+          <SerifText style={styles.sheetTitle}>选择章节</SerifText>
           <Text style={styles.sheetCaption}>{`三档：${SNAP_POINTS.join(' / ')} · 拖动手柄或点档位`}</Text>
 
           <BottomSheetTextInput
@@ -246,7 +245,7 @@ export default function SheetProbeScreen(): React.JSX.Element {
                   ]}
                 >
                   <Text style={styles.chapterIndex}>{String(chapter.index + 1).padStart(2, '0')}</Text>
-                  <Text style={styles.chapterHeading}>{chapter.heading}</Text>
+                  <SerifText style={styles.chapterHeading}>{chapter.heading}</SerifText>
                 </Pressable>
               );
             })}
@@ -290,7 +289,6 @@ const styles = StyleSheet.create({
     fontSize: 11.5,
   },
   title: {
-    fontFamily: SERIF,
     fontSize: 34,
     lineHeight: 40,
     color: colors.onBaize,
@@ -320,7 +318,6 @@ const styles = StyleSheet.create({
     color: colors.ink3,
   },
   cardTitle: {
-    fontFamily: SERIF,
     fontSize: 23,
     lineHeight: 29,
     color: colors.ink,
@@ -396,7 +393,6 @@ const styles = StyleSheet.create({
     paddingTop: 4,
   },
   sheetTitle: {
-    fontFamily: SERIF,
     fontSize: 23,
     lineHeight: 29,
     color: colors.ink,
@@ -442,7 +438,6 @@ const styles = StyleSheet.create({
     fontVariant: ['tabular-nums'],
   },
   chapterHeading: {
-    fontFamily: SERIF,
     fontSize: 18,
     lineHeight: 24,
     color: colors.ink,
