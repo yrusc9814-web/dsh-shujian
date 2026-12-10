@@ -16,11 +16,12 @@ export default defineConfig({
         'src/book-pack/index.ts',
         'src/evidence/index.ts',
         'src/parser/index.ts',
-        // VAN-230 新增的纯 re-export barrel：无可执行语句，同样排除。
-        // 其背后的实现文件（replay / calendar / rules / daily / sprint）全部纳入
-        // 100% 覆盖率红线，`src/scoring/index.ts` 也不再豁免。
+        // VAN-230 / VAN-233 新增的纯 re-export barrel：无可执行语句，同样排除。
+        // 其背后的实现文件（replay / calendar / rules / daily / sprint / events /
+        // migrations）全部纳入 100% 覆盖率红线，`src/scoring/index.ts` 也不再豁免。
         'src/srs/index.ts',
         'src/scoring/index.ts',
+        'src/sync/index.ts',
         'src/**/__tests__/**',
         'src/**/*.d.ts',
       ],

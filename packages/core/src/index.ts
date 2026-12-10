@@ -5,6 +5,7 @@
  * - `copy`：全链路空状态 / 错误态中文文案总表（VAN-225）
  * - `scoring`：两端唯一共享的低通胀积分 / 冲榜计分真源（VAN-230）
  * - `srs`：确定性 SRS 复习重放引擎（VAN-230）
+ * - `sync`：同步事件信封 / 11 类事件 Schema 与 SQLite 增量迁移规范（VAN-233）
  * - `book-pack`：`.glint.json` V1.0 Schema、全章 / 题目哈希与三态升级器（VAN-226）
  * - `evidence`：归一化原文证据校验与本地书一次性对齐器（VAN-229）
  * - `parser`：安全流式 EPUB 解析与多编码中文 TXT 解析切章器（VAN-227 / VAN-228）
@@ -19,6 +20,7 @@
 export * from './copy';
 export * from './scoring';
 export * from './srs';
+export * from './sync';
 export * from './book-pack';
 export * from './evidence';
 export * from './parser';
