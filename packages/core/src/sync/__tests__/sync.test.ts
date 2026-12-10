@@ -1,8 +1,9 @@
 /**
  * sync 模块测试（VAN-233）：
- * - 11 类同步事件 schema 与协议 schema 的正反样例；
+ * - 12 类同步事件 schema 与协议 schema 的正反样例；
  * - localDateSchema 真实公历校验；
- * - 阅读进度 / 卡片进度纯函数合并；
+ * - 阅读进度 / 续读位置 / 卡片进度纯函数合并；
+ * - 端云转换桥 `bridge`（排序去重 / 计分映射 / SRS 重放映射）；
  * - SQLite 迁移校验与执行（内存 mock adapter，不引入任何 SQLite 依赖）。
  *
  * 全部测试只从 barrel（`../index`）导入，覆盖率统计与 barrel 解耦。
@@ -25,17 +26,25 @@ import {
   quizAttemptPayloadSchema,
   reviewControlPayloadSchema,
   cardProgressPayloadSchema,
+  dailyReadingPayloadSchema,
   highlightUpsertPayloadSchema,
   highlightDeletePayloadSchema,
   actionCheckinPayloadSchema,
   roleplayCompletedPayloadSchema,
   clubPokePayloadSchema,
   mergeReadingFurthest,
+  mergeReadingResume,
   mergeCardProgress,
+  scopeBookEntityId,
+  sortSyncRecords,
+  syncEventToDailyScoreEvent,
+  syncRecordsToDailyScoreEvents,
+  syncRecordsToReviewReplayEvents,
   validateMigrations,
   runSqliteMigrations,
   type SyncEvent,
   type SyncEventType,
+  type SyncOrderedRecord,
   type SyncPushRequest,
   type SyncPushAck,
   type SyncPushResponse,
@@ -43,6 +52,7 @@ import {
   type SyncPullResponse,
   type BootstrapCompleteRequest,
   type ReadingFurthestState,
+  type ReadingResumeState,
   type CardProgressState,
   type SqliteMigration,
   type SqliteMigrationRunnerAdapter,
@@ -52,10 +62,10 @@ import {
 /* 通用样例工厂                                                         */
 /* ------------------------------------------------------------------ */
 
-/** 11 类事件各一条最小合法 payload。 */
+/** 12 类事件各一条最小合法 payload。 */
 const VALID_PAYLOADS: Record<SyncEventType, Record<string, unknown>> = {
   reading_progress_furthest: { bookId: 'book-1', chapterIndex: 1, paragraphIndex: 2, resetEpoch: 0 },
-  reading_progress_resume: { bookId: 'book-1', chapterIndex: 1, paragraphIndex: 2 },
+  reading_progress_resume: { bookId: 'book-1', chapterIndex: 1, paragraphIndex: 2, resetEpoch: 0 },
   reading_progress_reset: { bookId: 'book-1', resetEpoch: 3 },
   quiz_attempt: {
     questionId: 'q-1',
@@ -73,10 +83,13 @@ const VALID_PAYLOADS: Record<SyncEventType, Record<string, unknown>> = {
     chapterIndex: 0,
     paragraphIndex: 0,
     quote: '雪落在废墟上。',
+    chapterContentHash: 'hash-1',
+    sharedToClub: false,
   },
   highlight_delete: { highlightId: 'hl-1' },
-  action_checkin: { actionId: 'act-1', note: '完成 30 分钟' },
+  action_checkin: { actionId: 'act-1', note: '完成 30 分钟', sharedToClub: false },
   roleplay_completed: { scenarioId: 'rp-1', turns: 3 },
+  daily_reading: { activeSeconds: 600 },
   club_poke: { toMemberId: 'member-1' },
 };
 
@@ -97,7 +110,7 @@ function validEventInput(type: SyncEventType): Record<string, unknown> {
 /* 1. 11 类事件合法样例 + historical 默认值                             */
 /* ------------------------------------------------------------------ */
 
-describe('同步事件 schema：11 类事件合法样例', () => {
+describe('同步事件 schema：12 类事件合法样例', () => {
   it.each(EVENT_TYPES)('%s：最小合法样例解析成功', (type) => {
     const result = syncEventSchema.safeParse(validEventInput(type));
     expect(result.success).toBe(true);
@@ -137,7 +150,7 @@ describe('同步事件 schema：11 类事件合法样例', () => {
     expect(withScore.selfRatedMastered).toBe(true);
   });
 
-  it('10 个其余 payload schema 可独立解析对应合法样例', () => {
+  it('11 个其余 payload schema 可独立解析对应合法样例', () => {
     expect(
       readingProgressFurthestPayloadSchema.parse(VALID_PAYLOADS.reading_progress_furthest),
     ).toEqual(VALID_PAYLOADS.reading_progress_furthest);
@@ -153,9 +166,9 @@ describe('同步事件 schema：11 类事件合法样例', () => {
     expect(cardProgressPayloadSchema.parse(VALID_PAYLOADS.card_progress)).toEqual(
       VALID_PAYLOADS.card_progress,
     );
-    expect(highlightUpsertPayloadSchema.parse(VALID_PAYLOADS.highlight_upsert)).toEqual(
-      VALID_PAYLOADS.highlight_upsert,
-    );
+    expect(
+      highlightUpsertPayloadSchema.parse(VALID_PAYLOADS.highlight_upsert),
+    ).toEqual(VALID_PAYLOADS.highlight_upsert);
     expect(highlightDeletePayloadSchema.parse(VALID_PAYLOADS.highlight_delete)).toEqual(
       VALID_PAYLOADS.highlight_delete,
     );
@@ -164,6 +177,9 @@ describe('同步事件 schema：11 类事件合法样例', () => {
     );
     expect(roleplayCompletedPayloadSchema.parse(VALID_PAYLOADS.roleplay_completed)).toEqual(
       VALID_PAYLOADS.roleplay_completed,
+    );
+    expect(dailyReadingPayloadSchema.parse(VALID_PAYLOADS.daily_reading)).toEqual(
+      VALID_PAYLOADS.daily_reading,
     );
     expect(clubPokePayloadSchema.parse(VALID_PAYLOADS.club_poke)).toEqual(
       VALID_PAYLOADS.club_poke,
@@ -211,12 +227,18 @@ describe('同步事件 schema：非法样例', () => {
     });
   });
 
-  it('reading_progress_resume：缺字段 / 小数索引失败', () => {
+  it('reading_progress_resume：缺 resetEpoch / 小数索引 / 负 epoch 失败', () => {
     expectPayloadReject('reading_progress_resume', (p) => {
       delete p.paragraphIndex;
     });
     expectPayloadReject('reading_progress_resume', (p) => {
       p.chapterIndex = 1.5;
+    });
+    expectPayloadReject('reading_progress_resume', (p) => {
+      delete p.resetEpoch;
+    });
+    expectPayloadReject('reading_progress_resume', (p) => {
+      p.resetEpoch = -1;
     });
   });
 
@@ -274,7 +296,7 @@ describe('同步事件 schema：非法样例', () => {
     });
   });
 
-  it('highlight_upsert：空 quote / 缺字段 / note 空白字符串失败', () => {
+  it('highlight_upsert：空 quote / 缺字段 / note 空白 / 缺 chapterContentHash 失败', () => {
     expectPayloadReject('highlight_upsert', (p) => {
       p.quote = '';
     });
@@ -287,6 +309,55 @@ describe('同步事件 schema：非法样例', () => {
     expectPayloadReject('highlight_upsert', (p) => {
       p.note = '  ';
     });
+    expectPayloadReject('highlight_upsert', (p) => {
+      delete p.chapterContentHash;
+    });
+    expectPayloadReject('highlight_upsert', (p) => {
+      p.chapterContentHash = '';
+    });
+    expectPayloadReject('highlight_upsert', (p) => {
+      p.packVersion = 0;
+    });
+    expectPayloadReject('highlight_upsert', (p) => {
+      p.packId = '  ';
+    });
+    expectPayloadReject('highlight_upsert', (p) => {
+      p.sharedToClub = 'yes';
+    });
+  });
+
+  it('highlight_upsert：packId / packVersion / sharedToClub 可选且默认为 false', () => {
+    const parsed = highlightUpsertPayloadSchema.parse(VALID_PAYLOADS.highlight_upsert);
+    expect(parsed.sharedToClub).toBe(false);
+    expect(parsed.packId).toBeUndefined();
+    expect(parsed.packVersion).toBeUndefined();
+
+    const full = highlightUpsertPayloadSchema.parse({
+      ...VALID_PAYLOADS.highlight_upsert,
+      packId: 'pack-1',
+      packVersion: 3,
+      sharedToClub: true,
+    });
+    expect(full.packId).toBe('pack-1');
+    expect(full.packVersion).toBe(3);
+    expect(full.sharedToClub).toBe(true);
+  });
+
+  it('action_checkin：bookId / title / sharedToClub 可选，sharedToClub 默认 false', () => {
+    const parsed = actionCheckinPayloadSchema.parse(VALID_PAYLOADS.action_checkin);
+    expect(parsed.sharedToClub).toBe(false);
+    expect(parsed.bookId).toBeUndefined();
+    expect(parsed.title).toBeUndefined();
+
+    const full = actionCheckinPayloadSchema.parse({
+      actionId: 'act-1',
+      bookId: 'book-1',
+      title: '晨读',
+      sharedToClub: true,
+    });
+    expect(full.bookId).toBe('book-1');
+    expect(full.title).toBe('晨读');
+    expect(full.sharedToClub).toBe(true);
   });
 
   it('highlight_delete：缺 highlightId / 空 highlightId 失败', () => {
@@ -307,18 +378,95 @@ describe('同步事件 schema：非法样例', () => {
     });
   });
 
-  it('roleplay_completed：turns 非正整数（0 / 负数 / 小数）失败', () => {
+  it('roleplay_completed：turns 少于 3 轮 / 小数 / 错类型失败；score 越界失败', () => {
     expectPayloadReject('roleplay_completed', (p) => {
       p.turns = 0;
+    });
+    expectPayloadReject('roleplay_completed', (p) => {
+      p.turns = 2;
     });
     expectPayloadReject('roleplay_completed', (p) => {
       p.turns = -2;
     });
     expectPayloadReject('roleplay_completed', (p) => {
-      p.turns = 1.5;
+      p.turns = 3.5;
     });
     expectPayloadReject('roleplay_completed', (p) => {
       p.turns = 'three';
+    });
+    expectPayloadReject('roleplay_completed', (p) => {
+      p.score = 11;
+    });
+    expectPayloadReject('roleplay_completed', (p) => {
+      p.score = -1;
+    });
+    expectPayloadReject('roleplay_completed', (p) => {
+      p.score = 7.5;
+    });
+    expectPayloadReject('roleplay_completed', (p) => {
+      p.bookId = '  ';
+    });
+  });
+
+  it('roleplay_completed：3 轮 + bookId + score 合法', () => {
+    const parsed = roleplayCompletedPayloadSchema.parse({
+      scenarioId: 'rp-1',
+      turns: 3,
+      bookId: 'book-1',
+      score: 8,
+    });
+    expect(parsed.turns).toBe(3);
+    expect(parsed.bookId).toBe('book-1');
+    expect(parsed.score).toBe(8);
+  });
+
+  it('daily_reading：activeSeconds 必须为 ≥180 的整数；bookId 可选', () => {
+    expectPayloadReject('daily_reading', (p) => {
+      p.activeSeconds = 179;
+    });
+    expectPayloadReject('daily_reading', (p) => {
+      p.activeSeconds = 180.5;
+    });
+    expectPayloadReject('daily_reading', (p) => {
+      p.activeSeconds = '600';
+    });
+    expectPayloadReject('daily_reading', (p) => {
+      delete p.activeSeconds;
+    });
+    expectPayloadReject('daily_reading', (p) => {
+      p.bookId = '';
+    });
+    expect(dailyReadingPayloadSchema.parse({ activeSeconds: 180, bookId: 'book-1' })).toEqual({
+      activeSeconds: 180,
+      bookId: 'book-1',
+    });
+  });
+
+  it('书籍关联字段：quiz_attempt / review_control / card_progress 的 bookId 可省略或非空', () => {
+    const quiz = quizAttemptPayloadSchema.parse({
+      ...VALID_PAYLOADS.quiz_attempt,
+      bookId: 'book-1',
+    });
+    expect(quiz.bookId).toBe('book-1');
+    const review = reviewControlPayloadSchema.parse({
+      ...VALID_PAYLOADS.review_control,
+      bookId: 'book-1',
+    });
+    expect(review.bookId).toBe('book-1');
+    const card = cardProgressPayloadSchema.parse({
+      ...VALID_PAYLOADS.card_progress,
+      bookId: 'book-1',
+    });
+    expect(card.bookId).toBe('book-1');
+
+    expectPayloadReject('quiz_attempt', (p) => {
+      p.bookId = ' ';
+    });
+    expectPayloadReject('review_control', (p) => {
+      p.bookId = '';
+    });
+    expectPayloadReject('card_progress', (p) => {
+      p.bookId = '   ';
     });
   });
 
@@ -452,18 +600,25 @@ describe('同步协议 schema', () => {
     expect(syncPushRequestSchema.safeParse(empty).success).toBe(false);
   });
 
-  it('push ack：合法成功；非正 serverSeq 失败；scoringDate 非法失败', () => {
+  it('push ack：合法成功；receivedAtMs 负数 / 小数失败；scoringDate 非法失败', () => {
     const ack: SyncPushAck = {
       clientEventId: 'evt-1',
       serverSeq: 1,
       scoringDate: '2026-01-15',
+      receivedAtMs: 1_767_225_600_000,
     };
     expect(syncPushAckSchema.parse(ack).serverSeq).toBe(1);
+    expect(syncPushAckSchema.parse(ack).receivedAtMs).toBe(1_767_225_600_000);
 
     expect(syncPushAckSchema.safeParse({ ...ack, serverSeq: 0 }).success).toBe(false);
     expect(syncPushAckSchema.safeParse({ ...ack, serverSeq: -1 }).success).toBe(false);
     expect(syncPushAckSchema.safeParse({ ...ack, serverSeq: 1.5 }).success).toBe(false);
     expect(syncPushAckSchema.safeParse({ ...ack, scoringDate: '2026-02-30' }).success).toBe(false);
+    expect(syncPushAckSchema.safeParse({ ...ack, receivedAtMs: -1 }).success).toBe(false);
+    expect(syncPushAckSchema.safeParse({ ...ack, receivedAtMs: 1.5 }).success).toBe(false);
+    const missingReceivedAt = { ...ack } as Record<string, unknown>;
+    delete missingReceivedAt.receivedAtMs;
+    expect(syncPushAckSchema.safeParse(missingReceivedAt).success).toBe(false);
   });
 
   it('push 响应：合法成功；latestServerSeq 负数 / 小数失败', () => {
@@ -478,12 +633,32 @@ describe('同步协议 schema', () => {
     expect(syncPushResponseSchema.safeParse({ ...response, latestServerSeq: 2.5 }).success).toBe(false);
   });
 
-  it('pull 单条事件：合法成功；非正 serverSeq 失败', () => {
-    const pullEvent: SyncPullEvent = { serverSeq: 7, event: oneEvent() };
+  it('pull 单条事件：合法成功；非正 serverSeq / 缺权威归日字段失败', () => {
+    const pullEvent: SyncPullEvent = {
+      serverSeq: 7,
+      event: oneEvent(),
+      scoringDate: '2026-01-15',
+      receivedAtMs: 1_767_225_600_000,
+    };
     expect(syncPullEventSchema.parse(pullEvent).serverSeq).toBe(7);
+    expect(syncPullEventSchema.parse(pullEvent).scoringDate).toBe('2026-01-15');
+    expect(syncPullEventSchema.parse(pullEvent).receivedAtMs).toBe(1_767_225_600_000);
+    expect(syncPullEventSchema.parse(pullEvent).memberId).toBeUndefined();
+
+    const withMember = { ...pullEvent, memberId: 'member-1' };
+    expect(syncPullEventSchema.parse(withMember).memberId).toBe('member-1');
 
     expect(syncPullEventSchema.safeParse({ ...pullEvent, serverSeq: 0 }).success).toBe(false);
     expect(syncPullEventSchema.safeParse({ ...pullEvent, serverSeq: -3 }).success).toBe(false);
+    expect(syncPullEventSchema.safeParse({ ...pullEvent, scoringDate: '2026-02-30' }).success).toBe(
+      false,
+    );
+    expect(syncPullEventSchema.safeParse({ ...pullEvent, receivedAtMs: -1 }).success).toBe(false);
+    expect(syncPullEventSchema.safeParse({ ...pullEvent, memberId: '  ' }).success).toBe(false);
+
+    const missingScoringDate = { ...pullEvent } as Record<string, unknown>;
+    delete missingScoringDate.scoringDate;
+    expect(syncPullEventSchema.safeParse(missingScoringDate).success).toBe(false);
   });
 
   it('pull 响应：合法成功（含空 events）；latestServerSeq 负数 / hasMore 非布尔失败', () => {
@@ -495,7 +670,17 @@ describe('同步协议 schema', () => {
     };
     expect(syncPullResponseSchema.parse(response).hasMore).toBe(false);
 
-    const withEvents = { ...response, events: [{ serverSeq: 7, event: oneEvent() }] };
+    const withEvents = {
+      ...response,
+      events: [
+        {
+          serverSeq: 7,
+          event: oneEvent(),
+          scoringDate: '2026-01-15',
+          receivedAtMs: 1_767_225_600_000,
+        },
+      ],
+    };
     expect(syncPullResponseSchema.parse(withEvents).events).toHaveLength(1);
 
     expect(syncPullResponseSchema.safeParse({ ...response, latestServerSeq: -1 }).success).toBe(false);
@@ -635,6 +820,272 @@ describe('mergeCardProgress：卡片进度合并', () => {
     expect(merged).not.toBe(b);
     expect(a.status).toBe('viewed');
     expect(b.status).toBe('understood');
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* 7.5 mergeReadingResume（resetEpoch 防旧轮次覆盖）                   */
+/* ------------------------------------------------------------------ */
+
+describe('mergeReadingResume：续读位置合并', () => {
+  /** 快速构造续读状态。 */
+  function resume(resetEpoch: number, chapterIndex: number, paragraphIndex: number): ReadingResumeState {
+    return { resetEpoch, chapterIndex, paragraphIndex };
+  }
+
+  it('current 为 null：直接采纳 incoming 并返回副本', () => {
+    const incoming = resume(0, 3, 7);
+    const merged = mergeReadingResume(null, incoming);
+    expect(merged).toEqual(incoming);
+    expect(merged).not.toBe(incoming);
+  });
+
+  it('旧 epoch 绝不覆盖新轮次', () => {
+    const current = resume(2, 5, 9);
+    const merged = mergeReadingResume(current, resume(1, 9, 99));
+    expect(merged).toEqual(current);
+    expect(merged).not.toBe(current);
+  });
+
+  it('新 epoch 接受（含同一轮次内回翻）', () => {
+    const current = resume(1, 5, 9);
+    expect(mergeReadingResume(current, resume(2, 0, 0))).toEqual(resume(2, 0, 0));
+    expect(mergeReadingResume(current, resume(1, 2, 1))).toEqual(resume(1, 2, 1));
+  });
+
+  it('同 epoch 同位置：仍返回新对象', () => {
+    const current = resume(1, 2, 3);
+    const merged = mergeReadingResume(current, resume(1, 2, 3));
+    expect(merged).toEqual(current);
+    expect(merged).not.toBe(current);
+  });
+
+  it('不修改任何入参', () => {
+    const current = resume(1, 2, 3);
+    const incoming = resume(1, 2, 1);
+    const currentSnapshot = { ...current };
+    const incomingSnapshot = { ...incoming };
+    mergeReadingResume(current, incoming);
+    expect(current).toEqual(currentSnapshot);
+    expect(incoming).toEqual(incomingSnapshot);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* 7.6 bridge：端云转换桥                                              */
+/* ------------------------------------------------------------------ */
+
+/** 构造一条已解析的同步事件（`type` + payload 覆盖）。 */
+function makeEvent(type: SyncEventType, payload: Record<string, unknown>, date = '2026-01-15'): SyncEvent {
+  return syncEventSchema.parse({
+    clientEventId: `evt-${type}`,
+    schemaVersion: SYNC_SCHEMA_VERSION,
+    localDate: date,
+    type,
+    payload,
+  });
+}
+
+/** 构造一条排序记录。 */
+function makeRecord(
+  event: SyncEvent,
+  serverSeq: number | null,
+  localSeq: number,
+  receivedAtMs = 1_767_225_600_000,
+): SyncOrderedRecord {
+  return { event, serverSeq, localSeq, receivedAtMs };
+}
+
+describe('scopeBookEntityId：实体 id 书包作用域化', () => {
+  it('bookId 非空时加前缀；缺失 / 空白原样返回', () => {
+    expect(scopeBookEntityId('q-1', 'book-1')).toBe('book-1::q-1');
+    expect(scopeBookEntityId('q-1', '  book-1  ')).toBe('book-1::q-1');
+    expect(scopeBookEntityId('q-1')).toBe('q-1');
+    expect(scopeBookEntityId('q-1', '   ')).toBe('q-1');
+  });
+});
+
+describe('sortSyncRecords：确定性排序 + 幂等去重', () => {
+  it('已确认优先；已确认内部 serverSeq → localSeq → clientEventId', () => {
+    const e5 = makeEvent('card_progress', VALID_PAYLOADS.card_progress);
+    const records: SyncOrderedRecord[] = [
+      makeRecord({ ...e5, clientEventId: 'b' }, 2, 9),
+      makeRecord({ ...e5, clientEventId: 'a' }, 1, 9),
+      makeRecord({ ...e5, clientEventId: 'c' }, 2, 1),
+      makeRecord({ ...e5, clientEventId: 'd' }, null, 0),
+    ];
+    const sorted = sortSyncRecords(records);
+    expect(sorted.map((r) => r.event.clientEventId)).toEqual(['a', 'c', 'b', 'd']);
+  });
+
+  it('未确认内部 localSeq 升序，同 localSeq 按 clientEventId 码点序', () => {
+    const e5 = makeEvent('card_progress', VALID_PAYLOADS.card_progress);
+    const records: SyncOrderedRecord[] = [
+      makeRecord({ ...e5, clientEventId: 'z' }, null, 1),
+      makeRecord({ ...e5, clientEventId: 'y' }, null, 1),
+      makeRecord({ ...e5, clientEventId: 'x' }, null, 0),
+    ];
+    expect(sortSyncRecords(records).map((r) => r.event.clientEventId)).toEqual(['x', 'y', 'z']);
+  });
+
+  it('按 clientEventId 去重（保留排序后第一条），不改动输入', () => {
+    const e5 = makeEvent('card_progress', VALID_PAYLOADS.card_progress);
+    const offline = makeRecord(e5, null, 0);
+    const confirmed = makeRecord(e5, 3, 0);
+    const records = [offline, confirmed];
+    const sorted = sortSyncRecords(records);
+    expect(sorted).toHaveLength(1);
+    expect(sorted[0]?.serverSeq).toBe(3);
+    expect(records).toHaveLength(2);
+    expect(records[0]).toBe(offline);
+  });
+
+  it('same ids / sequenced ties take the 0 branch', () => {
+    const e5 = makeEvent('card_progress', VALID_PAYLOADS.card_progress);
+    const sameA = makeRecord(e5, 1, 1);
+    const sameB = makeRecord(e5, 1, 1);
+    expect(sortSyncRecords([sameA, sameB])).toHaveLength(1);
+
+    const unsorted = sortSyncRecords([makeRecord(e5, null, 2), makeRecord(e5, null, 2)]);
+    expect(unsorted).toHaveLength(1);
+  });
+
+  it('同 serverSeq / localSeq 时按 clientEventId 码点升序（覆盖 a > b 分支）', () => {
+    const e5 = makeEvent('card_progress', VALID_PAYLOADS.card_progress);
+    const later = { ...e5, clientEventId: 'zz' };
+    const earlier = { ...e5, clientEventId: 'aa' };
+    // 传入顺序为 [aa, zz]：TimSort 会以 compare(zz, aa) 触发「a > b」分支。
+    const sortedConfirmed = sortSyncRecords([makeRecord(earlier, 1, 1), makeRecord(later, 1, 1)]);
+    expect(sortedConfirmed.map((record) => record.event.clientEventId)).toEqual(['aa', 'zz']);
+
+    const sortedOffline = sortSyncRecords([
+      makeRecord(earlier, null, 1),
+      makeRecord(later, null, 1),
+    ]);
+    expect(sortedOffline.map((record) => record.event.clientEventId)).toEqual(['aa', 'zz']);
+  });
+});
+
+describe('syncEventToDailyScoreEvent：同步事件 → 日常计分事件', () => {
+  it('quiz_attempt 客观题答对 → objective_correct，questionId 作用域化', () => {
+    const event = makeEvent('quiz_attempt', { ...VALID_PAYLOADS.quiz_attempt, bookId: 'book-1' });
+    const mapped = syncEventToDailyScoreEvent(event, 123);
+    expect(mapped).toEqual({
+      eventId: 'evt-quiz_attempt',
+      kind: 'objective_correct',
+      questionId: 'book-1::q-1',
+      answeredLocalDate: '2026-01-15',
+      receivedAtMs: 123,
+      historical: false,
+    });
+  });
+
+  it('quiz_attempt 主观题通过 → subjective_passed；未带 bookId 不作用域化', () => {
+    const event = makeEvent('quiz_attempt', {
+      ...VALID_PAYLOADS.quiz_attempt,
+      questionType: 'subjective',
+      isCorrect: null,
+      aiScore: 8,
+    });
+    const mapped = syncEventToDailyScoreEvent(event, 0);
+    expect(mapped?.kind).toBe('subjective_passed');
+    expect(mapped?.questionId).toBe('q-1');
+  });
+
+  it('quiz_attempt 主观题自评掌握 / 答错 / 证据不足 → null', () => {
+    const selfRated = makeEvent('quiz_attempt', {
+      ...VALID_PAYLOADS.quiz_attempt,
+      questionType: 'subjective',
+      isCorrect: null,
+      selfRatedMastered: true,
+    });
+    expect(syncEventToDailyScoreEvent(selfRated, 0)?.kind).toBe('subjective_passed');
+
+    const wrong = makeEvent('quiz_attempt', { ...VALID_PAYLOADS.quiz_attempt, isCorrect: false });
+    expect(syncEventToDailyScoreEvent(wrong, 0)).toBeNull();
+
+    const insufficient = makeEvent('quiz_attempt', {
+      ...VALID_PAYLOADS.quiz_attempt,
+      status: 'insufficient_evidence',
+    });
+    expect(syncEventToDailyScoreEvent(insufficient, 0)).toBeNull();
+  });
+
+  it('roleplay_completed / action_checkin / daily_reading → 同名 kind，historical 透传', () => {
+    const roleplay = syncEventToDailyScoreEvent(
+      makeEvent('roleplay_completed', VALID_PAYLOADS.roleplay_completed),
+      5,
+    );
+    expect(roleplay?.kind).toBe('roleplay_completed');
+    expect(roleplay?.historical).toBe(false);
+
+    const checkinEvent = makeEvent('action_checkin', VALID_PAYLOADS.action_checkin);
+    const checkin = syncEventToDailyScoreEvent({ ...checkinEvent, historical: true }, 5);
+    expect(checkin?.kind).toBe('action_checkin');
+    expect(checkin?.historical).toBe(true);
+
+    const reading = syncEventToDailyScoreEvent(
+      makeEvent('daily_reading', VALID_PAYLOADS.daily_reading),
+      5,
+    );
+    expect(reading?.kind).toBe('daily_reading');
+    expect(reading?.questionId).toBeUndefined();
+  });
+
+  it('非计分事件（进度 / 划线 / 卡片 / 戳一戳）→ null', () => {
+    for (const type of [
+      'reading_progress_furthest',
+      'reading_progress_resume',
+      'reading_progress_reset',
+      'review_control',
+      'card_progress',
+      'highlight_upsert',
+      'highlight_delete',
+      'club_poke',
+    ] as const) {
+      expect(syncEventToDailyScoreEvent(makeEvent(type, VALID_PAYLOADS[type]), 0)).toBeNull();
+    }
+  });
+});
+
+describe('syncRecordsToDailyScoreEvents / syncRecordsToReviewReplayEvents', () => {
+  it('计分映射先排序去重再过滤，保持计分顺序', () => {
+    const correct = makeEvent('quiz_attempt', { ...VALID_PAYLOADS.quiz_attempt, bookId: 'book-1' });
+    const checkin = makeEvent('action_checkin', VALID_PAYLOADS.action_checkin);
+    const card = makeEvent('card_progress', VALID_PAYLOADS.card_progress);
+    const records: SyncOrderedRecord[] = [
+      makeRecord(checkin, 2, 2),
+      makeRecord(card, null, 9),
+      makeRecord(correct, 1, 1),
+      makeRecord(correct, null, 0), // 同一 id 的离线副本，应被去重丢弃。
+    ];
+    const mapped = syncRecordsToDailyScoreEvents(records);
+    expect(mapped.map((event) => event.kind)).toEqual(['objective_correct', 'action_checkin']);
+    expect(mapped.map((event) => event.eventId)).toEqual(['evt-quiz_attempt', 'evt-action_checkin']);
+    expect(records).toHaveLength(4);
+  });
+
+  it('SRS 重放映射只保留 quiz_attempt / review_control，questionId 作用域化', () => {
+    const quiz = makeEvent('quiz_attempt', { ...VALID_PAYLOADS.quiz_attempt, bookId: 'book-1' });
+    const review = makeEvent('review_control', { ...VALID_PAYLOADS.review_control, bookId: 'book-1' });
+    const reading = makeEvent('daily_reading', VALID_PAYLOADS.daily_reading);
+    const records: SyncOrderedRecord[] = [
+      makeRecord(review, 2, 2),
+      makeRecord(reading, 1, 1),
+      makeRecord(quiz, 3, 3),
+    ];
+    const replay = syncRecordsToReviewReplayEvents(records);
+    expect(replay.map((event) => event.type)).toEqual(['review_control', 'quiz_attempt']);
+    expect(replay[0]?.payload.questionId).toBe('book-1::q-1');
+    expect(replay[1]?.payload.questionId).toBe('book-1::q-1');
+    expect(replay[0]?.serverSeq).toBe(2);
+    expect(replay[0]?.localSeq).toBe(2);
+    expect(replay[1]?.serverSeq).toBe(3);
+  });
+
+  it('空输入 → 空数组（两条批量路径）', () => {
+    expect(syncRecordsToDailyScoreEvents([])).toEqual([]);
+    expect(syncRecordsToReviewReplayEvents([])).toEqual([]);
   });
 });
 

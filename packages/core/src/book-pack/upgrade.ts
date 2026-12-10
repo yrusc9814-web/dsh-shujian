@@ -7,6 +7,7 @@
  * - 被移除的题目 / 章节只归档，不物理删除；
  * - 章节内容变化时，划线与亲友批注一律转入「本章批注汇总」，绝不硬挂到错位段落。
  */
+import type { ErrorCode } from '../copy';
 
 /** 升级规划只需要章节的 id 与可选哈希。 */
 export interface UpgradeableChapter {
@@ -28,16 +29,30 @@ export interface UpgradeableBookPack {
   readonly questions: readonly UpgradeableQuestion[];
 }
 
+/** 书包升级场景对应的统一文案错误码（查询 `getErrorCopy` 用）。 */
 export type BookPackUpgradeErrorCode = 'pack_id_mismatch' | 'pack_version_downgrade';
+
+/** 升级场景错误码 → `@glint/core/copy` 文案总表错误码（唯一稳定映射）。 */
+export const BOOK_PACK_UPGRADE_ERROR_CODE_MAP = Object.freeze({
+  pack_id_mismatch: 'import.pack_id_mismatch',
+  pack_version_downgrade: 'import.pack_version_downgrade',
+} as const satisfies Record<BookPackUpgradeErrorCode, ErrorCode>);
 
 /** 升级前置校验失败（packId 不同 / 版本降级）。 */
 export class BookPackUpgradeError extends Error {
+  /** 向下兼容的短码：`'pack_id_mismatch' | 'pack_version_downgrade'`。 */
   readonly code: BookPackUpgradeErrorCode;
+  /** 面向 UI 的文案总表错误码：可直接 `getErrorCopy(err.errorCode)`。 */
+  readonly errorCode: Extract<
+    ErrorCode,
+    'import.pack_id_mismatch' | 'import.pack_version_downgrade'
+  >;
 
   constructor(code: BookPackUpgradeErrorCode, message: string) {
     super(message);
     this.name = 'BookPackUpgradeError';
     this.code = code;
+    this.errorCode = BOOK_PACK_UPGRADE_ERROR_CODE_MAP[code];
   }
 }
 

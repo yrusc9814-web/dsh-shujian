@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  BOOK_PACK_UPGRADE_ERROR_CODE_MAP,
   BookPackUpgradeError,
   computeChapterHash,
   computeQuestionHash,
@@ -10,6 +11,7 @@ import {
   type BookPack,
   type UpgradeableBookPack,
 } from '../index';
+import { getErrorCopy } from '../../copy';
 
 const HEX_64 = /^[0-9a-f]{64}$/;
 
@@ -25,7 +27,7 @@ function literaryPackRaw(): Record<string, unknown> {
       kind: 'literary',
       subtitle: '一部关于记忆的小说',
       summary: '在废墟上重建记忆的人。',
-      cover: { hue: '#3A5BA0', motif: 'moon' },
+      cover: { hue: 'cobalt', motif: 'compass_star' },
     },
     chapters: [
       {
@@ -184,7 +186,8 @@ describe('schema 合法导入', () => {
     expect(pack.book.kind).toBe('literary');
     // trim 后写回
     expect(pack.book.title).toBe('《长夜行》');
-    expect(pack.book.cover?.hue).toBe('#3A5BA0');
+    expect(pack.book.cover?.hue).toBe('cobalt');
+    expect(pack.book.cover?.motif).toBe('compass_star');
     expect(pack.knowledgeCards).toEqual([]);
     expect(pack.inspirations).toEqual([]);
     expect(pack.roleplayScenarios).toEqual([]);
@@ -609,6 +612,160 @@ describe('非法结构一律拒绝', () => {
         ],
       },
     },
+    {
+      name: '封面 hue 非 Poster 枚举值（十六进制色值）',
+      raw: {
+        ...minimalPackRaw(),
+        book: {
+          title: '书',
+          author: '作者',
+          kind: 'methodology',
+          cover: { hue: '#3A5BA0' },
+        },
+      },
+    },
+    {
+      name: '封面 motif 非 Poster 枚举值',
+      raw: {
+        ...minimalPackRaw(),
+        book: {
+          title: '书',
+          author: '作者',
+          kind: 'methodology',
+          cover: { motif: 'moon' },
+        },
+      },
+    },
+    {
+      name: '封面 hue 为非字符串',
+      raw: {
+        ...minimalPackRaw(),
+        book: {
+          title: '书',
+          author: '作者',
+          kind: 'methodology',
+          cover: { hue: 42 },
+        },
+      },
+    },
+    {
+      name: '重复 chapter.index',
+      raw: {
+        ...minimalPackRaw(),
+        chapters: [
+          { id: 'ch-1', index: 0, title: '一', paragraphs: ['甲'] },
+          { id: 'ch-2', index: 0, title: '二', paragraphs: ['乙'] },
+        ],
+      },
+    },
+    {
+      name: '重复 knowledgeCard.id',
+      raw: {
+        ...minimalPackRaw(),
+        knowledgeCards: [
+          { id: 'card-1', title: '甲', frontTrigger: 'a', backInsight: 'b' },
+          { id: 'card-1', title: '乙', frontTrigger: 'c', backInsight: 'd' },
+        ],
+      },
+    },
+    {
+      name: '重复 inspiration.id',
+      raw: {
+        ...minimalPackRaw(),
+        inspirations: [
+          { id: 'ins-1', quote: '甲' },
+          { id: 'ins-1', quote: '乙' },
+        ],
+      },
+    },
+    {
+      name: '重复 roleplayScenario.id',
+      raw: {
+        ...minimalPackRaw(),
+        roleplayScenarios: [
+          {
+            id: 'rp-1',
+            title: '甲',
+            context: 'a',
+            opponentOpening: 'b',
+            goal: 'c',
+          },
+          {
+            id: 'rp-1',
+            title: '乙',
+            context: 'd',
+            opponentOpening: 'e',
+            goal: 'f',
+          },
+        ],
+      },
+    },
+    {
+      name: '主观题 rubric 为空数组',
+      raw: {
+        ...minimalPackRaw(),
+        questions: [
+          {
+            id: 'q-1',
+            type: 'subjective',
+            prompt: '题干',
+            referenceAnswer: '答案',
+            explanation: '解析',
+            evidenceQuote: '引文',
+            rubric: [],
+          },
+        ],
+      },
+    },
+    {
+      name: '主观题 rubric 含空白串',
+      raw: {
+        ...minimalPackRaw(),
+        questions: [
+          {
+            id: 'q-1',
+            type: 'subjective',
+            prompt: '题干',
+            referenceAnswer: '答案',
+            explanation: '解析',
+            evidenceQuote: '引文',
+            rubric: ['点出意象', '   '],
+          },
+        ],
+      },
+    },
+    {
+      name: '角色扮演 rubric 为空数组',
+      raw: {
+        ...minimalPackRaw(),
+        roleplayScenarios: [
+          {
+            id: 'rp-1',
+            title: '甲',
+            context: 'a',
+            opponentOpening: 'b',
+            goal: 'c',
+            rubric: [],
+          },
+        ],
+      },
+    },
+    {
+      name: '角色扮演 rubric 含空串',
+      raw: {
+        ...minimalPackRaw(),
+        roleplayScenarios: [
+          {
+            id: 'rp-1',
+            title: '甲',
+            context: 'a',
+            opponentOpening: 'b',
+            goal: 'c',
+            rubric: [''],
+          },
+        ],
+      },
+    },
   ];
 
   for (const testCase of cases) {
@@ -657,6 +814,120 @@ describe('非法结构一律拒绝', () => {
       .issues;
     expect(issues[0]?.path).toEqual(['questions', 0, 'correctOptionIndex']);
   });
+
+  it('重复章节 index 的 issue path 指向 chapters[i].index', () => {
+    let caught: unknown;
+    try {
+      parseAndNormalizeBookPack({
+        ...minimalPackRaw(),
+        chapters: [
+          { id: 'ch-1', index: 0, title: '一', paragraphs: ['甲'] },
+          { id: 'ch-2', index: 0, title: '二', paragraphs: ['乙'] },
+        ],
+      });
+    } catch (error) {
+      caught = error;
+    }
+    const issues = (
+      caught as { issues: ReadonlyArray<{ path: ReadonlyArray<PropertyKey>; message: string }> }
+    ).issues;
+    expect(issues).toHaveLength(1);
+    expect(issues[0]?.path).toEqual(['chapters', 1, 'index']);
+    expect(issues[0]?.message).toContain('章节序号重复');
+  });
+
+  it('多表 id 重复的 issue path 指向各自数组下标', () => {
+    let caught: unknown;
+    try {
+      parseAndNormalizeBookPack({
+        ...minimalPackRaw(),
+        knowledgeCards: [
+          { id: 'card-1', title: '甲', frontTrigger: 'a', backInsight: 'b' },
+          { id: 'card-1', title: '乙', frontTrigger: 'c', backInsight: 'd' },
+        ],
+        inspirations: [
+          { id: 'ins-1', quote: '甲' },
+          { id: 'ins-1', quote: '乙' },
+        ],
+        roleplayScenarios: [
+          { id: 'rp-1', title: '甲', context: 'a', opponentOpening: 'b', goal: 'c' },
+          { id: 'rp-1', title: '乙', context: 'd', opponentOpening: 'e', goal: 'f' },
+        ],
+      });
+    } catch (error) {
+      caught = error;
+    }
+    const issues = (
+      caught as { issues: ReadonlyArray<{ path: ReadonlyArray<PropertyKey>; message: string }> }
+    ).issues;
+    expect(issues.map((issue) => issue.path)).toEqual([
+      ['knowledgeCards', 1, 'id'],
+      ['inspirations', 1, 'id'],
+      ['roleplayScenarios', 1, 'id'],
+    ]);
+    expect(issues.map((issue) => issue.message)).toEqual([
+      '知识卡 id 重复：card-1',
+      '灵感 id 重复：ins-1',
+      '角色扮演情景 id 重复：rp-1',
+    ]);
+  });
+
+  it('合法封面枚举值与合法 rubric 全部通过', () => {
+    const raw = minimalPackRaw();
+    raw['book'] = {
+      title: '书',
+      author: '作者',
+      kind: 'literary',
+      cover: { hue: 'night', motif: 'leaf_fan' },
+    };
+    raw['chapters'] = [
+      { id: 'ch-1', index: 0, title: '一', paragraphs: ['甲'] },
+      { id: 'ch-2', index: 1, title: '二', paragraphs: ['乙'] },
+    ];
+    raw['knowledgeCards'] = [
+      { id: 'card-1', title: '甲', frontTrigger: 'a', backInsight: 'b' },
+      { id: 'card-2', title: '乙', frontTrigger: 'c', backInsight: 'd' },
+    ];
+    raw['inspirations'] = [
+      { id: 'ins-1', quote: '甲' },
+      { id: 'ins-2', quote: '乙' },
+    ];
+    raw['roleplayScenarios'] = [
+      {
+        id: 'rp-1',
+        title: '甲',
+        context: 'a',
+        opponentOpening: 'b',
+        goal: 'c',
+        rubric: ['可得分点'],
+      },
+    ];
+    raw['questions'] = [
+      {
+        id: 'q-1',
+        type: 'subjective',
+        prompt: '题干',
+        referenceAnswer: '答案',
+        explanation: '解析',
+        evidenceQuote: '引文',
+      },
+      {
+        id: 'q-2',
+        type: 'subjective',
+        prompt: '题干二',
+        referenceAnswer: '答案二',
+        explanation: '解析二',
+        evidenceQuote: '引文二',
+        rubric: ['  可得分点  '],
+      },
+    ];
+    const { pack } = parseAndNormalizeBookPack(raw);
+    expect(pack.book.cover).toEqual({ hue: 'night', motif: 'leaf_fan' });
+    expect(pack.questions[0]?.type === 'subjective' ? pack.questions[0].rubric : undefined).toBeUndefined();
+    expect(pack.questions[1]?.type === 'subjective' ? pack.questions[1].rubric : undefined).toEqual([
+      '可得分点',
+    ]);
+  });
 });
 
 describe('packVersion 升级前置校验', () => {
@@ -676,6 +947,9 @@ describe('packVersion 升级前置校验', () => {
     const upgradeError = caught as BookPackUpgradeError;
     expect(upgradeError.name).toBe('BookPackUpgradeError');
     expect(upgradeError.code).toBe('pack_id_mismatch');
+    expect(upgradeError.errorCode).toBe('import.pack_id_mismatch');
+    expect(getErrorCopy(upgradeError.errorCode).title).toBe('不是同一本书包');
+    expect(getErrorCopy(upgradeError.errorCode).recoverable).toBe(true);
     expect(upgradeError.message).toContain('pack-a');
     expect(upgradeError.message).toContain('pack-b');
   });
@@ -694,8 +968,19 @@ describe('packVersion 升级前置校验', () => {
     expect(caught).toBeInstanceOf(BookPackUpgradeError);
     const upgradeError = caught as BookPackUpgradeError;
     expect(upgradeError.code).toBe('pack_version_downgrade');
+    expect(upgradeError.errorCode).toBe('import.pack_version_downgrade');
+    expect(getErrorCopy(upgradeError.errorCode).title).toBe('版本比当前更旧');
+    expect(getErrorCopy(upgradeError.errorCode).recoverable).toBe(false);
     expect(upgradeError.message).toContain('5');
     expect(upgradeError.message).toContain('4');
+  });
+
+  it('BOOK_PACK_UPGRADE_ERROR_CODE_MAP 与 errorCode 一一对应', () => {
+    expect(BOOK_PACK_UPGRADE_ERROR_CODE_MAP).toEqual({
+      pack_id_mismatch: 'import.pack_id_mismatch',
+      pack_version_downgrade: 'import.pack_version_downgrade',
+    });
+    expect(Object.isFrozen(BOOK_PACK_UPGRADE_ERROR_CODE_MAP)).toBe(true);
   });
 
   it('同版本允许（幂等）', () => {

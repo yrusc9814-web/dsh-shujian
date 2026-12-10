@@ -3,7 +3,7 @@
  *
  * 规则：
  * - code 使用点分小写命名，category 固定为 5 大类之一；
- * - 面向亲友读者的中文文案，绝不出现在何技术黑话或敏感字段
+ * - 面向亲友读者的中文文案，绝不出现任何技术黑话或敏感字段
  *   （HTTP 状态码、token、API Key、DRM、JSON、哈希等）；
  * - 每条 message 都给出清晰的下一步动作，或说明为什么不用做什么；
  * - actionLabel 是按钮文案，2-6 个中文字。
@@ -18,6 +18,8 @@ export const ERROR_CODES = [
   'import.txt_encoding',
   'import.unsupported_format',
   'import.glint_json_invalid',
+  'import.pack_id_mismatch',
+  'import.pack_version_downgrade',
   'import.cancelled',
   // —— ai：AI 能力 ——
   'ai.key_missing',
@@ -108,10 +110,26 @@ export const ERROR_COPY_MAP: Record<ErrorCode, ErrorCopyEntry> = {
   'import.glint_json_invalid': {
     code: 'import.glint_json_invalid',
     category: 'import',
-    title: '配置文件不完整',
-    message: '这份 Glint 配置文件内容不完整，没法按它恢复。确认导出的是完整文件后再导入。',
+    title: '书包文件不完整',
+    message: '这份书包文件不完整，暂时没法导入。确认拿到完整文件后再试一次。',
     actionLabel: '再试一次',
     recoverable: true,
+  },
+  'import.pack_id_mismatch': {
+    code: 'import.pack_id_mismatch',
+    category: 'import',
+    title: '不是同一本书包',
+    message: '选中的升级文件与当前这本书对不上，请确认是不是拿错了，再重新选一次。',
+    actionLabel: '重新选择',
+    recoverable: true,
+  },
+  'import.pack_version_downgrade': {
+    code: 'import.pack_version_downgrade',
+    category: 'import',
+    title: '版本比当前更旧',
+    message: '这份书包比手机里的旧一些，已经自动跳过，不会覆盖现有的学习记录。',
+    actionLabel: '知道了',
+    recoverable: false,
   },
   'import.cancelled': {
     code: 'import.cancelled',

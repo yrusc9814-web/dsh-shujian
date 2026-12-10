@@ -2,14 +2,14 @@
  * 同步事件协议 Schema（VAN-233）。
  *
  * 用途：
- * - 定义客户端与云端之间 11 类同步事件的 Zod Schema 与 TypeScript 类型；
- * - 定义 Push / Pull / Bootstrap 协议信封 Schema；
+ * - 定义客户端与云端之间 12 类同步事件的 Zod Schema 与 TypeScript 类型；
+ * - 定义 Push / Pull / Bootstrap 协议信封 Schema（含云端权威 `scoringDate` / `receivedAtMs`）；
  * - 提供阅读进度与卡片进度的纯函数状态合并（CRDT 风格，幂等且单调）。
  *
  * 约束：
  * - 所有对象一律 `z.strictObject`，拒绝未知字段（协议是双方契约，宁可拒绝也不猜）；
  * - `localDateSchema` 做真实公历日历校验，纯整数算法，不触碰任何宿主时间与时区 API；
- * - 本模块与 `srs` 完全解耦，不跨模块导入；
+ * - 本模块只依赖 `zod`，不跨模块导入（端云转换桥在 `./bridge`）；
  * - 平台无关：只依赖 `zod`，不触碰任何 Node 专属 API。
  */
 import { z } from 'zod';
@@ -70,7 +70,7 @@ const positiveInt = z.number().int().positive();
 /* ------------------------------------------------------------------ */
 
 /**
- * 11 类事件共有的信封 shape：clientEventId、schemaVersion、localDate、historical。
+ * 12 类事件共有的信封 shape：clientEventId、schemaVersion、localDate、historical。
  * 抽成常量供各事件 member 复用（type 与 payload 各自声明）。
  */
 const syncEventEnvelopeShape = {
@@ -84,7 +84,7 @@ const syncEventEnvelopeShape = {
 } as const;
 
 /* ------------------------------------------------------------------ */
-/* 11 类事件 payload schema                                            */
+/* 12 类事件 payload schema                                            */
 /* ------------------------------------------------------------------ */
 
 /** 阅读进度（最远进度）：携带 resetEpoch，重开书后进度只增不减。 */
@@ -95,11 +95,15 @@ export const readingProgressFurthestPayloadSchema = z.strictObject({
   resetEpoch: nonNegativeInt,
 });
 
-/** 阅读进度（续读位置）。 */
+/**
+ * 阅读进度（续读位置）：必须携带 resetEpoch，重开书后旧轮次的续读位置
+ * 绝不能再覆盖新轮次（合并规则见 `mergeReadingResume`）。
+ */
 export const readingProgressResumePayloadSchema = z.strictObject({
   bookId: nonEmptyString,
   chapterIndex: nonNegativeInt,
   paragraphIndex: nonNegativeInt,
+  resetEpoch: nonNegativeInt,
 });
 
 /** 阅读进度（重置：重开书，epoch 递增）。 */
@@ -108,8 +112,9 @@ export const readingProgressResetPayloadSchema = z.strictObject({
   resetEpoch: nonNegativeInt,
 });
 
-/** 测验作答结果。 */
+/** 测验作答结果（多书包场景下 `bookId` 用于作用域化 questionId）。 */
 export const quizAttemptPayloadSchema = z.strictObject({
+  bookId: nonEmptyString.optional(),
   questionId: nonEmptyString,
   questionType: z.enum(['single_choice', 'true_false', 'subjective']),
   status: z.enum(['graded', 'insufficient_evidence']),
@@ -120,17 +125,25 @@ export const quizAttemptPayloadSchema = z.strictObject({
 
 /** 复习控制：暂停 / 恢复某题的复习计划。 */
 export const reviewControlPayloadSchema = z.strictObject({
+  bookId: nonEmptyString.optional(),
   questionId: nonEmptyString,
   action: z.enum(['pause', 'resume']),
 });
 
 /** 知识卡浏览进度：unseen → viewed → understood 单调格。 */
 export const cardProgressPayloadSchema = z.strictObject({
+  bookId: nonEmptyString.optional(),
   cardId: nonEmptyString,
   status: z.enum(['unseen', 'viewed', 'understood']),
 });
 
-/** 画笔（划线）新增或更新。 */
+/** 每日阅读达成事件（最小有效时长 180 秒，即 3 分钟）。 */
+export const dailyReadingPayloadSchema = z.strictObject({
+  bookId: nonEmptyString.optional(),
+  activeSeconds: z.number().int().min(180),
+});
+
+/** 画笔（划线）新增或更新：带书包版本对齐 + 书院共享标记。 */
 export const highlightUpsertPayloadSchema = z.strictObject({
   highlightId: nonEmptyString,
   bookId: nonEmptyString,
@@ -138,6 +151,13 @@ export const highlightUpsertPayloadSchema = z.strictObject({
   paragraphIndex: nonNegativeInt,
   quote: nonEmptyString,
   note: nonEmptyString.optional(),
+  /** 题包版本对齐全量（可选）：老客户端不带也合法。 */
+  packId: nonEmptyString.optional(),
+  packVersion: positiveInt.optional(),
+  /** 划线所在章节内容哈希：内容变更时用于把划线转入本章批注汇总。 */
+  chapterContentHash: nonEmptyString,
+  /** true = 共享到书院（M4-5）；缺席时默认 false（仅本机可见）。 */
+  sharedToClub: z.boolean().default(false),
 });
 
 /** 画笔（划线）删除。 */
@@ -147,14 +167,20 @@ export const highlightDeletePayloadSchema = z.strictObject({
 
 /** 打卡动作完成。 */
 export const actionCheckinPayloadSchema = z.strictObject({
+  bookId: nonEmptyString.optional(),
   actionId: nonEmptyString,
+  title: nonEmptyString.optional(),
   note: nonEmptyString.optional(),
+  sharedToClub: z.boolean().default(false),
 });
 
-/** 角色扮演一场完成。 */
+/** 角色扮演一场完成（固定 3 轮线性对练，少于 3 轮视为未完成）。 */
 export const roleplayCompletedPayloadSchema = z.strictObject({
+  bookId: nonEmptyString.optional(),
   scenarioId: nonEmptyString,
-  turns: positiveInt,
+  turns: z.number().int().min(3),
+  /** 终局复盘的 0..10 整数分；老客户端可省略。 */
+  score: z.number().int().min(0).max(10).optional(),
 });
 
 /** 俱乐部戳一戳。 */
@@ -163,7 +189,7 @@ export const clubPokePayloadSchema = z.strictObject({
 });
 
 /* ------------------------------------------------------------------ */
-/* 11 类事件 union                                                     */
+/* 12 类事件 union                                                     */
 /* ------------------------------------------------------------------ */
 
 /** 阅读进度（最远进度）事件。 */
@@ -236,6 +262,13 @@ const roleplayCompletedEventSchema = z.strictObject({
   payload: roleplayCompletedPayloadSchema,
 });
 
+/** 每日阅读达成事件。 */
+const dailyReadingEventSchema = z.strictObject({
+  ...syncEventEnvelopeShape,
+  type: z.literal('daily_reading'),
+  payload: dailyReadingPayloadSchema,
+});
+
 /** 俱乐部戳一戳事件。 */
 const clubPokeEventSchema = z.strictObject({
   ...syncEventEnvelopeShape,
@@ -255,6 +288,7 @@ export const syncEventSchema = z.discriminatedUnion('type', [
   highlightDeleteEventSchema,
   actionCheckinEventSchema,
   roleplayCompletedEventSchema,
+  dailyReadingEventSchema,
   clubPokeEventSchema,
 ]);
 
@@ -278,11 +312,14 @@ export const syncPushRequestSchema = z.strictObject({
   events: z.array(syncEventSchema).min(1),
 });
 
-/** 单条推送回执：服务端为事件分配的序号与计分日。 */
+/** 单条推送回执：服务端为事件分配的序号、权威计分日与收到时间。 */
 export const syncPushAckSchema = z.strictObject({
   clientEventId: nonEmptyString,
   serverSeq: z.number().int().positive(),
+  /** 服务端权威计分日（已按 48 小时钳制与上海时区归日）。 */
   scoringDate: localDateSchema,
+  /** 服务端收到时间（epoch ms），客户端据此做迟到 / 跨周判定。 */
+  receivedAtMs: z.number().int().nonnegative(),
 });
 
 /** 云端 → 客户端：推送响应。 */
@@ -292,10 +329,16 @@ export const syncPushResponseSchema = z.strictObject({
   latestServerSeq: z.number().int().nonnegative(),
 });
 
-/** 云端下发的单条事件（带服务端序号）。 */
+/** 云端下发的单条事件（带服务端序号与权威归日信息）。 */
 export const syncPullEventSchema = z.strictObject({
   serverSeq: z.number().int().positive(),
   event: syncEventSchema,
+  /** 服务端权威计分日（与 Push ack 同口径）。 */
+  scoringDate: localDateSchema,
+  /** 服务端收到时间（epoch ms）。 */
+  receivedAtMs: z.number().int().nonnegative(),
+  /** 书院共享事件的触发成员（M4-5）；单人同步可省略。 */
+  memberId: nonEmptyString.optional(),
 });
 
 /** 云端 → 客户端：拉取响应。 */
@@ -386,4 +429,38 @@ export function mergeCardProgress(a: CardProgressState, b: CardProgressState): C
   const rankA = CARD_PROGRESS_RANK[a.status];
   const rankB = CARD_PROGRESS_RANK[b.status];
   return rankA >= rankB ? { ...a } : { ...b };
+}
+
+/* ------------------------------------------------------------------ */
+/* 续读位置合并（resetEpoch 防旧轮次覆盖）                              */
+/* ------------------------------------------------------------------ */
+
+/** 续读位置状态（章节 + 段落 + 重开轮次）。 */
+export interface ReadingResumeState {
+  readonly resetEpoch: number;
+  readonly chapterIndex: number;
+  readonly paragraphIndex: number;
+}
+
+/**
+ * 续读位置合并：旧轮次（更低 resetEpoch）绝不允许覆盖新轮次。
+ *
+ * - `current === null` → 采纳 `incoming`；
+ * - `incoming.resetEpoch < current.resetEpoch` → 拒绝旧轮次，保留 `current`；
+ * - `incoming.resetEpoch >= current.resetEpoch` → 采纳最新续读位置
+ *   （同一轮次内允许向前或回翻，续读位置本就是「用户最后停在哪」）。
+ *
+ * 恒返回新对象，绝不修改入参。
+ */
+export function mergeReadingResume(
+  current: ReadingResumeState | null,
+  incoming: ReadingResumeState,
+): ReadingResumeState {
+  if (current === null) {
+    return { ...incoming };
+  }
+  if (incoming.resetEpoch < current.resetEpoch) {
+    return { ...current };
+  }
+  return { ...incoming };
 }

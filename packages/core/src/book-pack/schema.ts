@@ -5,9 +5,14 @@
  * - 所有对象一律 `z.strictObject`，拒绝未知字段（书包是外部输入，宁可拒绝也不猜）。
  * - 字符串非空统一用 `.trim().min(1)`，顺带把首尾空白写回 trim 后的值。
  * - 数值索引统一非负整数；`packVersion` 为正整数。
+ * - 封面 `hue` / `motif` 必须取自 `../poster` 的 hue / motif 枚举（唯一真源），
+ *   不允许任意字符串（`#3A5BA0` / `moon` 这类非法值一律拒绝）。
  * - 平台无关：只依赖 `zod`，不触碰任何 Node 专属 API。
  */
 import { z } from 'zod';
+
+import { POSTER_HUE_NAMES, POSTER_MOTIFS } from '../poster';
+import type { PosterHue, PosterMotif } from '../poster';
 
 /** 构造一个「trim 后非空」的字符串 schema，错误文案带字段名。 */
 function nonEmpty(label: string) {
@@ -34,8 +39,10 @@ export const bookPackBookSchema = z.strictObject({
   summary: nonEmpty('简介').optional(),
   cover: z
     .strictObject({
-      hue: nonEmpty('封面主色').optional(),
-      motif: nonEmpty('封面纹样').optional(),
+      /** 封面主色：必须取自 `POSTER_HUE_NAMES`（DESIGN.md 的 11 个 Poster hue）。 */
+      hue: z.enum(POSTER_HUE_NAMES as [PosterHue, ...PosterHue[]]).optional(),
+      /** 封面纹样：必须取自 `POSTER_MOTIFS` 的 6 种几何构造。 */
+      motif: z.enum(POSTER_MOTIFS as [PosterMotif, ...PosterMotif[]]).optional(),
     })
     .optional(),
 });
@@ -94,10 +101,16 @@ const trueFalseQuestionSchema = z.strictObject({
   correctAnswer: z.boolean(),
 });
 
+/**
+ * 评分细则：省略允许（老书包），但一旦提供就必须至少 1 项且每项 trim 后非空
+ * （与 `ai/types.ts` 的主观题评分输入保持一致）。
+ */
+const rubricSchema = z.array(nonEmpty('评分细则')).min(1).optional();
+
 const subjectiveQuestionSchema = z.strictObject({
   ...questionSharedShape,
   type: z.literal('subjective'),
-  rubric: z.array(z.string()).optional(),
+  rubric: rubricSchema,
 });
 
 /**
@@ -146,7 +159,7 @@ export const bookPackRoleplayScenarioSchema = z.strictObject({
   context: nonEmpty('情景背景'),
   opponentOpening: nonEmpty('对手开场'),
   goal: nonEmpty('情景目标'),
-  rubric: z.array(z.string()).optional(),
+  rubric: rubricSchema,
   relatedCardId: nonEmpty('关联知识卡 id').optional(),
 });
 
@@ -155,7 +168,10 @@ export type BookPackRoleplayScenario = z.infer<typeof bookPackRoleplayScenarioSc
 /**
  * `.glint.json` 顶层 schema。
  *
- * 顶层再做一次跨项校验：章节 id、题目 id 在各自数组内必须唯一。
+ * 顶层再做一次跨项校验：
+ * - 章节 id / 题目 id 在各自数组内必须唯一；
+ * - 章节 `index` 必须唯一（重复会让阅读进度定位歧义）；
+ * - 知识卡 / 灵感 / 角色扮演情景的 id 在各自数组内必须唯一。
  */
 export const bookPackSchema = z
   .strictObject({
@@ -172,6 +188,7 @@ export const bookPackSchema = z
   .superRefine((pack, ctx) => {
     if (pack.chapters !== undefined) {
       const seenChapterIds = new Set<string>();
+      const seenChapterIndexes = new Set<number>();
       pack.chapters.forEach((chapter, index) => {
         if (seenChapterIds.has(chapter.id)) {
           ctx.addIssue({
@@ -181,6 +198,15 @@ export const bookPackSchema = z
           });
         } else {
           seenChapterIds.add(chapter.id);
+        }
+        if (seenChapterIndexes.has(chapter.index)) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['chapters', index, 'index'],
+            message: `章节序号重复：${chapter.index}`,
+          });
+        } else {
+          seenChapterIndexes.add(chapter.index);
         }
       });
     }
@@ -197,6 +223,28 @@ export const bookPackSchema = z
         seenQuestionIds.add(question.id);
       }
     });
+
+    const assertUniqueIds = (
+      items: readonly { readonly id: string }[],
+      collection: 'knowledgeCards' | 'inspirations' | 'roleplayScenarios',
+      label: string,
+    ): void => {
+      const seen = new Set<string>();
+      items.forEach((item, index) => {
+        if (seen.has(item.id)) {
+          ctx.addIssue({
+            code: 'custom',
+            path: [collection, index, 'id'],
+            message: `${label} id 重复：${item.id}`,
+          });
+        } else {
+          seen.add(item.id);
+        }
+      });
+    };
+    assertUniqueIds(pack.knowledgeCards, 'knowledgeCards', '知识卡');
+    assertUniqueIds(pack.inspirations, 'inspirations', '灵感');
+    assertUniqueIds(pack.roleplayScenarios, 'roleplayScenarios', '角色扮演情景');
   });
 
 export type BookPack = z.infer<typeof bookPackSchema>;
