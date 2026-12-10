@@ -196,20 +196,19 @@ function isPenalizedCodePoint(code: number): boolean {
 }
 
 /**
- * 判断 UTF-16 码元流是否值得当作候选：要求偶数长度且 0x00 码元占比 < 40%。
- * GBK 双字节文本的 0x00 密度实测 ≈0.01，随机字节 ≈0.008，都能可靠排除；
- * 中文+emoji 的 UTF-16LE 可达 0.27（emoji 低代理码元高位为 0x00），
- * 所以阈值放宽到 0.4。误放进来的 GBK 候选会被 scoreText 的韩文/私用区
- * 重罚压下去，不会胜出。
+ * 判断 UTF-16 样本是否值得当作候选。
+ *
+ * 只要求「对齐到偶数字节后至少 2 字节」：无 BOM 的英文 / 中英双语 / 多空行
+ * UTF-16LE 的 0x00 码元占比会高达 0.4~1.0，再用「0x00 密度上限」筛选会
+ * 把完全合法的英文 UTF-16 直接淘汰。误放进来的 GBK / 随机字节候选由
+ * `scoreText` 的可读占比打分准确淘汰（GBK 被误读成 UTF-16LE 会满屏韩文，
+ * 触发重罚；随机字节会满屏控制字符 / U+FFFD）。
+ *
+ * 末尾可能因截断多出 1 字节（奇数长度）：对齐到偶数字节后照常参与探测，
+ * 与 `decodeUtf16Sample` 的对齐逻辑保持一致。
  */
 function utf16Plausible(bytes: Uint8Array): boolean {
-  if (bytes.length % 2 !== 0) return false;
-  const units = bytes.length >> 1;
-  let zeroUnits = 0;
-  for (let i = 0; i + 1 < bytes.length; i += 2) {
-    if (bytes[i] === 0 || bytes[i + 1] === 0) zeroUnits += 1;
-  }
-  return zeroUnits / units < 0.4;
+  return bytes.length - (bytes.length % 2) >= 2;
 }
 
 // ---------------------------------------------------------------------------
@@ -345,10 +344,12 @@ function hasGb18030FourByteSequence(bytes: Uint8Array): boolean {
  * 只能靠字节指纹——四字节序列 [81-FE][30-39][81-FE][30-39] 的第二字节
  * 0x30-0x39 不在 GBK 双字节空间（次字节 0x40-0xFE 除 0x7F）内，
  * 是 GB18030 扩展的可靠标志。
+ *
+ * 本函数只用于「GB 系严格解码全可读」的成功路径；解码不可读时统一按
+ * gb18030 兜底（其解码器覆盖 GBK 全部码位），不经过这里。
  */
-function gbLabelFor(bytes: Uint8Array, decodesCleanly: boolean): 'gbk' | 'gb18030' {
-  if (hasGb18030FourByteSequence(bytes)) return 'gb18030';
-  return decodesCleanly ? 'gbk' : 'gb18030';
+function gbLabelFor(bytes: Uint8Array): 'gbk' | 'gb18030' {
+  return hasGb18030FourByteSequence(bytes) ? 'gb18030' : 'gbk';
 }
 
 /** 码点遍历辅助（代理对合并；孤立代理按 U+FFFD 处理）。 */
@@ -372,12 +373,35 @@ function* iterateCodePoints(text: string): Generator<number> {
 const MIN_SCORE = 55;
 
 /**
+ * 样本中 NUL 字节的占比。
+ *
+ * 真实 UTF-8 / GBK 文本几乎不含 NUL（GBK 双字节次字节不会是 0x00）；
+ * 而无 BOM 的 ASCII 英文 UTF-16LE 是「字符 + 0x00」交替，占比接近 0.5。
+ * 因此 NUL 高占比可以作为「这不是 UTF-8 文本」的强信号。
+ *
+ * 调用方保证 `bytes` 非空（空样本在 `detectEncoding` 已先行抛错）。
+ */
+function nulByteRatio(bytes: Uint8Array): number {
+  let zeros = 0;
+  for (let i = 0; i < bytes.length; i += 1) {
+    if (bytes[i] === 0) zeros += 1;
+  }
+  return zeros / bytes.length;
+}
+
+/** 判定「NUL 高占比」的阈值：超过它就不再走 UTF-8 快速通道。 */
+const MAX_UTF8_NUL_RATIO = 0.1;
+
+/**
  * 只探测编码，不做大文本解码（内部最多解 256KB 样本）。
  *
  * - BOM 优先；
- * - 无 BOM：严格 UTF-8 合法 → utf-8；
+ * - 无 BOM 且严格 UTF-8 合法 **且 NUL 占比低** → utf-8
+ *   （无 BOM 英文 UTF-16LE 的字节序列也是合法 UTF-8，但 NUL 占比 ≈0.5，
+ *   必须交给后续 UTF-16 候选打分，不能被 UTF-8 快速通道抢走）；
  * - 否则把 gb18030 / gbk / utf-16le / utf-16be 一起打分，GBK 与 GB18030
- *   用「GBK 严格解码全可读」区分；UTF-16 候选先过 0x00 码元占比检查；
+ *   用「GBK 严格解码全可读」区分；UTF-16 候选只做偶数字节对齐检查
+ *   （无 BOM 的英文 / 双语 UTF-16LE 允许 0x00 高占比，由打分淘汰乱码）；
  * - 全不达标（最高分 < MIN_SCORE 或样本为空）抛 `import.txt_encoding`。
  */
 export function detectEncoding(bytes: Uint8Array): TextEncoding {
@@ -390,8 +414,10 @@ export function detectEncoding(bytes: Uint8Array): TextEncoding {
     throw new BookParseError('import.txt_encoding', '文件为空，无法识别文本编码');
   }
 
-  // 无 BOM UTF-8（含纯 ASCII）：严格合法性直接判定，无需打分。
-  if (isStrictUtf8(sample, true)) return 'utf-8';
+  // 无 BOM UTF-8（含纯 ASCII）：严格合法 + NUL 占比低才直接判定，无需打分。
+  if (isStrictUtf8(sample, true) && nulByteRatio(sample) <= MAX_UTF8_NUL_RATIO) {
+    return 'utf-8';
+  }
 
   const candidates: EncodingCandidate[] = [];
   const decodeUtf16Sample = (littleEndian: boolean): string => {
@@ -410,12 +436,13 @@ export function detectEncoding(bytes: Uint8Array): TextEncoding {
   };
 
   const pushUtf16Candidate = (encoding: TextEncoding): void => {
-    // UTF-16 候选先过 0x00 码元占比检查（utf16Plausible：< 0.40）：
-    // GBK / 随机字节密度 ≈0.01 被排除；中文+emoji 的 UTF-16LE ≈0.27 放行。
+    // UTF-16 候选只做「对齐后可探测」检查（不设 0x00 密度上限，见 utf16Plausible）；
+    // GBK / 随机字节由 scoreText 的可读占比打分淘汰。
     if (utf16Plausible(sample)) {
       const text = decodeUtf16Sample(encoding === 'utf-16le');
       candidates.push({ encoding, text, score: scoreText(text) });
     } else {
+      // 对齐后不足 2 字节（0x00 单字节样本等）：无条件劣后，最终由 MIN_SCORE 拦下。
       candidates.push({ encoding, text: '\uFFFD', score: -Infinity });
     }
   };
@@ -440,17 +467,22 @@ export function detectEncoding(bytes: Uint8Array): TextEncoding {
     gbClean = false;
     gbText = createGbDecoder('gb18030', false).decode(sample);
   }
-  const gbLabel = gbLabelFor(sample, gbClean);
-  candidates.push({ encoding: gbLabel, text: gbText, score: scoreText(gbText) });
-  // 另一个 GB label 共享解码器，不重复打分；仅当 GB 系整体不可读时给兜底分。
-  const otherGbLabel = gbLabel === 'gbk' ? 'gb18030' : 'gbk';
-  candidates.push({ encoding: otherGbLabel, text: gbText, score: -Infinity });
+  if (gbClean) {
+    // 严格解码全可读：指纹决定 gbk / gb18030。
+    return gbLabelFor(sample);
+  }
+  // 严格解码不可读：一律按 gb18030 兜底（其解码器覆盖 GBK 全部码位），
+  // 由可读性打分决定是否胜出；GBK 作为同解码器的劣后候选。
+  candidates.push({ encoding: 'gb18030', text: gbText, score: scoreText(gbText) });
+  candidates.push({ encoding: 'gbk', text: gbText, score: -Infinity });
 
-  const best = candidates.reduce<EncodingCandidate | undefined>(
-    (acc, candidate) => (acc === undefined || candidate.score > acc.score ? candidate : acc),
-    undefined,
-  );
-  if (best === undefined || best.score < MIN_SCORE) {
+  let best = candidates[0] as EncodingCandidate;
+  for (const candidate of candidates) {
+    if (candidate.score > best.score) {
+      best = candidate;
+    }
+  }
+  if (best.score < MIN_SCORE) {
     throw new BookParseError('import.txt_encoding', '文本编码无法识别，读出来会乱码');
   }
   return best.encoding;

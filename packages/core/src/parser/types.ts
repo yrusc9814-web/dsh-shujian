@@ -145,6 +145,13 @@ export interface ParseTicker {
   progress(processedBytes: number, totalBytes: number): void;
   /** 上报进度并让出主线程一次；已取消时抛 `import.cancelled`。 */
   yieldNow(processedBytes: number, totalBytes: number): Promise<void>;
+  /**
+   * 只让出主线程、不上报进度；已取消时抛 `import.cancelled`。
+   *
+   * 供「文本已解码完成、按字符量估算让出」的清洗 / 切章阶段使用：
+   * 这些阶段没有有意义的字节进度，不能污染 `onProgress` 的「已处理字节数」。
+   */
+  yieldOnly(): Promise<void>;
 }
 
 /** 创建分块处理器计数器。 */
@@ -169,6 +176,12 @@ export function createParseTicker(options: ParserOptions = {}): ParseTicker {
     async yieldNow(processedBytes: number, totalBytes: number): Promise<void> {
       throwIfAborted(options.signal);
       report(processedBytes, totalBytes);
+      yields += 1;
+      await yieldToEventLoop();
+      throwIfAborted(options.signal);
+    },
+    async yieldOnly(): Promise<void> {
+      throwIfAborted(options.signal);
       yields += 1;
       await yieldToEventLoop();
       throwIfAborted(options.signal);

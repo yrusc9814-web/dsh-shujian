@@ -27,7 +27,7 @@ import {
   type ParserOptions,
 } from './types';
 import { readZipDirectory, readZipEntry } from './zip';
-import { extractXhtmlParagraphs } from './xhtml';
+import { decodeHtmlEntities, extractXhtmlParagraphs } from './xhtml';
 
 // ---------------------------------------------------------------------------
 // 小工具
@@ -93,9 +93,29 @@ function extractXmlTexts(xml: string, tagName: string): string[] {
   return results;
 }
 
-/** OPF 元数据文本清洗：实体解码 + 空白折叠 + 截断保护。 */
+/**
+ * 剥除嵌套内联 XML 标签（`<span>` / `<sup>` / `<em>` 等）后解码实体。
+ *
+ * 顺序很关键：先剥标签再解实体，否则 `&lt;span&gt;` 这类被转义的字面文本
+ * 会被误解成标签（安全风险）或先解出 `<` 再被误剥（丢内容）。
+ */
+function stripXmlTags(raw: string): string {
+  return raw.replace(/<[^>]+>/g, '');
+}
+
+/** OPF 元数据 / 目录文本清洗：剥标签 → 实体解码 → 空白折叠 → trim → 截断保护。 */
 function cleanXmlText(raw: string, maxLength = 200): string {
-  return raw.replace(/[\s\u3000]+/g, ' ').trim().slice(0, maxLength);
+  return decodeHtmlEntities(stripXmlTags(raw))
+    .replace(/[\s\u3000]+/g, ' ')
+    .trim()
+    .slice(0, maxLength);
+}
+
+/** 找到 `<nav epub:type="toc">` 区块（大小写不敏感，属性顺序 / 引号样式不限）。 */
+function extractTocNavBlock(navHtml: string): string {
+  const navPattern = /<nav\b[^>]*epub:type\s*=\s*["']toc["'][^>]*>[\s\S]*?<\/nav>/i;
+  const match = navPattern.exec(navHtml);
+  return match === null ? navHtml : (match[0] as string);
 }
 
 // ---------------------------------------------------------------------------
@@ -190,12 +210,19 @@ function parseOpf(xml: string): OpfDocument {
 // 章节标题：nav 优先，ncx 兜底
 // ---------------------------------------------------------------------------
 
-/** 从 nav XHTML 提取目录条目文本（`<a>` / `<span>`，按出现顺序）。 */
+/**
+ * 从 nav XHTML 提取目录条目文本：优先 `<nav epub:type="toc">` 区块
+ * （无 toc 时回退全文），再逐条提取 `<a>` 链接内部文本。
+ *
+ * `<a>` 内常嵌 `<span>` 等内联标签、实体（`&amp;`）也需要解码，
+ * 统一交给 `cleanXmlText` 处理（剥标签 + 解实体 + 折叠空白）。
+ */
 function extractNavTitles(navHtml: string): string[] {
+  const scope = extractTocNavBlock(navHtml);
   const titles: string[] = [];
-  const pattern = /<(?:a|span)\b[^>]*>([\s\S]*?)<\/(?:a|span)>/gi;
+  const pattern = /<a\b[^>]*>([\s\S]*?)<\/a>/gi;
   // matchAll 命中时捕获组 [1] 必有值（可能为空串）。
-  for (const match of navHtml.matchAll(pattern)) {
+  for (const match of scope.matchAll(pattern)) {
     const cleaned = cleanXmlText(match[1] as string, 200);
     if (cleaned.length > 0) titles.push(cleaned);
   }

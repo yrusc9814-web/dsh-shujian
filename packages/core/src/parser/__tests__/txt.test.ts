@@ -208,6 +208,62 @@ describe('detectEncoding（编码探测）', () => {
     expect(detectEncoding(utf16Bytes(BOOK_TEXT, true))).toBe('utf-16le');
   });
 
+  it('无 BOM 英文 UTF-16LE（0x00 码元占比 ≈ 1.0）能被识别', () => {
+    const english = 'The night is long and the road is dark, yet we keep walking. '.repeat(20);
+    const bytes = utf16Bytes(english, true);
+    expect(detectEncoding(bytes)).toBe('utf-16le');
+  });
+
+  it('无 BOM 中英双语 UTF-16LE（0x00 高占比 + 多空行）能被识别', () => {
+    const bilingual = [
+      '第一章 The Long Night',
+      '',
+      '风雪一夜，天地苍茫。The wind howled all night.',
+      '',
+      '他点燃了最后一根火柴。He lit the last match.',
+      '',
+      'The road ahead was dark. 前路一片漆黑。',
+      '',
+    ]
+      .join('\n')
+      .repeat(30);
+    const bytes = utf16Bytes(bilingual, true);
+    expect(detectEncoding(bytes)).toBe('utf-16le');
+  });
+
+  it('奇数截断的 UTF-16LE 样本（末尾多 1 字节）仍能识别', () => {
+    const english = 'The quiet night ends, and the long road begins again. '.repeat(20);
+    const even = utf16Bytes(english, true);
+    const odd = new Uint8Array([...even, 0x41]); // 末尾多 1 字节，总长奇数。
+    expect(odd.length % 2).toBe(1);
+    expect(detectEncoding(odd)).toBe('utf-16le');
+  });
+
+  it('奇数截断的无 BOM 中英双语 UTF-16LE 端到端解码不崩溃', async () => {
+    const bilingual = '风雪一夜 the wind howled 天地苍茫 the road was long \n'.repeat(60);
+    const even = utf16Bytes(bilingual, true);
+    const odd = new Uint8Array([...even, 0x7a]);
+    const decoded = await decodeTextBytes(odd);
+    expect(decoded.encoding).toBe('utf-16le');
+    expect(decoded.text.startsWith('风雪一夜')).toBe(true);
+    expect(decoded.text).toContain('the wind howled');
+  });
+
+  it('单字节非法 UTF-8 样本（对齐后不足 2 字节）走 UTF-16 劣后分支并抛错', () => {
+    for (const byte of [0x81, 0xff]) {
+      expect(() => detectEncoding(new Uint8Array([byte]))).toThrowError(
+        expect.objectContaining({ code: 'import.txt_encoding' }),
+      );
+    }
+  });
+
+  it('GB 系严格解码失败 + 无四字节指纹：走 gb18030 兜底（覆盖 gbLabel 三态分支）', () => {
+    // 用长 GBK 前缀 + 一个非法次字节，保证严格解码失败但可读占比仍过线。
+    const data = Uint8Array.from([...GBK_LONG_BYTES, 0x81, 0x20]);
+    const encoding = detectEncoding(data);
+    expect(encoding === 'gbk' || encoding === 'gb18030').toBe(true);
+  });
+
   it('空字节抛 import.txt_encoding', () => {
     expect(() => detectEncoding(new Uint8Array([]))).toThrow(BookParseError);
   });
@@ -920,6 +976,32 @@ describe('splitChapters（章节切分）', () => {
     expect(result.chapters[0]?.title).toBe('正文');
   });
 
+  it('相邻可靠标题（卷紧接章）不产出 0 段空章', () => {
+    // 「第一卷」紧接「第一章」：卷的后续窗口（8 行）被第一章正文填满 → 两个标题都可靠。
+    // 卷与章之间没有正文，卷必须整章丢弃，绝不能产出 `paragraphs: []` 的空章。
+    const body = Array.from(
+      { length: 8 },
+      (_unused, i) => `第${i}段：风雪一夜天地苍茫，山神庙前的老槐树被压折了枝，脚印很快被新雪抹平。`,
+    );
+    const lines = ['第一卷 长夜', '第一章 风雪', ...body, '第二章 归途', ...body];
+    const result = splitChapters(lines);
+    expect(result.chapters.map((chapter) => chapter.title)).toEqual(['第一章 风雪', '第二章 归途']);
+    for (const chapter of result.chapters) {
+      expect(chapter.paragraphs.length).toBeGreaterThan(0);
+    }
+  });
+
+  it('parseTxt：相邻卷 / 章标题的文本不产出 paragraphs 为空的章', async () => {
+    const body = Array.from(
+      { length: 10 },
+      (_unused, i) => `第${i}段：风雪一夜天地苍茫，山神庙前的老槐树被压折了枝，脚印很快被新雪抹平。`,
+    );
+    const text = ['第一卷 长夜', '第一章 风雪', ...body, '第二章 归途', ...body].join('\n');
+    const book = await parseTxt({ bytes: utf8Encode(text) });
+    expect(book.chapters.map((chapter) => chapter.title)).toEqual(['第一章 风雪', '第二章 归途']);
+    expect(book.chapters.every((chapter) => chapter.paragraphs.length > 0)).toBe(true);
+  });
+
   it('段落切分：一行一段、连续空行分段、标题不进段落、无空段', () => {
     // 第一章标题后 8 行窗口 = 3 行短句 ≈ 15 码点 < 80 → 不可靠；
     // 这里用 fallback 单章路径检查段落形态：标题行与空行处理。
@@ -1032,9 +1114,14 @@ describe('parseTxt（端到端）', () => {
       },
     });
     expect(progresses.length).toBeGreaterThan(1);
-    expect(book.stats.yieldCount).toBe(progresses.length);
+    // 清洗 / 切章阶段也会真实让出（不上报字节进度），因此让出总数不小于进度条数。
+    expect(book.stats.yieldCount).toBeGreaterThanOrEqual(progresses.length);
+    expect(book.stats.yieldCount).toBeGreaterThan(progresses.length);
+    // 解码阶段的最后一个进度必须是「读到文件末尾」，清洗 / 切章不让出会污染它。
     expect(progresses.at(-1)?.processedBytes).toBe(big.length);
     expect(progresses.at(-1)?.totalBytes).toBe(big.length);
+    // 清洗 / 切章的让出不带字节进度：不应出现 processedBytes 归零的进度记录。
+    expect(progresses.every((progress) => progress.processedBytes > 0)).toBe(true);
   });
 
   it('AbortSignal 取消：第一次 onProgress 置位后抛 AbortError', async () => {
@@ -1059,6 +1146,93 @@ describe('parseTxt（端到端）', () => {
       expect(err.code).toBe('import.cancelled');
       return true;
     });
+  });
+
+  it('清洗阶段中途取消：解码完成后置位 abort，仍在清洗让出点抛 AbortError', async () => {
+    // 极小的解码块（yieldChunkBytes=64KB 太小不够；这里用默认粒度 + 大文本），
+    // 关键点是「解码完成后、清洗进行中」才取消：用 onProgress 计数，
+    // 等最后一个字节进度上报（即解码完成）后再置位。
+    const paragraphs = Array.from(
+      { length: 400 },
+      (_unused, i) => `第${i}段：风雪一夜天地苍茫，山神庙前的老槐树被压折了枝，脚印很快被新雪抹平。`,
+    );
+    const big = utf8Encode(`第一章 风雪\n${paragraphs.join('\n')}\n`);
+    let cancelled = false;
+    let decodeDone = false;
+    const signal = {
+      get aborted() {
+        return cancelled;
+      },
+    };
+    const parsePromise = parseTxt(
+      { bytes: big },
+      {
+        signal,
+        yieldChunkBytes: 4096,
+        onProgress: (progress) => {
+          // 进度只由解码阶段上报：一旦上报到文件末尾，说明解码已完成。
+          if (progress.processedBytes === progress.totalBytes) {
+            decodeDone = true;
+            cancelled = true;
+          }
+        },
+      },
+    );
+    await expect(parsePromise).rejects.toSatisfy((error: unknown) => {
+      expect(error).toBeInstanceOf(BookParseError);
+      expect((error as BookParseError).code).toBe('import.cancelled');
+      expect((error as BookParseError).name).toBe('AbortError');
+      return true;
+    });
+    expect(decodeDone).toBe(true);
+  });
+
+  it('清洗阶段让出计数真实覆盖：大文本 yieldCount 明显超过纯解码让出', async () => {
+    // 英文文本（UTF-8 1 字节/字符）：清洗阶段按 3 字节/字符估算让出量，
+    // 因此清洗 + 切章的让出次数必然显著高于纯解码的让出次数。
+    const lines: string[] = [];
+    for (let chapter = 1; chapter <= 10; chapter += 1) {
+      lines.push(`Chapter ${chapter} The Long Night`);
+      for (let i = 0; i < 100; i += 1) {
+        lines.push(`Line ${chapter}-${i}: the wind howled across the frozen valley and the road ahead was dark.`);
+      }
+      lines.push('');
+    }
+    const big = utf8Encode(lines.join('\n'));
+    const chunkBytes = 4096;
+    const decoded = await decodeTextBytes(big, { yieldChunkBytes: chunkBytes });
+    const book = await parseTxt({ bytes: big }, { yieldChunkBytes: chunkBytes });
+    expect(book.stats.chapterCount).toBe(10);
+    expect(book.stats.yieldCount).toBeGreaterThan(decoded.yieldCount * 2);
+  });
+
+  it('拆分扫描：长文本中既含可靠标题又含不可靠候选标题（覆盖 false 分支）', async () => {
+    // 每 256 行才粗算一次让出量，因此用足够多的行把切章扫描推进到多个批次；
+    // 其中夹一个「候选但后续内容不足」的标题，覆盖 hasEnoughFollowingContent 返回 false。
+    // 行内容必须彼此唯一：cleanLines 会剔除「出现 ≥3 次且 <80 字」的重复行。
+    const makeFiller = (block: string): string[] =>
+      Array.from(
+        { length: 300 },
+        (_unused, i) =>
+          `第${block}-${i}行正文：风雪一夜天地苍茫，山神庙前的老槐树被压折了枝，脚印很快被新雪抹平。`,
+      );
+    const text = [
+      '第一章 风雪',
+      ...makeFiller('a'),
+      '第二章 归途',
+      ...makeFiller('b'),
+      '第三章 尾声',
+      ...makeFiller('c'),
+      // 文末候选标题：其后没有任何正文 → hasEnoughFollowingContent 为 false。
+      '第四章 残卷',
+    ].join('\n');
+    const book = await parseTxt({ bytes: utf8Encode(text) });
+    expect(book.chapters.map((chapter) => chapter.title)).toEqual([
+      '第一章 风雪',
+      '第二章 归途',
+      '第三章 尾声',
+    ]);
+    expect(book.chapters.every((chapter) => chapter.paragraphs.length > 0)).toBe(true);
   });
 
   it('文本过短（< 500 码点）抛 import.txt_encoding', async () => {

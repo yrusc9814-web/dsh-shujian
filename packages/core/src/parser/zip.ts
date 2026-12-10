@@ -181,7 +181,9 @@ export interface ZipDirectory {
  * - 空名、前导分隔符、含 NUL；
  * - `..` 路径段（含 `../`、结尾 `/..`、`..\` 等变体）；
  * - Windows 盘符（`C:` 形态）；
- * - 反斜杠统一视为分隔符后规范化，规范化结果与原值不一致即视为异常。
+ * - 反斜杠统一视为分隔符后规范化，规范化结果与原值不一致即视为异常；
+ * - 标准 ZIP 目录条目（以单个 `/` 结尾，如 `META-INF/`、`OEBPS/Text/`）放行：
+ *   仅剥除尾部那一个 `/` 后校验内部路径，目录条目本身不承载数据。
  * 命中任一项抛 `import.archive_guard`。
  */
 export function validateEntryName(rawName: string): void {
@@ -198,20 +200,27 @@ export function validateEntryName(rawName: string): void {
   if (/^[A-Za-z]:/.test(unified)) {
     throw new BookParseError('import.archive_guard', `ZIP 条目名含 Windows 盘符：${rawName}`);
   }
+  // 目录条目：只允许单个尾部 `/`；反斜杠分隔的目录条目一律拒绝（伪装路径）。
+  const isDirectoryEntry = unified.endsWith('/') && unified !== '/';
+  if (isDirectoryEntry && rawName.includes('\\')) {
+    throw new BookParseError('import.archive_guard', `ZIP 目录条目名含反斜杠：${rawName}`);
+  }
   const segments = unified.split('/');
   for (const segment of segments) {
     if (segment === '..') {
       throw new BookParseError('import.archive_guard', `ZIP 条目名含「..」路径段：${rawName}`);
     }
   }
-  // 规范化（消解 `./` 与重复/尾部分隔符）后必须与原值一致，否则视为伪装路径。
+  // 规范化（消解 `./` 与重复/尾部分隔符）后必须与目标值一致，否则视为伪装路径。
   const normalizedSegments: string[] = [];
   for (const segment of segments) {
     if (segment === '' || segment === '.') continue;
     normalizedSegments.push(segment);
   }
   const normalized = normalizedSegments.join('/');
-  if (normalized !== unified) {
+  // 目录条目只剥除一个尾部 '/'（`a//`、`a/./` 剥除后仍不一致，照常拒绝）。
+  const expected = isDirectoryEntry ? unified.slice(0, -1) : unified;
+  if (normalized !== expected) {
     throw new BookParseError('import.archive_guard', `ZIP 条目名未规范化：${rawName}`);
   }
 }

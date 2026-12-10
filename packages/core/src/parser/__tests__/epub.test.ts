@@ -1,4 +1,4 @@
-﻿/**
+/**
  * EPUB 解析器测试（VAN-227）。
  *
  * 测试内自带一个小型 ZIP 构造器（手写 Local File Header / Central Directory / EOCD），
@@ -708,6 +708,51 @@ describe('EPUB 解析器', () => {
         {
           name: 'placeholder',
           data: new Uint8Array(1),
+          method: 'stored',
+          fakeCentralName: new TextEncoder().encode(evil),
+        },
+      ];
+      const zip = buildZip(spec);
+      let caught: unknown;
+      try {
+        readZipDirectory(zip.bytes);
+      } catch (error) {
+        caught = error;
+      }
+      expectArchiveGuard(caught);
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // 6.5 标准 ZIP 目录条目放行（P0-6）
+  // -------------------------------------------------------------------------
+  it('标准 EPUB 目录条目（META-INF/、OEBPS/、OEBPS/Text/）不影响解析', async () => {
+    const files = buildEpubFiles({
+      bookTitle: '目录条目书',
+      opfDir: 'OEBPS/Text',
+      chapters: [
+        { title: '一章', body: `<p>${'标准目录结构下的正文内容。'.repeat(60)}</p>` },
+      ],
+      extraFiles: [
+        { name: 'META-INF/', data: new Uint8Array(0), method: 'stored' },
+        { name: 'OEBPS/', data: new Uint8Array(0), method: 'stored' },
+        { name: 'OEBPS/Text/', data: new Uint8Array(0), method: 'stored' },
+      ],
+    });
+    const book = await parseEpub({ bytes: buildZip(files).bytes });
+    expect(book.title).toBe('目录条目书');
+    expect(book.chapters).toHaveLength(1);
+    expect(book.stats.totalCharacters).toBeGreaterThanOrEqual(500);
+  });
+
+  it('非法目录条目：a//、/META-INF/、../dir/、a\\b/ 仍被 archive_guard 拦截', () => {
+    const evilDirectoryNames = ['a//', '/META-INF/', '../dir/', 'a\\b/', 'a/./'];
+    for (const evil of evilDirectoryNames) {
+      const spec: ZipFileSpec[] = [
+        { name: 'dummy.txt', data: new Uint8Array(1), method: 'stored' },
+        {
+          name: 'placeholder',
+          data: new Uint8Array(0),
           method: 'stored',
           fakeCentralName: new TextEncoder().encode(evil),
         },
@@ -1466,6 +1511,72 @@ describe('EPUB 解析器', () => {
     expect(book.chapters.map((c) => c.title)).toEqual(['上卷·起', '下卷·承']);
   });
 
+  it('metadata 实体解码：dc:title 的 &amp; / &mdash; / &#x201C; 正确还原', async () => {
+    const files = buildEpubFiles({
+      bookTitle: 'War &amp; Peace &mdash; &#x201C;Demo&#x201D;',
+      chapters: [{ title: '章', body: `<p>${'实体解码测试正文。'.repeat(60)}</p>` }],
+    });
+    const book = await parseEpub({ bytes: buildZip(files).bytes });
+    expect(book.title).toBe('War & Peace \u2014 \u201CDemo\u201D');
+  });
+
+  it('metadata 剥除嵌套内联标签：<dc:title>War <em>and</em> Peace</dc:title>', async () => {
+    const files = buildEpubFiles({
+      bookTitle: 'War <em>and</em> Peace',
+      chapters: [{ title: '章', body: `<p>${'内联标签测试正文。'.repeat(60)}</p>` }],
+    });
+    const book = await parseEpub({ bytes: buildZip(files).bytes });
+    expect(book.title).toBe('War and Peace');
+  });
+
+  it('nav 只取 epub:type="toc" 区块的 <a> 文本，并解码实体 / 剥离内嵌 span', async () => {
+    const files = buildEpubFiles({
+      bookTitle: 'toc 精准提取',
+      chapters: [
+        { title: 'a', body: `<p>${'甲'.repeat(260)}</p>` },
+        { title: 'b', body: `<p>${'乙'.repeat(260)}</p>` },
+      ],
+      navTitles: ['占位一', '占位二'],
+    });
+    const rewritten = files.map((f) =>
+      f.name === 'OEBPS/nav.xhtml'
+        ? {
+            ...f,
+            data: new TextEncoder().encode(
+              '<html xmlns="http://www.w3.org/1999/xhtml"><body>' +
+                '<nav epub:type="landmarks"><ol><li><a href="x">不该出现</a></li></ol></nav>' +
+                '<nav epub:type="toc"><ol>' +
+                '<li><a href="chapter1.xhtml"><span>第一章 &amp; 序</span></a></li>' +
+                '<li><a href="chapter2.xhtml">第二章 <em>灯</em></a></li>' +
+                '</ol></nav></body></html>',
+            ),
+          }
+        : f,
+    );
+    const book = await parseEpub({ bytes: buildZip(rewritten).bytes });
+    expect(book.chapters.map((chapter) => chapter.title)).toEqual(['第一章 & 序', '第二章 灯']);
+  });
+
+  it('nav 无 toc 区块时回退全文提取链接', async () => {
+    const files = buildEpubFiles({
+      bookTitle: '回退全文',
+      chapters: [{ title: 'a', body: `<p>${'甲'.repeat(600)}</p>` }],
+      navTitles: ['占位'],
+    });
+    const rewritten = files.map((f) =>
+      f.name === 'OEBPS/nav.xhtml'
+        ? {
+            ...f,
+            data: new TextEncoder().encode(
+              '<html xmlns="http://www.w3.org/1999/xhtml"><body><ol><li><a href="chapter1.xhtml">回退标题</a></li></ol></body></html>',
+            ),
+          }
+        : f,
+    );
+    const book = await parseEpub({ bytes: buildZip(rewritten).bytes });
+    expect(book.chapters[0]!.title).toBe('回退标题');
+  });
+
   it('container.xml 缺 rootfile 或 OPF 缺失抛 unsupported_format', async () => {
     const files = buildEpubFiles({
       bookTitle: '坏 container',
@@ -1842,7 +1953,7 @@ describe('EPUB 解析器', () => {
     const book2 = await parseEpub({ bytes: buildZip(dropNcxFiles).bytes });
     expect(book2.chapters[0]!.title).toBe('第1章');
 
-    // nav 条目有空文本（<a></a>）→ 空标题被清洗掉，非空标题保留。
+    // nav 条目有空文本（<a></a>）→ 空标题被清洗掉；带内嵌 <span> 的链接保留标题。
     const emptyTextNav = buildEpubFiles({
       bookTitle: '空 nav 文本',
       chapters: [{ title: '章', body: `<p>${'空 nav 文本测试的正文内容。'.repeat(40)}</p>` }],
@@ -1853,7 +1964,7 @@ describe('EPUB 解析器', () => {
         ? {
             ...f,
             data: new TextEncoder().encode(
-              new TextDecoder().decode(f.data).replace('<li><a href="chapter1.xhtml">真实标题</a></li>', '<li><a href="chapter1.xhtml"></a></li><li><span>真实标题</span></li>'),
+              new TextDecoder().decode(f.data).replace('<li><a href="chapter1.xhtml">真实标题</a></li>', '<li><a href="chapter1.xhtml"></a></li><li><a href="chapter1.xhtml"><span>真实标题</span></a></li>'),
             ),
           }
         : f,
@@ -1908,3 +2019,5 @@ async function readZipEntryForTest(
 ): Promise<Uint8Array> {
   return readZipEntry(bytes, dir, name);
 }
+
+
