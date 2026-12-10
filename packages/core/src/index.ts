@@ -9,6 +9,7 @@
  * - `book-pack`：`.glint.json` V1.0 Schema、全章 / 题目哈希与三态升级器（VAN-226）
  * - `evidence`：归一化原文证据校验与本地书一次性对齐器（VAN-229）
  * - `parser`：安全流式 EPUB 解析与多编码中文 TXT 解析切章器（VAN-227 / VAN-228）
+ * - `poster`：`Baize Folio` 确定性海报书封 SVG 纯函数生成器（VAN-231）
  *
  * 架构红线：apps/mobile 与 apps/cloud 只能从这里引用，不得各自复制。
  * 平台红线：本包不得出现 `node:crypto` / `node:fs` / `Buffer` 等 Node 专属运行时 API。
@@ -24,3 +25,4 @@ export * from './sync';
 export * from './book-pack';
 export * from './evidence';
 export * from './parser';
+export * from './poster';

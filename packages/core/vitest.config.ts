@@ -22,6 +22,9 @@ export default defineConfig({
         'src/srs/index.ts',
         'src/scoring/index.ts',
         'src/sync/index.ts',
+        // VAN-231 新增的纯 re-export barrel：同样无可执行语句。
+        // 其背后的实现文件（poster/palette、poster/generator）全部纳入 100% 覆盖率红线。
+        'src/poster/index.ts',
         'src/**/__tests__/**',
         'src/**/*.d.ts',
       ],
