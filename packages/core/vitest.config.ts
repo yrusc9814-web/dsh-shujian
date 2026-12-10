@@ -16,7 +16,10 @@ export default defineConfig({
         'src/book-pack/index.ts',
         'src/evidence/index.ts',
         'src/parser/index.ts',
-        // M1-5 才落地积分规则，当前只有冻结的空壳，不参与本批统计。
+        // VAN-230 新增的纯 re-export barrel：无可执行语句，同样排除。
+        // 其背后的实现文件（replay / calendar / rules / daily / sprint）全部纳入
+        // 100% 覆盖率红线，`src/scoring/index.ts` 也不再豁免。
+        'src/srs/index.ts',
         'src/scoring/index.ts',
         'src/**/__tests__/**',
         'src/**/*.d.ts',

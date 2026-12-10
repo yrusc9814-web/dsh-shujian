@@ -1,46 +1,13 @@
 /**
- * 共享积分规则的唯一真源边界。
+ * 积分领域对外的唯一真源边界（VAN-230 / VAN-233）。
  *
- * M1-5 会在这里落地完整的阅读 / 刷题 / 复习 / 冲榜计分规则；在此之前保持
- * 「类型 + 空表 + 版本号」的最小骨架，避免提前固化尚未评审的数值。
- *
- * 架构红线（由 scripts/check-arch.mjs 守卫）：
- * - `apps/mobile` 与 `apps/cloud` 不得出现独立的 `*scoring*.ts(x)` 文件；
- * - 也不得重复定义积分规则函数或常量（如 DAILY_SCORE_CAPS / SCORE_RULES /
- *   clampScoringDate / computeSprintScore / computeDailyScore /
- *   reviewIntervalForStage / isWeekFrozen），一律通过 `@glint/core` 引用。
+ * 本 barrel 汇总：日历工具（`calendar`）、规则常量（`rules`）、日常积分（`daily`）、
+ * 冲榜赛（`sprint`），并重新导出 SRS 的 `reviewIntervalForStage`，让下游只依赖
+ * `@glint/core` 即可完成复习间隔 / 计分判定。平台约束：本文件只做 re-export，
+ * 不含可执行逻辑，也不引入任何 Node / 浏览器专有 API。
  */
-
-/** 积分规则表的结构版本，规则变更时递增，便于同步协议对账。 */
-export const SCORING_RULE_VERSION = 0;
-
-/** 会产生积分的行为来源。 */
-export type ScoreEventSource = 'reading' | 'quiz' | 'review' | 'sprint';
-
-/** 单条积分规则。 */
-export interface ScoreRule {
-  readonly id: string;
-  readonly source: ScoreEventSource;
-  readonly points: number;
-  readonly description: string;
-}
-
-/**
- * 每类行为每日可得积分上限。
- * M1-5 定稿前保持空表，不提前编造数值。
- */
-export const DAILY_SCORE_CAPS: Readonly<Partial<Record<ScoreEventSource, number>>> =
-  Object.freeze({});
-
-/**
- * 规则总表。
- * M1-5 定稿前保持空表，任何 workspace 都不得自行维护副本。
- */
-export const SCORE_RULES: readonly ScoreRule[] = Object.freeze([]);
-
-/** 判断一个字符串是否为已知的积分行为来源。 */
-export function isScoreEventSource(value: string): value is ScoreEventSource {
-  return (
-    value === 'reading' || value === 'quiz' || value === 'review' || value === 'sprint'
-  );
-}
+export * from './calendar';
+export * from './rules';
+export * from './daily';
+export * from './sprint';
+export { reviewIntervalForStage } from '../srs/replay';
