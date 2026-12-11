@@ -69,6 +69,19 @@ const AI_ERROR_MESSAGES: Readonly<Record<AiErrorCode, string>> = {
 };
 
 /**
+ * `AiClientError` 的类型侧声明（接口合并）。
+ *
+ * 刻意不用类内 `declare readonly statusCode?: number;`：`declare` 类字段需要
+ * `@babel/plugin-transform-typescript` + Babel 8 才被擦除，Expo Metro 的
+ * flow-strip-types / TS 预设链路无法擦除它，会在打包时原样保留成非法 JS。
+ * 接口合并只留在类型层，零运行时发射，行为完全等价。
+ */
+export interface AiClientError {
+  /** 上游 HTTP 状态码（仅在传入 100..599 合法整数时定义自有属性，否则实例上不存在该键）。 */
+  readonly statusCode?: number;
+}
+
+/**
  * AI 客户端唯一错误类型（安全红线）。
  *
  * - `message` 只能来自静态中文安全表；
@@ -85,8 +98,6 @@ export class AiClientError extends Error {
   readonly code: AiErrorCode;
   /** 出错厂商。 */
   readonly provider: AiProvider;
-  /** 上游 HTTP 状态码（`declare` 阻止字段定义发射：仅在合法时才存在该属性）。 */
-  declare readonly statusCode?: number;
   /** 是否值得重试：`key_missing` / `auth_expired` 为 false，其余 true。 */
   readonly retryable: boolean;
 
@@ -105,7 +116,9 @@ export class AiClientError extends Error {
       options.statusCode >= 100 &&
       options.statusCode <= 599
     ) {
-      this.statusCode = options.statusCode;
+      // 接口合并的属性是 `readonly`，这里通过显式可变视图写入，
+      // 仍保持「只有合法值才创建可枚举自有属性」的原行为。
+      (this as { statusCode?: number }).statusCode = options.statusCode;
     }
     this.retryable = code === 'ai.key_missing' || code === 'ai.auth_expired' ? false : true;
   }
