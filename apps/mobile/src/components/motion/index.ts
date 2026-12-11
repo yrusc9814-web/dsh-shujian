@@ -57,3 +57,21 @@ export type {
   Vinyl3dPerspectiveShelfProps,
   VinylShelfBook,
 } from './Vinyl3dPerspectiveShelf';
+
+export {
+  AnimatedLeaderboardScoreText,
+  MotionBlurRollingCounter,
+} from './MotionBlurRollingCounter';
+export type {
+  AnimatedLeaderboardScoreTextProps,
+  MotionBlurRollingCounterProps,
+} from './MotionBlurRollingCounter';
+
+export { HeartParticleSprayBurst } from './HeartParticleSprayBurst';
+export type { HeartParticleSprayBurstProps } from './HeartParticleSprayBurst';
+
+export { ObsidianMilestoneBadge3D } from './ObsidianMilestoneBadge3D';
+export type { ObsidianMilestoneBadge3DProps } from './ObsidianMilestoneBadge3D';
+
+export { InkDropThemeFlip } from './InkDropThemeFlip';
+export type { InkDropThemeFlipProps } from './InkDropThemeFlip';

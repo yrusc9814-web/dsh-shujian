@@ -87,6 +87,11 @@ export {
   DEFAULT_KNOWLEDGE_DECK,
   DEFAULT_VINYL_SHELF_BOOKS,
   Vinyl3dPerspectiveShelf,
+  AnimatedLeaderboardScoreText,
+  MotionBlurRollingCounter,
+  HeartParticleSprayBurst,
+  ObsidianMilestoneBadge3D,
+  InkDropThemeFlip,
 } from './motion';
 export type {
   ReducedMotionOverrideProviderProps,
@@ -108,4 +113,9 @@ export type {
   KnowledgeDeckCard,
   Vinyl3dPerspectiveShelfProps,
   VinylShelfBook,
+  AnimatedLeaderboardScoreTextProps,
+  MotionBlurRollingCounterProps,
+  HeartParticleSprayBurstProps,
+  ObsidianMilestoneBadge3DProps,
+  InkDropThemeFlipProps,
 } from './motion';

@@ -69,6 +69,11 @@ import {
   CalendarWeekMonthMorph,
   ArcCardDeckFanPicker,
   Vinyl3dPerspectiveShelf,
+  AnimatedLeaderboardScoreText,
+  HeartParticleSprayBurst,
+  InkDropThemeFlip,
+  MotionBlurRollingCounter,
+  ObsidianMilestoneBadge3D,
   showPillToast,
 } from '../src/components';
 import type {
@@ -86,6 +91,7 @@ import {
   SansText,
   SerifText,
 } from '../src/theme';
+import type { ReaderPaperKey } from '../src/theme';
 
 /** FolioSheet 的 feed 内边距：书架负边距由它反推屏幕级边距。 */
 const SHEET_FEED_PADDING = 20;
@@ -134,6 +140,25 @@ const FRIENDS: readonly { readonly name: string; readonly meta: string; readonly
   { name: '李满', meta: '本周 5 条', hue: 'cobalt' },
   { name: '陈禾', meta: '本周 2 条', hue: 'plum' },
   { name: '周宁', meta: '本周 1 条', hue: 'leaf' },
+];
+
+/** 本周共读积分榜的一行：首行为「我」，其余为亲友。 */
+interface LeaderboardRow {
+  readonly name: string;
+  readonly meta: string;
+  readonly score: number;
+  readonly hue: PosterHue;
+}
+
+/** 六位亲友的积分榜夹具：分值可现场加分，首位的「我」单独用滚轮总分。 */
+const LEADERBOARD_ROWS: readonly LeaderboardRow[] = [
+  { name: '我', meta: '本周共读 4 次', score: 128, hue: 'yellow' },
+  { name: '李满', meta: '本周共读 5 次', score: 121, hue: 'cobalt' },
+  { name: '王岚', meta: '本周共读 3 次', score: 116, hue: 'orange' },
+  { name: '陈禾', meta: '本周共读 3 次', score: 108, hue: 'plum' },
+  { name: '周宁', meta: '本周共读 2 次', score: 97, hue: 'leaf' },
+  { name: '许知', meta: '本周共读 2 次', score: 91, hue: 'rose' },
+  { name: '沈岸', meta: '本周共读 1 次', score: 84, hue: 'mint' },
 ];
 
 /** 训练题库：answer 为正确项下标。 */
@@ -257,6 +282,18 @@ const SHELF_MORPH_BOOKS: readonly ShelfMorphBook[] = BOOKS.map((book) => ({
   motif: book.motif,
 }));
 
+/** 阅读器纸色预览的节选：按书目给出家喻户晓的一句，缺省回落到首册金句。 */
+const READER_EXCERPTS: Readonly<Record<string, string>> = {
+  'shan-yue-ji': '我生怕自己并非明珠，故不敢刻苦琢磨；又半信自己是块美玉，故不肯与瓦砾为伍。',
+  'ren-jian-cao-mu': '如果你来访我，我不在，请和我门外的花坐一会儿。',
+  'bian-cheng': '这个人也许永远不回来了，也许明天回来！',
+  'bei-ying': '我与父亲不相见已二年余了，我最不能忘记的是他的背影。',
+  'ya-she-xiao-pin': '雅舍最宜月夜，地势较高，得月较先。',
+  'wei-cheng': '婚姻是一座围城，城外的人想进去，城里的人想出来。',
+  'yue-xia-xiao-jing': '月光如流水一般，静静地泻在这一片叶子和花上。',
+  'deng-xia-man-bi': '我们自古以来，就有埋头苦干的人，有拼命硬干的人。',
+};
+
 /** 亲友头像行：44dp 圆形海报色头像 + 衬线名字 + 无衬线副行。 */
 function FriendRow(): React.JSX.Element {
   return (
@@ -315,6 +352,24 @@ function TodayTab({
     });
   }, []);
 
+  // 每日书见的红心收藏：与灵感卡的收藏回执共用同一条灵动胶囊。
+  const [insightLiked, setInsightLiked] = useState(false);
+
+  /** 红心收藏切换：激活时弹出胶囊并迸发 600ms 橙黄粒子，取消时只回调胶囊。 */
+  const handleToggleInsightLike = useCallback(
+    (nextActive: boolean) => {
+      setInsightLiked(nextActive);
+      showPillToast({
+        message: nextActive
+          ? `已把「${DAILY_INSIGHT.quote}」收进喜欢的句子`
+          : '已从喜欢的句子里移出这一句',
+        kind: 'score',
+        points: nextActive ? '+5' : undefined,
+      });
+    },
+    [],
+  );
+
   return (
     <SplitScreen
       bottomGap={0}
@@ -344,6 +399,19 @@ function TodayTab({
           insightBody={DAILY_INSIGHT.insightBody}
           onFavorite={handleFavoriteInsight}
         />
+        {/* 红心收藏：静息零 Skia 画布，点击迸发 600ms 橙黄粒子后画布自动卸载 */}
+        <View style={styles.insightLikeRow}>
+          <View style={styles.insightLikeText}>
+            <SansText variant="meta" style={styles.insightLikeCaption}>
+              {insightLiked ? '这句已收进喜欢的句子' : '喜欢这一句，就点一颗心'}
+            </SansText>
+          </View>
+          <HeartParticleSprayBurst
+            active={insightLiked}
+            label={insightLiked ? '取消喜欢这句' : '喜欢这句'}
+            onToggle={handleToggleInsightLike}
+          />
+        </View>
         <Hairline style={styles.sectionDivider} />
         <SectionHead title="书架" count="四册" />
         <View style={styles.sectionGap}>
@@ -435,6 +503,15 @@ function LibraryTab({
     [onSelectBook],
   );
 
+  /** 阅读器纸色切换回执：只播报局部纸色，不改全局主题。 */
+  const handlePaperThemeChange = useCallback((key: ReaderPaperKey) => {
+    const label = key === 'white' ? '纯白' : key === 'warm' ? '暖米' : '夜读';
+    showPillToast({
+      message: `阅读器纸色已切到${label}，只作用于这枚预览卡`,
+      kind: 'checkin',
+    });
+  }, []);
+
   return (
     <SheetLedScreen
       bottomGap={0}
@@ -510,6 +587,22 @@ function LibraryTab({
           <SansText variant="caption" style={styles.insetNote}>
             白边与唯一投影只属于这一枚压在纸上的小书封。
           </SansText>
+        </View>
+        <Hairline style={styles.sectionDivider} />
+        {/* PO-2 局部作用域：纸色只作用于这枚阅读器预览卡，外围仍是台呢 + 白纸 */}
+        <SectionHead
+          title="护眼纸色预览"
+          count="局部三档"
+          subtitle="纯白 / 暖米 / 夜读三档只改这一枚阅读卡；切换走双层交叉淡化，没有一帧露白。"
+        />
+        <View style={styles.sectionGap}>
+          <InkDropThemeFlip
+            eyebrow="读者文摘"
+            chapterTitle={selectedBook.title}
+            excerpt={READER_EXCERPTS[selectedBook.id] ?? DAILY_INSIGHT.quote}
+            source={`${selectedBook.title} · 节选`}
+            onThemeChange={handlePaperThemeChange}
+          />
         </View>
         <Hairline style={styles.sectionDivider} />
         <FactTrio
@@ -715,6 +808,99 @@ function PracticeTab({
   );
 }
 
+/** 本周共读积分榜的一行：头像 + 衬线名字 + 副行 + 零 Skia 行内分数 + 点赞。 */
+function LeaderboardRowItem({
+  row,
+  liked,
+  onLike,
+}: {
+  readonly row: LeaderboardRow;
+  readonly liked: boolean;
+  readonly onLike: (nextActive: boolean) => void;
+}): React.JSX.Element {
+  return (
+    <View style={styles.leaderboardRow}>
+      <Portrait name={row.name} hue={row.hue} size={38} />
+      <View style={styles.leaderboardBody}>
+        <SerifText variant="name" numberOfLines={1} style={styles.leaderboardName}>
+          {row.name}
+        </SerifText>
+        <SansText variant="caption" numberOfLines={1} style={styles.leaderboardMeta}>
+          {row.meta}
+        </SansText>
+      </View>
+      {/* 铁律：列表行分数是纯 RN 文本，这一行没有任何 Skia 画布 */}
+      <AnimatedLeaderboardScoreText value={row.score} />
+      <HeartParticleSprayBurst
+        active={liked}
+        label={liked ? `收回给${row.name}的点赞` : `给${row.name}点一颗心`}
+        onToggle={onLike}
+      />
+    </View>
+  );
+}
+
+/**
+ * 积分榜面板：顶部一枚大号滚轮总分（唯一 Canvas）+ 加分按钮，
+ * 下方六行亲友榜每行用零 Skia 的行内数字。
+ */
+function LeaderboardPanel({
+  rows,
+  likedNames,
+  onAddScore,
+  onLike,
+}: {
+  readonly rows: readonly LeaderboardRow[];
+  readonly likedNames: readonly string[];
+  readonly onAddScore: () => void;
+  readonly onLike: (name: string, nextActive: boolean) => void;
+}): React.JSX.Element {
+  const me = rows[0];
+  return (
+    <View>
+      <FreeCard style={styles.leaderboardHead}>
+        <SansText variant="eyebrow" style={styles.leaderboardEyebrow}>
+          MY WEEKLY SCORE
+        </SansText>
+        <View style={styles.leaderboardScoreRow}>
+          <MotionBlurRollingCounter
+            value={me?.score ?? 0}
+            unitLabel="分"
+            fontSize={44}
+          />
+        </View>
+        <View style={styles.leaderboardAction}>
+          <KeyCapsule label="记一次共读 +5 分" onPress={onAddScore} />
+        </View>
+      </FreeCard>
+      <View style={styles.leaderboardList}>
+        {rows.slice(1).map((row) => (
+          <LeaderboardRowItem
+            key={row.name}
+            row={row}
+            liked={likedNames.includes(row.name)}
+            onLike={(nextActive) => {
+              onLike(row.name, nextActive);
+            }}
+          />
+        ))}
+      </View>
+    </View>
+  );
+}
+
+/** 里程碑面板：一枚深森绿烫金折面徽章（唯一 Canvas）+ 外部中文标题。 */
+function MilestonePanel(): React.JSX.Element {
+  return (
+    <FreeCard style={styles.milestoneCard}>
+      <ObsidianMilestoneBadge3D surface="paper" />
+      <SansText variant="caption" style={styles.milestoneNote}>
+        十二天里没有断过一次打卡，这枚徽章先在结算页预览。
+      </SansText>
+    </FreeCard>
+  );
+}
+
 /** 探针入口行：整行可点，右侧只放 eyebrow 文案，不放箭头。 */
 function ProbeLinks(): React.JSX.Element {
   return (
@@ -779,6 +965,39 @@ function ClubTab({
     });
   }, []);
 
+  // 积分榜：首位是「我」，其余是亲友夹具，分值可现场加分。
+  const [myScore, setMyScore] = useState(128);
+  const [friendScores] = useState<readonly number[]>(() =>
+    LEADERBOARD_ROWS.slice(1).map((row) => row.score),
+  );
+  const [likedNames, setLikedNames] = useState<readonly string[]>([]);
+
+  // 六行亲友榜：首行「我」用滚动总分，其余行用零 Skia 的行内数字。
+  const leaderboard = useMemo<readonly LeaderboardRow[]>(
+    () =>
+      LEADERBOARD_ROWS.map((row, index) =>
+        index === 0 ? { ...row, score: myScore } : { ...row, score: friendScores[index - 1] ?? row.score },
+      ),
+    [friendScores, myScore],
+  );
+
+  /** 现场加一次共读分：顶部总分滚轮滚动并带纵向动态模糊。 */
+  const handleAddScore = useCallback(() => {
+    setMyScore((previous) => previous + 5);
+    showPillToast({ message: '已记下一次共读，本周总分加五分', kind: 'score', points: '+5' });
+  }, []);
+
+  /** 亲友互相点赞：迸发 600ms 橙黄粒子并给出胶囊回执。 */
+  const handleLike = useCallback((name: string, nextActive: boolean) => {
+    setLikedNames((previous) =>
+      nextActive ? [...previous, name] : previous.filter((item) => item !== name),
+    );
+    showPillToast({
+      message: nextActive ? `已给${name}的这一周点了一颗心` : `已收回给${name}的点赞`,
+      kind: 'score',
+    });
+  }, []);
+
   return (
     <SplitScreen
       bottomGap={0}
@@ -807,6 +1026,29 @@ function ClubTab({
         />
         <View style={styles.sectionGap}>
           <CalendarWeekMonthMorph onToggleDay={handleToggleDay} />
+        </View>
+        <Hairline style={styles.sectionDivider} />
+        <SectionHead
+          title="本周共读积分榜"
+          count="六位亲友"
+          subtitle="顶部一枚大号滚轮数字只在加分时纵向滚动并带方向性模糊；下方每行数字是纯 RN 文本，列表里没有任何 Skia 画布。"
+        />
+        <View style={styles.sectionGap}>
+          <LeaderboardPanel
+            rows={leaderboard}
+            likedNames={likedNames}
+            onAddScore={handleAddScore}
+            onLike={handleLike}
+          />
+        </View>
+        <Hairline style={styles.sectionDivider} />
+        <SectionHead
+          title="共读里程碑徽章"
+          count="十二日"
+          subtitle="深森绿折面 + 烫金双环；横向或纵向轻拂会带动轻微视差与一道金属高光，点按也能扫一次。"
+        />
+        <View style={styles.sectionGap}>
+          <MilestonePanel />
         </View>
         <Hairline style={styles.sectionDivider} />
         <SectionHead title="亲友" count="四人在线" />
@@ -863,7 +1105,7 @@ function ClubTab({
           />
           <StateRow
             title="减弱动态效果（150ms 降级）"
-            meta="打开展台覆盖：五处动效统一走 150ms 淡入淡出。"
+            meta="打开展台覆盖：十一处动效统一走 150ms 平稳降级。"
             leading={<GlyphTile icon={Activity} />}
             onPress={onToggleReducedMotion}
             trailing={
@@ -1207,6 +1449,59 @@ const styles = StyleSheet.create({
   friendMeta: {
     marginTop: 2,
     color: colors.ink3,
+  },
+  insightLikeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    columnGap: 8,
+    marginTop: 6,
+  },
+  insightLikeText: {
+    flex: 1,
+  },
+  insightLikeCaption: {
+    color: colors.ink3,
+  },
+  leaderboardHead: {
+    alignItems: 'flex-start',
+  },
+  leaderboardEyebrow: {
+    color: colors.ink3,
+  },
+  leaderboardScoreRow: {
+    marginTop: 8,
+  },
+  leaderboardAction: {
+    alignSelf: 'stretch',
+    marginTop: 14,
+  },
+  leaderboardList: {
+    marginTop: 10,
+    rowGap: 2,
+  },
+  leaderboardRow: {
+    minHeight: 56,
+    flexDirection: 'row',
+    alignItems: 'center',
+    columnGap: 12,
+  },
+  leaderboardBody: {
+    flex: 1,
+  },
+  leaderboardName: {
+    color: colors.ink,
+  },
+  leaderboardMeta: {
+    marginTop: 2,
+    color: colors.ink3,
+  },
+  milestoneCard: {
+    alignItems: 'center',
+  },
+  milestoneNote: {
+    marginTop: 12,
+    textAlign: 'center',
+    color: colors.ink2,
   },
   detailRow: {
     flexDirection: 'row',
