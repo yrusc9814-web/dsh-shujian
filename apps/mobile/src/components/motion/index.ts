@@ -1,0 +1,45 @@
+/**
+ * Tier 1 动效组件统一出口（T-236 / VAN-236）。
+ *
+ * 五个组件全部是「纯 Reanimated + RN 视图 + @gorhom/bottom-sheet」：
+ * 零 Skia、零模糊、零渐变；系统「移除动画」或展台开关生效时，
+ * 统一走 `useEffectiveReducedMotion()` 的 150ms 平稳降级。
+ *
+ * 只做显式具名 re-export，避免 `export *` 泄漏内部实现。
+ */
+export {
+  REDUCED_MOTION_DURATION_MS,
+  ReducedMotionOverrideProvider,
+  useEffectiveReducedMotion,
+} from './ReducedMotionContext';
+export type { ReducedMotionOverrideProviderProps } from './ReducedMotionContext';
+
+export { CalendarWeekMonthMorph } from './CalendarWeekMonthMorph';
+export type {
+  CalendarMorphMode,
+  CalendarWeekMonthMorphProps,
+} from './CalendarWeekMonthMorph';
+
+export { GridToListLayoutMorph } from './GridToListLayoutMorph';
+export type {
+  GridToListLayoutMorphProps,
+  ShelfMorphBook,
+  ShelfMorphMode,
+} from './GridToListLayoutMorph';
+
+export { SharedElementCardExpand } from './SharedElementCardExpand';
+export type { SharedElementCardExpandProps } from './SharedElementCardExpand';
+
+export { DynamicPillToast, showPillToast } from './DynamicPillToast';
+export type {
+  DynamicPillToastProps,
+  PillToastKind,
+  PillToastPayload,
+} from './DynamicPillToast';
+
+export { MultiDetentSpringSheet } from './MultiDetentSpringSheet';
+export type {
+  MultiDetentSpringSheetHandle,
+  MultiDetentSpringSheetProps,
+  SheetComposeMode,
+} from './MultiDetentSpringSheet';

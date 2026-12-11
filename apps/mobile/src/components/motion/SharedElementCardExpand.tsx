@@ -1,0 +1,505 @@
+/**
+ * 共享元素书见卡展开（Shared Element Card Expand，T-236 动效组件）。
+ *
+ * 行为约定：
+ * - 常态是一张纸面紧凑卡：小书封 + 眉题 + 两行金句 + 出处，整卡可点；
+ * - 点按时先 `measureInWindow` 记录卡片在屏幕上的真实矩形，再用全屏 Modal
+ *   把同一张卡从源矩形弹簧形变到接近全屏的目标框，遮罩同步淡入到 0.88；
+ * - 收起时反向形变回源矩形，弹簧结束（或被 150ms timing 收尾）后才卸载 Modal；
+ * - 系统「移除动画」、展台「减弱动态」，或量到的源矩形无效时，不做几何位移，
+ *   直接把四个共享值设为目标框，只做 150ms 透明度淡入淡出；
+ * - 物理返回键与右上圆键都走同一条收起路径。
+ *
+ * 工艺红线：零 Skia、零模糊、零渐变；纸面零阴影零描边；颜色只取 `../../theme`。
+ */
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { ReactElement } from 'react';
+import {
+  BackHandler,
+  Modal,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  View,
+  useWindowDimensions,
+} from 'react-native';
+import type { StyleProp, ViewStyle } from 'react-native';
+import { X } from 'lucide-react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import type { PosterHue, PosterMotif } from '@glint/core';
+import Animated, {
+  cancelAnimation,
+  runOnJS,
+  useAnimatedStyle,
+  useSharedValue,
+  withSpring,
+  withTiming,
+} from 'react-native-reanimated';
+
+import { colors, radii, SansText, SerifText } from '../../theme';
+import { Hairline, KeyCapsule, RoundKey } from '../primitives';
+import { PosterCover } from '../PosterCover';
+import {
+  REDUCED_MOTION_DURATION_MS,
+  useEffectiveReducedMotion,
+} from './ReducedMotionContext';
+
+/** SharedElementCardExpand 的 props。 */
+export interface SharedElementCardExpandProps {
+  /** 金句原文。 */
+  readonly quote: string;
+  /** 出处书名。 */
+  readonly bookTitle: string;
+  /** 书封种子，默认 'shan-yue-ji'。 */
+  readonly bookId?: string;
+  /** 海报色，默认 'orange'。 */
+  readonly hue?: PosterHue;
+  /** 海报纹样，默认 'overlapping_discs'。 */
+  readonly motif?: PosterMotif;
+  /** 眉题，默认 '每日书见'。 */
+  readonly insightTitle?: string;
+  /** 展开后的原文段落感悟。 */
+  readonly insightBody?: string;
+  /** 点按「收藏这句灵感」后回调金句原文。 */
+  readonly onFavorite?: (quote: string) => void;
+  readonly style?: StyleProp<ViewStyle>;
+}
+
+/** 目标框与屏幕左右缘的距离。 */
+const TARGET_SIDE_MARGIN = 16;
+/** 目标框与状态栏底部的距离。 */
+const TARGET_TOP_GAP = 28;
+/** 目标框高度扣掉的上下留白合计。 */
+const TARGET_VERTICAL_RESERVE = 56;
+/** 目标框最小高度。 */
+const TARGET_MIN_HEIGHT = 360;
+/** 遮罩最终不透明度。 */
+const MASK_OPACITY = 0.88;
+/** 展开 / 收起时遮罩淡变时长（ms）。 */
+const MASK_DURATION_MS = 220;
+/** 常态小书封宽度。 */
+const THUMBNAIL_WIDTH = 44;
+
+/** 源卡片矩形（屏幕坐标，dp）。 */
+interface SourceRect {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+/** 无效源矩形：宽高任一非正时降级为纯淡入淡出。 */
+function isValidRect(rect: SourceRect): boolean {
+  return rect.width > 0 && rect.height > 0;
+}
+
+/**
+ * 书见灵感卡：从紧凑卡共享元素展开到全屏阅读层，再形变收回。
+ */
+export function SharedElementCardExpand({
+  quote,
+  bookTitle,
+  bookId = 'shan-yue-ji',
+  hue = 'orange',
+  motif = 'overlapping_discs',
+  insightTitle = '每日书见',
+  insightBody,
+  onFavorite,
+  style,
+}: SharedElementCardExpandProps): ReactElement {
+  const reduceMotion = useEffectiveReducedMotion();
+  // insets / 窗口尺寸在 Modal 外取，避免 Modal 内拿不到 SafeAreaProvider。
+  const insets = useSafeAreaInsets();
+  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
+
+  const cardRef = useRef<View>(null);
+  const sourceRectRef = useRef<SourceRect | null>(null);
+  const visibleRef = useRef(false);
+  const closingRef = useRef(false);
+  const [visible, setVisible] = useState(false);
+
+  // 目标框：左右各留 16，顶部越过状态栏 28，底部留出安全区与 56dp 空隙。
+  const target = useMemo<SourceRect>(
+    () => ({
+      x: TARGET_SIDE_MARGIN,
+      y: insets.top + TARGET_TOP_GAP,
+      width: windowWidth - TARGET_SIDE_MARGIN * 2,
+      height: Math.max(
+        TARGET_MIN_HEIGHT,
+        windowHeight -
+          insets.top -
+          insets.bottom -
+          TARGET_VERTICAL_RESERVE,
+      ),
+    }),
+    [insets.bottom, insets.top, windowHeight, windowWidth],
+  );
+
+  // 几何共享值：收起时回到源矩形，展开时补间到目标框。
+  const top = useSharedValue(0);
+  const left = useSharedValue(0);
+  const cardWidth = useSharedValue(0);
+  const cardHeight = useSharedValue(0);
+  // 遮罩与卡片透明度：几何形变路径只动遮罩，降级路径两者都动。
+  const maskOpacity = useSharedValue(0);
+  const cardOpacity = useSharedValue(1);
+
+  // 圆角常量：位置随共享值变化，圆角在两端保持一致。
+  const targetRadius = radii.card;
+
+  const cardStyle = useAnimatedStyle(() => ({
+    position: 'absolute',
+    top: top.value,
+    left: left.value,
+    width: cardWidth.value,
+    height: cardHeight.value,
+    borderRadius: targetRadius,
+  }));
+
+  const maskStyle = useAnimatedStyle(() => ({ opacity: maskOpacity.value }));
+  const fadeStyle = useAnimatedStyle(() => ({ opacity: cardOpacity.value }));
+
+  /** 动画结束后的真正卸载（必须回主线程执行）。 */
+  const finishClose = useCallback(() => {
+    closingRef.current = false;
+    visibleRef.current = false;
+    setVisible(false);
+  }, []);
+
+  /** 收起：几何路径反向弹簧回源框，降级路径 150ms 淡出后卸载。 */
+  const collapse = useCallback(() => {
+    // 收起中或根本没展开时直接忽略，防止连点把回调叠加两次。
+    if (!visibleRef.current || closingRef.current) {
+      return;
+    }
+    closingRef.current = true;
+    const source = sourceRectRef.current;
+    cancelAnimation(top);
+    cancelAnimation(left);
+    cancelAnimation(cardWidth);
+    cancelAnimation(cardHeight);
+    cancelAnimation(maskOpacity);
+    cancelAnimation(cardOpacity);
+    maskOpacity.value = withTiming(0, {
+      duration: reduceMotion ? REDUCED_MOTION_DURATION_MS : MASK_DURATION_MS,
+    });
+
+    if (reduceMotion || source === null || !isValidRect(source)) {
+      cardOpacity.value = withTiming(
+        0,
+        { duration: REDUCED_MOTION_DURATION_MS },
+        (finished) => {
+          if (finished) {
+            runOnJS(finishClose)();
+          }
+        },
+      );
+      return;
+    }
+
+    const springConfig = { damping: 20, stiffness: 180 };
+    top.value = withSpring(source.y, springConfig);
+    left.value = withSpring(source.x, springConfig);
+    cardWidth.value = withSpring(source.width, springConfig);
+    // 只让最后一个共享值挂回调，避免重复卸载。
+    cardHeight.value = withSpring(source.height, springConfig, (finished) => {
+      if (finished) {
+        runOnJS(finishClose)();
+      }
+    });
+  }, [
+    cardHeight,
+    cardOpacity,
+    cardWidth,
+    finishClose,
+    left,
+    maskOpacity,
+    reduceMotion,
+    top,
+  ]);
+
+  /**
+   * 展开：先量卡片在屏幕上的真实位置，写入共享值后挂载 Modal；
+   * 量不到有效矩形时直接落到目标框，只做透明度淡入。
+   */
+  const expand = useCallback(() => {
+    // 已展开或正在收起时忽略重复触发。
+    if (visibleRef.current) {
+      return;
+    }
+    const measuredCard = cardRef.current;
+    const goTarget = (nextSource: SourceRect | null) => {
+      sourceRectRef.current = nextSource;
+      const degraded =
+        reduceMotion || nextSource === null || !isValidRect(nextSource);
+      if (degraded) {
+        top.value = target.y;
+        left.value = target.x;
+        cardWidth.value = target.width;
+        cardHeight.value = target.height;
+        cardOpacity.value = 0;
+      } else {
+        top.value = nextSource.y;
+        left.value = nextSource.x;
+        cardWidth.value = nextSource.width;
+        cardHeight.value = nextSource.height;
+        cardOpacity.value = 1;
+      }
+      maskOpacity.value = 0;
+      visibleRef.current = true;
+      closingRef.current = false;
+      setVisible(true);
+    };
+
+    if (measuredCard === null) {
+      goTarget(null);
+      return;
+    }
+    measuredCard.measureInWindow((x, y, width, height) => {
+      goTarget({ x, y, width, height });
+    });
+  }, [cardHeight, cardOpacity, cardWidth, left, maskOpacity, reduceMotion, target, top]);
+
+  // Modal 挂载后下一帧再补间到目标框（先让源矩形完成首帧布局）。
+  useEffect(() => {
+    if (!visible) {
+      return undefined;
+    }
+    const degraded =
+      reduceMotion ||
+      sourceRectRef.current === null ||
+      !isValidRect(sourceRectRef.current);
+
+    const handle = requestAnimationFrame(() => {
+      maskOpacity.value = withTiming(MASK_OPACITY, {
+        duration: reduceMotion ? REDUCED_MOTION_DURATION_MS : MASK_DURATION_MS,
+      });
+      if (degraded) {
+        cardOpacity.value = withTiming(1, {
+          duration: REDUCED_MOTION_DURATION_MS,
+        });
+        return;
+      }
+      const springConfig = { damping: 20, stiffness: 180 };
+      top.value = withSpring(target.y, springConfig);
+      left.value = withSpring(target.x, springConfig);
+      cardWidth.value = withSpring(target.width, springConfig);
+      cardHeight.value = withSpring(target.height, springConfig);
+    });
+
+    return () => {
+      cancelAnimationFrame(handle);
+    };
+  }, [
+    cardHeight,
+    cardOpacity,
+    cardWidth,
+    left,
+    maskOpacity,
+    reduceMotion,
+    target,
+    top,
+    visible,
+  ]);
+
+  // 物理返回键：展开时拦截并收起。
+  useEffect(() => {
+    if (!visible) {
+      return undefined;
+    }
+    const subscription = BackHandler.addEventListener(
+      'hardwareBackPress',
+      () => {
+        collapse();
+        return true;
+      },
+    );
+    return () => subscription.remove();
+  }, [collapse, visible]);
+
+  /** 收藏金句后立即收起灵感卡。 */
+  const handleFavorite = useCallback(() => {
+    onFavorite?.(quote);
+    collapse();
+  }, [collapse, onFavorite, quote]);
+
+  return (
+    <View style={style}>
+      {/* 常态紧凑卡：整卡即按钮，热区远大于 48dp */}
+      <Pressable
+        ref={cardRef}
+        onPress={expand}
+        accessibilityRole="button"
+        accessibilityLabel={`展开灵感卡：${quote}`}
+        style={({ pressed }) => [styles.card, pressed ? styles.pressed : null]}
+      >
+        <PosterCover
+          bookId={bookId}
+          width={THUMBNAIL_WIDTH}
+          hue={hue}
+          motif={motif}
+          showCoverTitle={false}
+          accessibilityLabel={`书封：${bookTitle}`}
+        />
+        <View style={styles.cardBody}>
+          <SansText variant="eyebrow" numberOfLines={1} style={styles.eyebrow}>
+            {insightTitle}
+          </SansText>
+          <SerifText numberOfLines={2} style={styles.quote}>
+            {quote}
+          </SerifText>
+          <SansText variant="caption" numberOfLines={1} style={styles.source}>
+            {`摘自《${bookTitle}》`}
+          </SansText>
+        </View>
+      </Pressable>
+
+      <Modal
+        transparent
+        visible={visible}
+        animationType="none"
+        statusBarTranslucent
+        onRequestClose={collapse}
+      >
+        <View style={styles.modalRoot}>
+          {/* 遮罩：点按空白处收起 */}
+          <Animated.View
+            pointerEvents="box-none"
+            style={[StyleSheet.absoluteFill, styles.mask, maskStyle]}
+          >
+            <Pressable
+              onPress={collapse}
+              accessibilityRole="button"
+              accessibilityLabel="收起灵感卡"
+              style={StyleSheet.absoluteFill}
+            />
+          </Animated.View>
+
+          {/* 共享元素卡片：从源矩形形变到目标框 */}
+          <Animated.View
+            style={[styles.expandedCard, cardStyle, fadeStyle]}
+            accessibilityViewIsModal
+          >
+            <ScrollView
+              showsVerticalScrollIndicator={false}
+              contentContainerStyle={[
+                styles.expandedContent,
+              ]}
+            >
+              <View style={styles.expandedHeader}>
+                <SansText
+                  variant="eyebrow"
+                  numberOfLines={1}
+                  style={styles.expandedEyebrow}
+                >
+                  {insightTitle}
+                </SansText>
+                <RoundKey
+                  icon={X}
+                  accessibilityLabel="收起灵感卡"
+                  onPress={collapse}
+                />
+              </View>
+
+              <SerifText style={styles.expandedQuote}>{quote}</SerifText>
+
+              <Hairline style={styles.expandedHairline} />
+
+              <SansText variant="meta" style={styles.expandedSource}>
+                {`摘自《${bookTitle}》`}
+              </SansText>
+
+              {insightBody === undefined || insightBody.trim().length === 0 ? null : (
+                <SansText variant="body" style={styles.expandedBody}>
+                  {insightBody}
+                </SansText>
+              )}
+
+              <KeyCapsule
+                label="收藏这句灵感"
+                onPress={handleFavorite}
+                style={styles.expandedKey}
+              />
+            </ScrollView>
+          </Animated.View>
+        </View>
+      </Modal>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  card: {
+    flexDirection: 'row',
+    columnGap: 14,
+    // 常态卡自然高度已超过 96dp，远超 48dp 最小热区。
+    minHeight: 96,
+    padding: 16,
+    borderRadius: radii.card,
+    backgroundColor: colors.sheet,
+  },
+  pressed: {
+    opacity: 0.85,
+  },
+  cardBody: {
+    flex: 1,
+    justifyContent: 'center',
+  },
+  eyebrow: {
+    color: colors.ink3,
+  },
+  quote: {
+    marginTop: 4,
+    fontSize: 19.5,
+    lineHeight: 25,
+    color: colors.ink,
+  },
+  source: {
+    marginTop: 6,
+    color: colors.ink2,
+  },
+  modalRoot: {
+    flex: 1,
+  },
+  mask: {
+    backgroundColor: colors.baize,
+  },
+  expandedCard: {
+    backgroundColor: colors.sheet,
+    overflow: 'hidden',
+  },
+  expandedContent: {
+    paddingHorizontal: 22,
+    paddingTop: 10,
+    paddingBottom: 22,
+  },
+  expandedHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    columnGap: 12,
+  },
+  expandedEyebrow: {
+    flexShrink: 1,
+    color: colors.ink3,
+  },
+  expandedQuote: {
+    marginTop: 10,
+    fontSize: 26,
+    lineHeight: 34,
+    color: colors.ink,
+  },
+  expandedHairline: {
+    marginVertical: 18,
+  },
+  expandedSource: {
+    color: colors.ink2,
+  },
+  expandedBody: {
+    marginTop: 14,
+    color: colors.ink2,
+  },
+  expandedKey: {
+    marginTop: 24,
+  },
+});

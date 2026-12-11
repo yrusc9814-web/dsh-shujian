@@ -72,3 +72,30 @@ export type { ShelfItemProps } from './ShelfItem';
 
 export { BaizeTabBar } from './BaizeTabBar';
 export type { BaizeTabBarProps, BaizeTabKey, BaizeTabSlotKey } from './BaizeTabBar';
+
+export {
+  REDUCED_MOTION_DURATION_MS,
+  ReducedMotionOverrideProvider,
+  useEffectiveReducedMotion,
+  CalendarWeekMonthMorph,
+  GridToListLayoutMorph,
+  SharedElementCardExpand,
+  DynamicPillToast,
+  showPillToast,
+  MultiDetentSpringSheet,
+} from './motion';
+export type {
+  ReducedMotionOverrideProviderProps,
+  CalendarMorphMode,
+  CalendarWeekMonthMorphProps,
+  GridToListLayoutMorphProps,
+  ShelfMorphBook,
+  ShelfMorphMode,
+  SharedElementCardExpandProps,
+  DynamicPillToastProps,
+  PillToastKind,
+  PillToastPayload,
+  MultiDetentSpringSheetHandle,
+  MultiDetentSpringSheetProps,
+  SheetComposeMode,
+} from './motion';

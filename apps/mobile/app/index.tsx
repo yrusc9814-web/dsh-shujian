@@ -11,18 +11,19 @@
  * 绝不改动探针页本身。整页只从 theme 与 components 两个公开入口取件。
  */
 import { Link } from 'expo-router';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
+  Activity,
   ArrowLeft,
   Bell,
   BookOpen,
   Clock,
   Compass,
   Feather,
+  HandHeart,
   NotebookPen,
-  PenLine,
   Sparkles,
   Users,
   X,
@@ -37,21 +38,26 @@ import {
   CheckRing,
   Chip,
   DateTile,
+  DynamicPillToast,
   FactTrio,
   FeltBar,
   FeltTitleBlock,
   FigureTrio,
   FreeCard,
   FullBaizeScreen,
+  GridToListLayoutMorph,
   GlyphTile,
   Hairline,
   InsetCover,
   KeyCapsule,
+  MultiDetentSpringSheet,
   Portrait,
   PosterCover,
   QuietCapsule,
+  ReducedMotionOverrideProvider,
   RoundKey,
   SectionHead,
+  SharedElementCardExpand,
   SheetBar,
   SheetLedScreen,
   ShelfItem,
@@ -60,8 +66,14 @@ import {
   TableScreen,
   TextLink,
   WashWell,
+  CalendarWeekMonthMorph,
+  showPillToast,
 } from '../src/components';
-import type { BaizeTabSlotKey } from '../src/components';
+import type {
+  BaizeTabSlotKey,
+  MultiDetentSpringSheetHandle,
+  ShelfMorphBook,
+} from '../src/components';
 import {
   colors,
   radii,
@@ -222,6 +234,25 @@ function ShelfGrid({
   );
 }
 
+/** 今日书见灵感卡夹具：常态紧凑卡，展开后是完整金句与原文感悟。 */
+const DAILY_INSIGHT = {
+  quote: '我生怕自己并非明珠，故不敢刻苦琢磨。',
+  bookTitle: '山月记',
+  bookId: 'shan-yue-ji',
+  insightBody:
+    '读到这一句时，正逢夜里收灯。写书的人怕自己不是明珠，于是连打磨也不敢——这份迟疑，我竟也熟悉。',
+} as const;
+
+/** 书房的布局形变夹具：直接复用书架书目，避免两套数据漂移。 */
+const SHELF_MORPH_BOOKS: readonly ShelfMorphBook[] = BOOKS.map((book) => ({
+  bookId: book.id,
+  title: book.title,
+  progress: book.progress,
+  caption: book.caption,
+  hue: book.hue,
+  motif: book.motif,
+}));
+
 /** 亲友头像行：44dp 圆形海报色头像 + 衬线名字 + 无衬线副行。 */
 function FriendRow(): React.JSX.Element {
   return (
@@ -241,7 +272,7 @@ function FriendRow(): React.JSX.Element {
   );
 }
 
-/** 今日页：台呢标题 + 三列数字 + 白纸书架与可勾选待办。 */
+/** 今日页：台呢标题 + 三列数字 + 每日书见卡 + 白纸书架与可勾选待办。 */
 function TodayTab({
   onOpenBook,
 }: {
@@ -255,6 +286,29 @@ function TodayTab({
     setDoneIds((previous) =>
       previous.includes(id) ? previous.filter((item) => item !== id) : [...previous, id],
     );
+  }, []);
+
+  /** 勾选待办：联动顶部灵动胶囊提示。 */
+  const handleToggleTodo = useCallback(
+    (todo: TodoFixture) => {
+      const wasDone = doneIds.includes(todo.id);
+      toggleTodo(todo.id);
+      showPillToast({
+        message: wasDone ? `已取消：${todo.title}` : `待办已完成：${todo.title}`,
+        kind: 'checkin',
+        points: wasDone ? undefined : '+1',
+      });
+    },
+    [doneIds, toggleTodo],
+  );
+
+  /** 收藏金句：灵动胶囊确认，卡片自行收起。 */
+  const handleFavoriteInsight = useCallback((quote: string) => {
+    showPillToast({
+      message: `已收藏这句灵感：${quote}`,
+      kind: 'score',
+      points: '+5',
+    });
   }, []);
 
   return (
@@ -279,6 +333,14 @@ function TodayTab({
       }
     >
       <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollBody}>
+        <SharedElementCardExpand
+          quote={DAILY_INSIGHT.quote}
+          bookTitle={DAILY_INSIGHT.bookTitle}
+          bookId={DAILY_INSIGHT.bookId}
+          insightBody={DAILY_INSIGHT.insightBody}
+          onFavorite={handleFavoriteInsight}
+        />
+        <Hairline style={styles.sectionDivider} />
         <SectionHead title="书架" count="四册" />
         <View style={styles.sectionGap}>
           <ShelfGrid books={BOOKS.slice(0, 4)} onSelect={onOpenBook} />
@@ -299,7 +361,7 @@ function TodayTab({
                     checked={done}
                     accessibilityLabel={`${done ? '取消完成' : '标记完成'}：${todo.title}`}
                     onPress={() => {
-                      toggleTodo(todo.id);
+                      handleToggleTodo(todo);
                     }}
                   />
                 }
@@ -328,6 +390,17 @@ function LibraryTab({
     }
   }, [onSelectBook, selectedIndex]);
 
+  /** 详单/海报架点选：按 bookId 找回夹具后交给统一选中回调。 */
+  const handleSelectMorphBook = useCallback(
+    (bookId: string) => {
+      const book = BOOKS.find((item) => item.id === bookId);
+      if (book !== undefined) {
+        onSelectBook(book);
+      }
+    },
+    [onSelectBook],
+  );
+
   return (
     <SheetLedScreen
       bottomGap={0}
@@ -348,7 +421,10 @@ function LibraryTab({
       <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollBody}>
         <SectionHead title="全部藏书" count="八册" />
         <View style={styles.sectionGap}>
-          <ShelfGrid books={BOOKS} onSelect={onSelectBook} />
+          <GridToListLayoutMorph
+            books={SHELF_MORPH_BOOKS}
+            onSelectBook={handleSelectMorphBook}
+          />
         </View>
         <Hairline style={styles.sectionDivider} />
         <SectionHead
@@ -554,13 +630,16 @@ function ProbeLinks(): React.JSX.Element {
   );
 }
 
-/** 书院常态：SplitScreen + 亲友 + 近况 + 展台开关 + 探针收纳。 */
+/** 书院常态：SplitScreen + 亲友 + 共读打卡日历 + 展台开关 + 探针收纳。 */
 function ClubTab({
   clubUnread,
   onToggleUnread,
   threeKeyNav,
   onToggleThreeKey,
   onOpenWelcome,
+  forceReducedMotion,
+  onToggleReducedMotion,
+  onPoke,
   bottomInset,
   bootValue,
   sqliteValue,
@@ -570,10 +649,22 @@ function ClubTab({
   readonly threeKeyNav: boolean;
   readonly onToggleThreeKey: () => void;
   readonly onOpenWelcome: () => void;
+  readonly forceReducedMotion: boolean;
+  readonly onToggleReducedMotion: () => void;
+  readonly onPoke: () => void;
   readonly bottomInset: number;
   readonly bootValue: string;
   readonly sqliteValue: string;
 }): React.JSX.Element {
+  /** 点按日期打卡：联动灵动胶囊，已打卡取消也不扣分。 */
+  const handleToggleDay = useCallback((day: number, checked: boolean) => {
+    showPillToast({
+      message: checked ? `已记下十二月${day}日的共读打卡` : `已取消十二月${day}日的打卡`,
+      kind: 'checkin',
+      points: checked ? '+5' : undefined,
+    });
+  }, []);
+
   return (
     <SplitScreen
       bottomGap={0}
@@ -596,6 +687,14 @@ function ClubTab({
       }
     >
       <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollBody}>
+        <SectionHead
+          title="共读打卡日历"
+          subtitle="周历只看这一周，月历摊开整月；点按任意日期即可打卡。"
+        />
+        <View style={styles.sectionGap}>
+          <CalendarWeekMonthMorph onToggleDay={handleToggleDay} />
+        </View>
+        <Hairline style={styles.sectionDivider} />
         <SectionHead title="亲友" count="四人在线" />
         <View style={styles.sectionGap}>
           <FriendRow />
@@ -647,6 +746,25 @@ function ClubTab({
             leading={<GlyphTile icon={Feather} />}
             onPress={onOpenWelcome}
             trailing={<Chip label="预览" />}
+          />
+          <StateRow
+            title="减弱动态效果（150ms 降级）"
+            meta="打开展台覆盖：五处动效统一走 150ms 淡入淡出。"
+            leading={<GlyphTile icon={Activity} />}
+            onPress={onToggleReducedMotion}
+            trailing={
+              <Chip
+                label={forceReducedMotion ? '已开' : '已关'}
+                selected={forceReducedMotion}
+              />
+            }
+          />
+          <StateRow
+            title="模拟亲友拍一拍提示"
+            meta="点一下就在顶部弹出深墨灵动胶囊。"
+            leading={<GlyphTile icon={HandHeart} />}
+            onPress={onPoke}
+            trailing={<Chip label="触发" />}
           />
         </View>
         <Hairline style={styles.sectionDivider} />
@@ -749,6 +867,9 @@ function renderTab(
     readonly onToggleUnread: () => void;
     readonly onToggleThreeKey: () => void;
     readonly onOpenWelcome: () => void;
+    readonly forceReducedMotion: boolean;
+    readonly onToggleReducedMotion: () => void;
+    readonly onPoke: () => void;
   },
 ): React.JSX.Element {
   switch (activeTab) {
@@ -766,6 +887,9 @@ function renderTab(
           threeKeyNav={options.threeKeyNav}
           onToggleThreeKey={options.onToggleThreeKey}
           onOpenWelcome={options.onOpenWelcome}
+          forceReducedMotion={options.forceReducedMotion}
+          onToggleReducedMotion={options.onToggleReducedMotion}
+          onPoke={options.onPoke}
           bottomInset={options.bottomInset}
           bootValue={options.bootValue}
           sqliteValue={options.sqliteValue}
@@ -781,7 +905,8 @@ export default function ShowcaseScreen(): React.JSX.Element {
   const [clubUnread, setClubUnread] = useState(true);
   const [threeKeyNav, setThreeKeyNav] = useState(false);
   const [clubWelcome, setClubWelcome] = useState(false);
-  const [createTipVisible, setCreateTipVisible] = useState(false);
+  const [forceReducedMotion, setForceReducedMotion] = useState(false);
+  const sheetRef = useRef<MultiDetentSpringSheetHandle>(null);
   const [boot, setBoot] = useState<BootTiming | null>(null);
   const [sqlite, setSqlite] = useState<SqliteProbeResult | null>(null);
   const [sqliteRunning, setSqliteRunning] = useState(true);
@@ -828,7 +953,8 @@ export default function ShowcaseScreen(): React.JSX.Element {
   }, []);
 
   const handlePressCreate = useCallback(() => {
-    setCreateTipVisible((previous) => !previous);
+    // 底栏居中 + 直接呼出多档抽屉，并吸附到 58% 标准档。
+    sheetRef.current?.open(1);
   }, []);
 
   const handleSelectTab = useCallback((tab: BaizeTabSlotKey) => {
@@ -854,8 +980,36 @@ export default function ShowcaseScreen(): React.JSX.Element {
     setClubWelcome(false);
   }, []);
 
-  const handleCloseTip = useCallback(() => {
-    setCreateTipVisible(false);
+  const handleToggleReducedMotion = useCallback(() => {
+    setForceReducedMotion((previous) => !previous);
+  }, []);
+
+  /** 模拟亲友拍一拍：只触发顶部胶囊，不切换页签。 */
+  const handlePoke = useCallback(() => {
+    showPillToast({
+      message: '李满轻轻拍了你一下，邀你今晚共读',
+      kind: 'poke',
+    });
+  }, []);
+
+  /** 抽屉保存打卡：联动顶部灵动胶囊。 */
+  const handleCheckinNote = useCallback((note: string) => {
+    showPillToast({
+      message:
+        note.length === 0
+          ? '已记下今日书见于行 · 空白的也算数'
+          : `已记下今日书见于行：${note}`,
+      kind: 'checkin',
+      points: '+5',
+    });
+  }, []);
+
+  /** 抽屉导入条目：统一给出「已开始准备」的胶囊反馈。 */
+  const handleImportItemPress = useCallback((label: string) => {
+    showPillToast({
+      message: `已选择：${label}，正在等你放入内容`,
+      kind: 'score',
+    });
   }, []);
 
   const showClubWelcome = activeTab === 'club' && clubWelcome;
@@ -869,37 +1023,39 @@ export default function ShowcaseScreen(): React.JSX.Element {
       bottomInset,
       bootValue,
       sqliteValue,
+      forceReducedMotion,
       onOpenBook: handleOpenBook,
       onBackToday: handleBackToday,
       onToggleUnread: handleToggleUnread,
       onToggleThreeKey: handleToggleThreeKey,
       onOpenWelcome: handleOpenWelcome,
+      onToggleReducedMotion: handleToggleReducedMotion,
+      onPoke: handlePoke,
     })
   );
 
   return (
-    <View style={styles.root} onLayout={handleLayout}>
-      <View style={styles.content}>{tabContent}</View>
-      {createTipVisible ? (
-        <View style={styles.createTipWrap}>
-          <WashWell style={styles.createTip}>
-            <PenLine size={18} strokeWidth={1.8} color={colors.ink} />
-            <SansText variant="meta" style={styles.createTipText} numberOfLines={2}>
-              独立录入：不切换页签，就地展开一条提示。
-            </SansText>
-            <TextLink label="收起" onPress={handleCloseTip} />
-          </WashWell>
-        </View>
-      ) : null}
-      <BaizeTabBar
-        activeTab={activeTab}
-        onSelectTab={handleSelectTab}
-        onPressCreate={handlePressCreate}
-        clubUnread={clubUnread}
-        variant={tabBarVariant}
-        bottomInsetOverride={threeKeyNav ? THREE_KEY_NAV_INSET : undefined}
-      />
-    </View>
+    <ReducedMotionOverrideProvider forceReducedMotion={forceReducedMotion}>
+      <View style={styles.root} onLayout={handleLayout}>
+        <View style={styles.content}>{tabContent}</View>
+        <BaizeTabBar
+          activeTab={activeTab}
+          onSelectTab={handleSelectTab}
+          onPressCreate={handlePressCreate}
+          clubUnread={clubUnread}
+          variant={tabBarVariant}
+          bottomInsetOverride={threeKeyNav ? THREE_KEY_NAV_INSET : undefined}
+        />
+        {/* 抽屉挂在底栏之后：打开时遮罩盖住整页含底栏，关闭时 box-none 不挡触摸。 */}
+        <MultiDetentSpringSheet
+          ref={sheetRef}
+          onCheckinNote={handleCheckinNote}
+          onImportItemPress={handleImportItemPress}
+        />
+        {/* 灵动胶囊永远在最上层，不拦截下方点击。 */}
+        <DynamicPillToast />
+      </View>
+    </ReducedMotionOverrideProvider>
   );
 }
 
@@ -1085,21 +1241,6 @@ const styles = StyleSheet.create({
   welcomeLink: {
     marginTop: 14,
     alignItems: 'center',
-  },
-  createTipWrap: {
-    paddingHorizontal: 16,
-    paddingBottom: 10,
-  },
-  createTip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    columnGap: 10,
-    paddingHorizontal: 14,
-    paddingVertical: 12,
-  },
-  createTipText: {
-    flex: 1,
-    color: colors.ink2,
   },
   blank: {
     flex: 1,
