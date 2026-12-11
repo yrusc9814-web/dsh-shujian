@@ -6,14 +6,14 @@
  * - 海报架直接复用 `resolveShelfLayout` 的四列度量与 `ShelfItem`，负外边距抵消外层
  *   `FolioSheet` 的 feed 内边距，保证封面列与 sheet 左右缘对齐；
  * - 详单每行是「小书封 + 书名 + 进度说明 + 细进度条」，整行可点，行间只隔 `Hairline`；
- * - 切换时所有条目外包 `Animated.View`，正常态叠加弹簧重排与 180/140ms 进出场，
- *   内容容器本身再做一次 150ms 交叉淡入（降级态只剩这一层淡入）；
- * - 系统「移除动画」或展台「减弱动态」时，`layout` / `entering` / `exiting` 全部置空。
+ * - 切换时只做单容器过渡：内容容器在 `useLayoutEffect` 里于新模式提交同一帧从 0 淡入到 1，
+ *   条目本身不再挂 `entering` / `exiting`，旧分支绝不作为退场幽灵视图多驻留；
+ * - 系统「移除动画」或展台「减弱动态」时，`layout` 置空，淡入仍保留。
  *
  * 工艺红线：零 Skia、零模糊、零渐变；纸面零阴影零描边（只有 `Hairline`）；
  * 颜色只取 `../../theme`，中文文案只用常见规范汉字。
  */
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactElement } from 'react';
 import { Pressable, StyleSheet, View, useWindowDimensions } from 'react-native';
 import type { StyleProp, ViewStyle } from 'react-native';
@@ -21,8 +21,6 @@ import type { PosterHue, PosterMotif } from '@glint/core';
 import Animated, {
   cancelAnimation,
   Easing,
-  FadeIn,
-  FadeOut,
   LinearTransition,
   useAnimatedStyle,
   useSharedValue,
@@ -73,10 +71,8 @@ const GRID_ROW_GAP = 18;
 const LIST_ROW_GAP = 14;
 /** 详单小书封宽度。 */
 const LIST_COVER_WIDTH = 52;
-/** 条目进出场时长（ms）。 */
-const ENTER_DURATION_MS = 180;
-/** 条目退场时长（ms）。 */
-const EXIT_DURATION_MS = 140;
+/** 顶行 Chip 与内容之间的呼吸间距（dp）。 */
+const CONTENT_TOP_GAP = 16;
 /** 板上热区：34dp 的 Chip 视觉高度补到 48。 */
 const HIT_SLOP_7 = { top: 7, bottom: 7, left: 7, right: 7 } as const;
 
@@ -117,7 +113,7 @@ export function GridToListLayoutMorph({
   const shelf = resolveShelfLayout(width);
   const rows = useMemo(() => chunkBooks(books), [books]);
 
-  // 内容容器整体透明度：切换瞬间归零，再用 150ms 交叉淡入（正常与降级一致）。
+  // 内容容器整体透明度：切换模式后在新视图树提交的同一帧从 0 淡入到 1。
   const fade = useSharedValue(1);
   const contentStyle = useAnimatedStyle(() => ({ opacity: fade.value }));
 
@@ -130,32 +126,46 @@ export function GridToListLayoutMorph({
     [reduceMotion],
   );
 
-  /** 切换模式：先取消旧淡入，再从 0 交叉淡入到 1，并回调父级。 */
+  // 首次挂载不淡入：只有真正的模式切换才重置透明度。
+  const isFirstModeRef = useRef(true);
+  useLayoutEffect(() => {
+    if (isFirstModeRef.current) {
+      isFirstModeRef.current = false;
+      return;
+    }
+    // 在 React 提交新模式视图树的同一帧重置为 0 并淡入，
+    // 旧分支此时已随提交被替换，不会再作为残留视图与新布局重叠。
+    cancelAnimation(fade);
+    fade.value = 0;
+    fade.value = withTiming(1, {
+      duration: REDUCED_MOTION_DURATION_MS,
+      easing: Easing.out(Easing.quad),
+    });
+  }, [fade, mode]);
+
+  /** 切换模式：只改 state，淡入统一交给 mode 的 layout effect。 */
   const switchMode = useCallback(
     (next: ShelfMorphMode) => {
       if (next === mode) {
         return;
       }
       setMode(next);
-      cancelAnimation(fade);
-      fade.value = 0;
-      fade.value = withTiming(1, {
-        duration: REDUCED_MOTION_DURATION_MS,
-        easing: Easing.out(Easing.quad),
-      });
       onModeChange?.(next);
     },
-    [fade, mode, onModeChange],
+    [mode, onModeChange],
   );
 
   const isGrid = mode === 'grid';
   const modeCaption = isGrid ? '四列海报' : '通栏详单';
 
-  /** 每个条目统一外包的布局动画壳（行容器不再叠加第二层 layout，避免重排抖动）。 */
+  /**
+   * 每个条目统一外包的布局动画壳：只保留 layout 弹簧重排。
+   *
+   * 绝不挂 `exiting`：被卸载的旧分支子视图一旦进入退场，就会在屏幕上多驻留
+   * 上百毫秒，与新模式布局重叠成残影。单容器淡入已经把切换处理干净。
+   */
   const itemMotionProps = {
     layout: springLayout,
-    entering: reduceMotion ? undefined : FadeIn.duration(ENTER_DURATION_MS),
-    exiting: reduceMotion ? undefined : FadeOut.duration(EXIT_DURATION_MS),
   } as const;
 
   return (
@@ -179,7 +189,7 @@ export function GridToListLayoutMorph({
         </SansText>
       </View>
 
-      <Animated.View style={contentStyle}>
+      <Animated.View style={[styles.contentWrap, contentStyle]}>
         {isGrid ? (
           <View
             style={[
@@ -310,6 +320,9 @@ const styles = StyleSheet.create({
     flexShrink: 1,
     marginLeft: 'auto',
     color: colors.ink3,
+  },
+  contentWrap: {
+    marginTop: CONTENT_TOP_GAP,
   },
   grid: {
     rowGap: GRID_ROW_GAP,

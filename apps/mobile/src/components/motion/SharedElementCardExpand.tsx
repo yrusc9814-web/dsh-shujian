@@ -29,9 +29,11 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import type { PosterHue, PosterMotif } from '@glint/core';
 import Animated, {
   cancelAnimation,
+  Easing,
   runOnJS,
   useAnimatedStyle,
   useSharedValue,
+  withDelay,
   withSpring,
   withTiming,
 } from 'react-native-reanimated';
@@ -77,6 +79,14 @@ const TARGET_MIN_HEIGHT = 360;
 const MASK_OPACITY = 0.88;
 /** 展开 / 收起时遮罩淡变时长（ms）。 */
 const MASK_DURATION_MS = 220;
+/** 几何收起时长（ms）：干脆无回弹，保证 Modal 在 0.25 秒内卸载。 */
+const COLLAPSE_DURATION_MS = 220;
+/** 收起时细节内容淡出时长（ms）：前半程先让大字与关闭键干净消失。 */
+const COLLAPSE_CONTENT_FADE_MS = 110;
+/** 展开时细节内容淡入时长（ms）。 */
+const EXPAND_CONTENT_FADE_MS = 180;
+/** JS 侧卸载兜底计时器相对几何时长的余量（ms）。 */
+const CLOSE_FALLBACK_MARGIN_MS = 50;
 /** 常态小书封宽度。 */
 const THUMBNAIL_WIDTH = 44;
 
@@ -143,6 +153,10 @@ export function SharedElementCardExpand({
   // 遮罩与卡片透明度：几何形变路径只动遮罩，降级路径两者都动。
   const maskOpacity = useSharedValue(0);
   const cardOpacity = useSharedValue(1);
+  // 展开态内部详情内容的透明度：收起前 110ms 先淡出大字与关闭键，避免被小框硬裁。
+  const contentOpacity = useSharedValue(0);
+  // JS 侧卸载兜底计时器：即使动画回调意外丢失，也在 duration + 50ms 卸载 Modal。
+  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // 圆角常量：位置随共享值变化，圆角在两端保持一致。
   const targetRadius = radii.card;
@@ -158,15 +172,27 @@ export function SharedElementCardExpand({
 
   const maskStyle = useAnimatedStyle(() => ({ opacity: maskOpacity.value }));
   const fadeStyle = useAnimatedStyle(() => ({ opacity: cardOpacity.value }));
+  const contentStyle = useAnimatedStyle(() => ({ opacity: contentOpacity.value }));
 
-  /** 动画结束后的真正卸载（必须回主线程执行）。 */
+  const clearCloseTimer = useCallback(() => {
+    if (closeTimerRef.current !== null) {
+      clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+  }, []);
+
+  /** 动画结束后的真正卸载（必须回主线程执行）；同时清掉兜底计时器。 */
   const finishClose = useCallback(() => {
+    clearCloseTimer();
     closingRef.current = false;
     visibleRef.current = false;
     setVisible(false);
-  }, []);
+  }, [clearCloseTimer]);
 
-  /** 收起：几何路径反向弹簧回源框，降级路径 150ms 淡出后卸载。 */
+  // 组件卸载时清掉兜底计时器，避免卸载后仍触发 setState。
+  useEffect(() => clearCloseTimer, [clearCloseTimer]);
+
+  /** 收起：细节内容先淡出，几何尺寸用无回弹 timing 缩回源框，带双重卸载保障。 */
   const collapse = useCallback(() => {
     // 收起中或根本没展开时直接忽略，防止连点把回调叠加两次。
     if (!visibleRef.current || closingRef.current) {
@@ -180,29 +206,43 @@ export function SharedElementCardExpand({
     cancelAnimation(cardHeight);
     cancelAnimation(maskOpacity);
     cancelAnimation(cardOpacity);
-    maskOpacity.value = withTiming(0, {
-      duration: reduceMotion ? REDUCED_MOTION_DURATION_MS : MASK_DURATION_MS,
+    cancelAnimation(contentOpacity);
+
+    const duration = reduceMotion ? REDUCED_MOTION_DURATION_MS : COLLAPSE_DURATION_MS;
+    // 兜底：不依赖动画回调，duration + 50ms 后强制执行真正的卸载。
+    clearCloseTimer();
+    closeTimerRef.current = setTimeout(finishClose, duration + CLOSE_FALLBACK_MARGIN_MS);
+
+    // 展开态的大号文字与右上关闭键在缩回前半程立刻干净淡出。
+    contentOpacity.value = withTiming(0, {
+      duration: Math.min(COLLAPSE_CONTENT_FADE_MS, duration),
+      easing: Easing.out(Easing.quad),
     });
+    maskOpacity.value = withTiming(0, { duration });
 
     if (reduceMotion || source === null || !isValidRect(source)) {
-      cardOpacity.value = withTiming(
-        0,
-        { duration: REDUCED_MOTION_DURATION_MS },
-        (finished) => {
-          if (finished) {
-            runOnJS(finishClose)();
-          }
-        },
-      );
+      cardOpacity.value = withTiming(0, { duration }, (finished) => {
+        'worklet';
+        if (finished) {
+          runOnJS(finishClose)();
+        }
+      });
       return;
     }
 
-    const springConfig = { damping: 20, stiffness: 180 };
-    top.value = withSpring(source.y, springConfig);
-    left.value = withSpring(source.x, springConfig);
-    cardWidth.value = withSpring(source.width, springConfig);
+    // 收起只用无回弹 timing：绝不 withSpring 拖尾，否则会亚像素微颤卡住全屏触摸。
+    const slideConfig = { duration, easing: Easing.out(Easing.cubic) };
+    top.value = withTiming(source.y, slideConfig);
+    left.value = withTiming(source.x, slideConfig);
+    cardWidth.value = withTiming(source.width, slideConfig);
+    // 卡片本体在收起后半程淡出，衔接到 Modal 之下真实的源卡片上。
+    cardOpacity.value = withDelay(
+      duration / 2,
+      withTiming(0, { duration: duration / 2, easing: Easing.in(Easing.quad) }),
+    );
     // 只让最后一个共享值挂回调，避免重复卸载。
-    cardHeight.value = withSpring(source.height, springConfig, (finished) => {
+    cardHeight.value = withTiming(source.height, slideConfig, (finished) => {
+      'worklet';
       if (finished) {
         runOnJS(finishClose)();
       }
@@ -211,6 +251,8 @@ export function SharedElementCardExpand({
     cardHeight,
     cardOpacity,
     cardWidth,
+    clearCloseTimer,
+    contentOpacity,
     finishClose,
     left,
     maskOpacity,
@@ -227,6 +269,8 @@ export function SharedElementCardExpand({
     if (visibleRef.current) {
       return;
     }
+    // 清掉上一轮可能仍在等待的卸载兜底计时器，避免旧回调把新一轮 Modal 关掉。
+    clearCloseTimer();
     const measuredCard = cardRef.current;
     const goTarget = (nextSource: SourceRect | null) => {
       sourceRectRef.current = nextSource;
@@ -238,12 +282,16 @@ export function SharedElementCardExpand({
         cardWidth.value = target.width;
         cardHeight.value = target.height;
         cardOpacity.value = 0;
+        // 降级态没有几何放大过程，内容直接可见，只做整卡淡入。
+        contentOpacity.value = 1;
       } else {
         top.value = nextSource.y;
         left.value = nextSource.x;
         cardWidth.value = nextSource.width;
         cardHeight.value = nextSource.height;
         cardOpacity.value = 1;
+        // 展开态内容从透明开始，卡片到位过程中再平滑显露。
+        contentOpacity.value = 0;
       }
       maskOpacity.value = 0;
       visibleRef.current = true;
@@ -258,7 +306,18 @@ export function SharedElementCardExpand({
     measuredCard.measureInWindow((x, y, width, height) => {
       goTarget({ x, y, width, height });
     });
-  }, [cardHeight, cardOpacity, cardWidth, left, maskOpacity, reduceMotion, target, top]);
+  }, [
+    cardHeight,
+    cardOpacity,
+    cardWidth,
+    clearCloseTimer,
+    contentOpacity,
+    left,
+    maskOpacity,
+    reduceMotion,
+    target,
+    top,
+  ]);
 
   // Modal 挂载后下一帧再补间到目标框（先让源矩形完成首帧布局）。
   useEffect(() => {
@@ -271,11 +330,18 @@ export function SharedElementCardExpand({
       !isValidRect(sourceRectRef.current);
 
     const handle = requestAnimationFrame(() => {
+      // 若 rAF 回调赶到时已开始收起，就不再起任何动画，避免把卡通层盖住。
+      if (closingRef.current) {
+        return;
+      }
       maskOpacity.value = withTiming(MASK_OPACITY, {
         duration: reduceMotion ? REDUCED_MOTION_DURATION_MS : MASK_DURATION_MS,
       });
       if (degraded) {
         cardOpacity.value = withTiming(1, {
+          duration: REDUCED_MOTION_DURATION_MS,
+        });
+        contentOpacity.value = withTiming(1, {
           duration: REDUCED_MOTION_DURATION_MS,
         });
         return;
@@ -285,6 +351,11 @@ export function SharedElementCardExpand({
       left.value = withSpring(target.x, springConfig);
       cardWidth.value = withSpring(target.width, springConfig);
       cardHeight.value = withSpring(target.height, springConfig);
+      // 详情内容在卡片放大过程中平滑显露，不再一开始就挤在源矩形里。
+      contentOpacity.value = withTiming(1, {
+        duration: EXPAND_CONTENT_FADE_MS,
+        easing: Easing.out(Easing.quad),
+      });
     });
 
     return () => {
@@ -294,6 +365,7 @@ export function SharedElementCardExpand({
     cardHeight,
     cardOpacity,
     cardWidth,
+    contentOpacity,
     left,
     maskOpacity,
     reduceMotion,
@@ -380,47 +452,49 @@ export function SharedElementCardExpand({
             style={[styles.expandedCard, cardStyle, fadeStyle]}
             accessibilityViewIsModal
           >
-            <ScrollView
-              showsVerticalScrollIndicator={false}
-              contentContainerStyle={[
-                styles.expandedContent,
-              ]}
-            >
-              <View style={styles.expandedHeader}>
-                <SansText
-                  variant="eyebrow"
-                  numberOfLines={1}
-                  style={styles.expandedEyebrow}
-                >
-                  {insightTitle}
+            <Animated.View style={[styles.expandedDetail, contentStyle]}>
+              <ScrollView
+                showsVerticalScrollIndicator={false}
+                contentContainerStyle={[
+                  styles.expandedContent,
+                ]}
+              >
+                <View style={styles.expandedHeader}>
+                  <SansText
+                    variant="eyebrow"
+                    numberOfLines={1}
+                    style={styles.expandedEyebrow}
+                  >
+                    {insightTitle}
+                  </SansText>
+                  <RoundKey
+                    icon={X}
+                    accessibilityLabel="收起灵感卡"
+                    onPress={collapse}
+                  />
+                </View>
+
+                <SerifText style={styles.expandedQuote}>{quote}</SerifText>
+
+                <Hairline style={styles.expandedHairline} />
+
+                <SansText variant="meta" style={styles.expandedSource}>
+                  {`摘自《${bookTitle}》`}
                 </SansText>
-                <RoundKey
-                  icon={X}
-                  accessibilityLabel="收起灵感卡"
-                  onPress={collapse}
+
+                {insightBody === undefined || insightBody.trim().length === 0 ? null : (
+                  <SansText variant="body" style={styles.expandedBody}>
+                    {insightBody}
+                  </SansText>
+                )}
+
+                <KeyCapsule
+                  label="收藏这句灵感"
+                  onPress={handleFavorite}
+                  style={styles.expandedKey}
                 />
-              </View>
-
-              <SerifText style={styles.expandedQuote}>{quote}</SerifText>
-
-              <Hairline style={styles.expandedHairline} />
-
-              <SansText variant="meta" style={styles.expandedSource}>
-                {`摘自《${bookTitle}》`}
-              </SansText>
-
-              {insightBody === undefined || insightBody.trim().length === 0 ? null : (
-                <SansText variant="body" style={styles.expandedBody}>
-                  {insightBody}
-                </SansText>
-              )}
-
-              <KeyCapsule
-                label="收藏这句灵感"
-                onPress={handleFavorite}
-                style={styles.expandedKey}
-              />
-            </ScrollView>
+              </ScrollView>
+            </Animated.View>
           </Animated.View>
         </View>
       </Modal>
@@ -467,6 +541,9 @@ const styles = StyleSheet.create({
   expandedCard: {
     backgroundColor: colors.sheet,
     overflow: 'hidden',
+  },
+  expandedDetail: {
+    flex: 1,
   },
   expandedContent: {
     paddingHorizontal: 22,

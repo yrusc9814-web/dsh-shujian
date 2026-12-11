@@ -359,7 +359,7 @@ const ShelfBookPoster = memo(function ShelfBookPoster({
           title={book.title}
           hue={book.hue}
           motif={book.motif}
-          showCoverTitle
+          showCoverTitle={false}
         />
       </Pressable>
     </Animated.View>

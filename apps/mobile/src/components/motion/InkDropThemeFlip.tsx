@@ -12,8 +12,12 @@
  * - 连续快速点击：先 cancelAnimation(departingOpacity)，以当前可见主题为新的
  *   departing 层重开一轮，generation 递增使上一轮回调失效；
  * - 三枚切换胶囊：外层 Pressable 高 48 满足最小热区，内层胶囊 34 高；选中态
- *   用当前主题 ink 描边（夜读下浅墨描边同样可见），无障碍 role=button +
- *   accessibilityState.selected + 明确的「切换到某纸色」标签；
+ *   用宿主墨色描边，无障碍 role=button + accessibilityState.selected +
+ *   明确的「切换到某纸色」标签；
+ * - 字号调节：14~28 号、步进 1、默认 17；数字栏位于卡片之外的宿主白纸上，
+ *   文字与控件一律固定使用宿主纸面色（绝不用 `theme.ink`，否则切到夜读时
+ *   白纸上的胶囊会变成浅米色看不见）；当前字号同时传给底层与离场层排版，
+ *   任意字号切换纸色仍然像素对齐、零白闪；
  * - 系统「移除动画」或展台「减弱动态」时淡出时长降为 150ms，逻辑不变，
  *   仍保留双层交叉淡化。
  *
@@ -35,6 +39,7 @@ import Animated, {
 } from 'react-native-reanimated';
 
 import {
+  colors,
   radii,
   readerPaperThemes,
   SansText,
@@ -45,6 +50,20 @@ import {
   REDUCED_MOTION_DURATION_MS,
   useEffectiveReducedMotion,
 } from './ReducedMotionContext';
+
+/** 阅读字号下限（号）。 */
+export const READER_FONT_SIZE_MIN = 14;
+/** 阅读字号上限（号）。 */
+export const READER_FONT_SIZE_MAX = 28;
+/** 阅读字号默认值（号）。 */
+export const READER_FONT_SIZE_DEFAULT = 17;
+
+/** 正文字号与行高的比例。 */
+const READER_LINE_HEIGHT_RATIO = 1.68;
+/** 章节标题相对正文的字号比例。 */
+const READER_CHAPTER_TITLE_RATIO = 1.22;
+/** 章节标题行高相对其字号的比例。 */
+const READER_CHAPTER_LINE_HEIGHT_RATIO = 1.38;
 
 /** InkDropThemeFlip 的 props。 */
 export interface InkDropThemeFlipProps {
@@ -58,6 +77,10 @@ export interface InkDropThemeFlipProps {
   readonly excerpt?: string;
   /** 署名，默认「何其芳 · 画梦录」。 */
   readonly source?: string;
+  /** 初始阅读字号，默认 17；非有限值回退默认，其余钳制到 14~28 的整数。 */
+  readonly initialFontSize?: number;
+  /** 字号变化时回调（已完成钳制）。 */
+  readonly onFontSizeChange?: (fontSize: number) => void;
   /** 纸色切换完成后回调，参数为切换后的档位。 */
   readonly onThemeChange?: (key: ReaderPaperKey) => void;
   readonly style?: StyleProp<ViewStyle>;
@@ -76,17 +99,39 @@ const CROSSFADE_MS = 200;
 const PILL_VISUAL_HEIGHT = 34;
 /** 选中描边宽度。 */
 const PILL_SELECTED_BORDER_WIDTH = 1.2;
+/** 字号按钮外层热区边长（>= 48dp）。 */
+const FONT_KEY_TOUCH_SIZE = 48;
+/** 字号按钮内层胶囊最小宽度。 */
+const FONT_KEY_MIN_WIDTH = 44;
+/** 中间数字显示区宽度：固定宽度，调大调小时数字不抖动。 */
+const FONT_VALUE_WIDTH = 46;
+
+/**
+ * 把任意输入钳制成 14~28 的整数。
+ *
+ * 非有限值（NaN / Infinity / 缺省）一律回退默认值，避免脏值渗透进排版。
+ */
+function clampFontSize(value: number | undefined): number {
+  if (value === undefined || !Number.isFinite(value)) {
+    return READER_FONT_SIZE_DEFAULT;
+  }
+  return Math.min(READER_FONT_SIZE_MAX, Math.max(READER_FONT_SIZE_MIN, Math.round(value)));
+}
 
 /** 纸色胶囊的 props：三档共用一份排版。 */
 interface ThemePillProps {
   readonly option: { readonly key: ReaderPaperKey; readonly label: string };
   readonly selected: boolean;
-  readonly theme: ReaderPaperTheme;
   readonly onSelect: (key: ReaderPaperKey) => void;
 }
 
-/** 单枚纸色切换胶囊：48 高热区内放 34 高胶囊，选中用主题 ink 描边。 */
-function ThemePill({ option, selected, theme, onSelect }: ThemePillProps): ReactElement {
+/**
+ * 单枚纸色切换胶囊：48 高热区内放 34 高胶囊。
+ *
+ * 这一排位于阅读卡之外的宿主白纸上，所以描边与文字必须固定用宿主纸面色，
+ * 不能跟随当前阅读纸色（否则夜读时浅米字在纯白宿主上几乎看不见）。
+ */
+function ThemePill({ option, selected, onSelect }: ThemePillProps): ReactElement {
   const handlePress = useCallback(() => {
     onSelect(option.key);
   }, [onSelect, option.key]);
@@ -103,13 +148,13 @@ function ThemePill({ option, selected, theme, onSelect }: ThemePillProps): React
         style={[
           styles.pill,
           selected
-            ? [styles.pillSelected, { borderColor: theme.ink }]
-            : { borderColor: theme.hairline },
+            ? [styles.pillSelected, { borderColor: colors.ink }]
+            : { borderColor: colors.hairline },
         ]}
       >
         <SansText
           variant="meta"
-          style={[styles.pillLabel, { color: selected ? theme.ink : theme.ink2 }]}
+          style={[styles.pillLabel, { color: selected ? colors.ink : colors.ink2 }]}
         >
           {option.label}
         </SansText>
@@ -118,10 +163,46 @@ function ThemePill({ option, selected, theme, onSelect }: ThemePillProps): React
   );
 }
 
+/** 字号步进按钮的 props。 */
+interface FontStepButtonProps {
+  readonly label: string;
+  readonly accessibilityLabel: string;
+  readonly disabled: boolean;
+  readonly onPress: () => void;
+}
+
+/** 字号步进键：外层 48×48 热区，内层 34 高水洼胶囊（同样固定宿主纸面色）。 */
+function FontStepButton({
+  label,
+  accessibilityLabel,
+  disabled,
+  onPress,
+}: FontStepButtonProps): ReactElement {
+  return (
+    <Pressable
+      onPress={onPress}
+      disabled={disabled}
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
+      accessibilityState={{ disabled }}
+      style={({ pressed }) => [
+        styles.fontKey,
+        pressed && !disabled ? styles.pressed : null,
+      ]}
+    >
+      <View style={[styles.fontKeyPill, disabled ? styles.disabled : null]}>
+        <SansText variant="meta" style={styles.fontKeyLabel}>
+          {label}
+        </SansText>
+      </View>
+    </Pressable>
+  );
+}
+
 /**
  * 卡片排版：eyebrow / 章节标题 / 正文摘录 / 署名 / 分隔线，颜色全部取自
- * 传入主题。当前层与离场层渲染同一份排版（分别用新旧主题），保证切换
- * 过程中像素级连续、零白闪。
+ * 传入主题，字号取自当前阅读字号。当前层与离场层渲染同一份排版
+ * （分别用新旧主题、同一字号），保证切换过程中像素级连续、零白闪。
  */
 function PaperReaderBody({
   theme,
@@ -129,22 +210,45 @@ function PaperReaderBody({
   chapterTitle,
   excerpt,
   source,
+  fontSize,
 }: {
   readonly theme: ReaderPaperTheme;
   readonly eyebrow: string;
   readonly chapterTitle: string;
   readonly excerpt: string;
   readonly source: string;
+  readonly fontSize: number;
 }): ReactElement {
+  const chapterFontSize = Math.round(fontSize * READER_CHAPTER_TITLE_RATIO);
   return (
     <View style={styles.body}>
       <SansText variant="eyebrow" style={{ color: theme.ink2 }}>
         {eyebrow}
       </SansText>
-      <SerifText style={[styles.chapterTitle, { color: theme.ink }]}>
+      <SerifText
+        style={[
+          styles.chapterTitle,
+          {
+            fontSize: chapterFontSize,
+            lineHeight: Math.round(chapterFontSize * READER_CHAPTER_LINE_HEIGHT_RATIO),
+            color: theme.ink,
+          },
+        ]}
+      >
         {chapterTitle}
       </SerifText>
-      <SerifText style={[styles.excerpt, { color: theme.ink }]}>{excerpt}</SerifText>
+      <SerifText
+        style={[
+          styles.excerpt,
+          {
+            fontSize,
+            lineHeight: Math.round(fontSize * READER_LINE_HEIGHT_RATIO),
+            color: theme.ink,
+          },
+        ]}
+      >
+        {excerpt}
+      </SerifText>
       <View style={[styles.hairline, { backgroundColor: theme.hairline }]} />
       <SansText variant="meta" style={{ color: theme.ink2 }}>
         {source}
@@ -162,6 +266,8 @@ export function InkDropThemeFlip({
   chapterTitle = '山中一个夏夜',
   excerpt = '我走到那里，正逢着细雨。石级湿了，苔痕青青，从石隙间生长出来。我坐了很久，听檐水滴落，一声一声，都落在心里。',
   source = '何其芳 · 画梦录',
+  initialFontSize,
+  onFontSizeChange,
   onThemeChange,
   style,
 }: InkDropThemeFlipProps): ReactElement {
@@ -169,6 +275,8 @@ export function InkDropThemeFlip({
   const [themeKey, setThemeKey] = useState<ReaderPaperKey>(initialThemeKey);
   // 旧主题快照：非 null 表示离场层在屏（渲染用旧主题的同一份排版）。
   const [departingTheme, setDepartingTheme] = useState<ReaderPaperTheme | null>(null);
+  // 阅读字号：初始化即钳制到 14~28 的整数，后续只允许步进 1。
+  const [fontSize, setFontSize] = useState(() => clampFontSize(initialFontSize));
   const theme: ReaderPaperTheme = readerPaperThemes[themeKey];
 
   const departingOpacity = useSharedValue(0);
@@ -229,6 +337,47 @@ export function InkDropThemeFlip({
 
   const departingStyle = useAnimatedStyle(() => ({ opacity: departingOpacity.value }));
 
+  /** 字号步进：钳制到 14~28 的整数，变化时通知宿主。 */
+  const changeFontSize = useCallback(
+    (next: number) => {
+      setFontSize((previous) => {
+        const clamped = clampFontSize(next);
+        if (clamped === previous) {
+          return previous;
+        }
+        onFontSizeChange?.(clamped);
+        return clamped;
+      });
+    },
+    [onFontSizeChange],
+  );
+
+  const decreaseFontSize = useCallback(() => {
+    changeFontSize(fontSize - 1);
+  }, [changeFontSize, fontSize]);
+  const increaseFontSize = useCallback(() => {
+    changeFontSize(fontSize + 1);
+  }, [changeFontSize, fontSize]);
+  const resetFontSize = useCallback(() => {
+    changeFontSize(READER_FONT_SIZE_DEFAULT);
+  }, [changeFontSize]);
+
+  const canDecrease = fontSize > READER_FONT_SIZE_MIN;
+  const canIncrease = fontSize < READER_FONT_SIZE_MAX;
+  const isDefaultFontSize = fontSize === READER_FONT_SIZE_DEFAULT;
+
+  // 卡片底色随纸色切换；纯白卡片在纯白宿主纸上补一道细边，边界才看得清。
+  const cardThemeStyle = useMemo(
+    () =>
+      themeKey === 'white'
+        ? [
+            styles.cardWhiteEdge,
+            { backgroundColor: theme.paper, borderColor: colors.hairline },
+          ]
+        : { backgroundColor: theme.paper },
+    [theme.paper, themeKey],
+  );
+
   const pillRow = useMemo(
     () => (
       <View style={styles.pillRow}>
@@ -237,25 +386,84 @@ export function InkDropThemeFlip({
             key={option.key}
             option={option}
             selected={option.key === themeKey}
-            theme={theme}
             onSelect={switchTheme}
           />
         ))}
       </View>
     ),
-    [switchTheme, theme, themeKey],
+    [switchTheme, themeKey],
+  );
+
+  const fontSizeRow = useMemo(
+    () => (
+      <View style={styles.fontRow}>
+        <SansText variant="meta" style={styles.fontRowLabel}>
+          字号
+        </SansText>
+        <View style={styles.fontControls}>
+          <FontStepButton
+            label="A-"
+            accessibilityLabel="调小字号"
+            disabled={!canDecrease}
+            onPress={decreaseFontSize}
+          />
+          <View style={styles.fontValue}>
+            <SerifText style={styles.fontValueNumber}>{fontSize}</SerifText>
+            <SansText variant="caption" style={styles.fontValueUnit}>
+              号
+            </SansText>
+          </View>
+          <FontStepButton
+            label="A+"
+            accessibilityLabel="调大字号"
+            disabled={!canIncrease}
+            onPress={increaseFontSize}
+          />
+          <Pressable
+            onPress={resetFontSize}
+            disabled={isDefaultFontSize}
+            accessibilityRole="button"
+            accessibilityLabel="恢复默认字号"
+            accessibilityState={{ disabled: isDefaultFontSize }}
+            style={({ pressed }) => [
+              styles.fontKey,
+              pressed && !isDefaultFontSize ? styles.pressed : null,
+            ]}
+          >
+            <View
+              style={[styles.fontKeyPill, isDefaultFontSize ? styles.disabled : null]}
+            >
+              <SansText variant="meta" style={styles.fontKeyLabel}>
+                默认
+              </SansText>
+            </View>
+          </Pressable>
+        </View>
+      </View>
+    ),
+    [
+      canDecrease,
+      canIncrease,
+      decreaseFontSize,
+      fontSize,
+      increaseFontSize,
+      isDefaultFontSize,
+      resetFontSize,
+    ],
   );
 
   return (
     <View style={style}>
       {pillRow}
-      <View style={[styles.card, { backgroundColor: theme.paper }]}>
+      <View style={styles.fontRowSlot}>{fontSizeRow}</View>
+      <View style={[styles.card, cardThemeStyle]}>
         <PaperReaderBody
           theme={theme}
           eyebrow={eyebrow}
           chapterTitle={chapterTitle}
           excerpt={excerpt}
           source={source}
+          fontSize={fontSize}
         />
         {/* 离场层：旧主题快照叠满卡片淡出，保证切换全程无白帧 */}
         {departingTheme === null ? null : (
@@ -269,6 +477,7 @@ export function InkDropThemeFlip({
               chapterTitle={chapterTitle}
               excerpt={excerpt}
               source={source}
+              fontSize={fontSize}
             />
           </Animated.View>
         )}
@@ -305,9 +514,68 @@ const styles = StyleSheet.create({
   pressed: {
     opacity: 0.85,
   },
+  fontRowSlot: {
+    marginBottom: 12,
+  },
+  fontRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    columnGap: 8,
+  },
+  fontRowLabel: {
+    // 这一排位于卡片外的宿主白纸上，必须固定用宿主纸面墨色。
+    color: colors.ink2,
+    flexShrink: 1,
+  },
+  fontControls: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    columnGap: 2,
+  },
+  fontKey: {
+    width: FONT_KEY_TOUCH_SIZE,
+    height: FONT_KEY_TOUCH_SIZE,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  fontKeyPill: {
+    minWidth: FONT_KEY_MIN_WIDTH,
+    height: PILL_VISUAL_HEIGHT,
+    paddingHorizontal: 10,
+    borderRadius: radii.full,
+    backgroundColor: colors.wash,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  fontKeyLabel: {
+    color: colors.ink,
+  },
+  fontValue: {
+    width: FONT_VALUE_WIDTH,
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    justifyContent: 'center',
+    columnGap: 2,
+  },
+  fontValueNumber: {
+    fontSize: 20,
+    lineHeight: 24,
+    color: colors.ink,
+    textAlign: 'center',
+  },
+  fontValueUnit: {
+    color: colors.ink3,
+  },
+  disabled: {
+    opacity: 0.4,
+  },
   card: {
     borderRadius: radii.card,
     overflow: 'hidden',
+  },
+  cardWhiteEdge: {
+    borderWidth: StyleSheet.hairlineWidth,
   },
   departingFill: {
     position: 'absolute',

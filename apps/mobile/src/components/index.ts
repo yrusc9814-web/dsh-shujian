@@ -92,6 +92,9 @@ export {
   HeartParticleSprayBurst,
   ObsidianMilestoneBadge3D,
   InkDropThemeFlip,
+  READER_FONT_SIZE_DEFAULT,
+  READER_FONT_SIZE_MAX,
+  READER_FONT_SIZE_MIN,
 } from './motion';
 export type {
   ReducedMotionOverrideProviderProps,

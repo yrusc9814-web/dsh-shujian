@@ -167,8 +167,14 @@ const FAN_WINDOW = 2;
 /** 弹簧吸附配置（切卡与翻面共用）。 */
 const SPRING_CONFIG = { damping: 18, stiffness: 170 } as const;
 
-/** 把值夹进闭区间。 */
+/**
+ * 把值夹进闭区间。
+ *
+ * 标记 `'worklet'` 后仍可在 JS 侧直接调用；但 UI 线程手势回调内不再调用它，
+ * 一律内联 `Math.min / Math.max`，避免 Release APK 下任何跨线程函数调用开销。
+ */
 function clamp(value: number, min: number, max: number): number {
+  'worklet';
   return Math.min(max, Math.max(min, value));
 }
 
@@ -492,6 +498,8 @@ export const ArcCardDeckFanPicker = forwardRef<
     onFlipChange?.(next === 1);
   }, [flipped, flipProgress, onFlipChange, reduceMotion]);
 
+  // UI worklet 只允许纯数学运算：上限在 JS 侧算好再捕获进去。
+  const maxIndex = Math.max(0, cardCount - 1);
   // 横向拖拽：铁律配置 activeOffsetX([-12, 12]) 与 failOffsetY([-18, 18])。
   const panGesture = useMemo(
     () =>
@@ -499,19 +507,22 @@ export const ArcCardDeckFanPicker = forwardRef<
         .activeOffsetX([-12, 12])
         .failOffsetY([-18, 18])
         .onBegin(() => {
+          'worklet';
           panStartIndex.value = continuousIndex.value;
         })
         .onUpdate((event) => {
-          continuousIndex.value = clamp(
-            panStartIndex.value - event.translationX / CARD_STEP,
-            0,
-            cardCount - 1,
+          'worklet';
+          // 直接内联夹取：绝不在 UI 线程调用任何普通 JS 函数（Release 下会闪退）。
+          continuousIndex.value = Math.min(
+            maxIndex,
+            Math.max(0, panStartIndex.value - event.translationX / CARD_STEP),
           );
         })
         .onEnd((event) => {
+          'worklet';
           const projected =
             panStartIndex.value - (event.translationX + event.velocityX * 0.08) / CARD_STEP;
-          const target = clamp(Math.round(projected), 0, cardCount - 1);
+          const target = Math.min(maxIndex, Math.max(0, Math.round(projected)));
           continuousIndex.value = reduceMotion
             ? withTiming(target, {
                 duration: REDUCED_MOTION_DURATION_MS,
@@ -520,7 +531,7 @@ export const ArcCardDeckFanPicker = forwardRef<
             : withSpring(target, SPRING_CONFIG);
           runOnJS(settleOnIndex)(target);
         }),
-    [cardCount, continuousIndex, panStartIndex, reduceMotion, settleOnIndex],
+    [continuousIndex, maxIndex, panStartIndex, reduceMotion, settleOnIndex],
   );
 
   const goPrev = useCallback(() => {

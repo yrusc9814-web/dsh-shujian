@@ -73,5 +73,10 @@ export type { HeartParticleSprayBurstProps } from './HeartParticleSprayBurst';
 export { ObsidianMilestoneBadge3D } from './ObsidianMilestoneBadge3D';
 export type { ObsidianMilestoneBadge3DProps } from './ObsidianMilestoneBadge3D';
 
-export { InkDropThemeFlip } from './InkDropThemeFlip';
+export {
+  InkDropThemeFlip,
+  READER_FONT_SIZE_DEFAULT,
+  READER_FONT_SIZE_MAX,
+  READER_FONT_SIZE_MIN,
+} from './InkDropThemeFlip';
 export type { InkDropThemeFlipProps } from './InkDropThemeFlip';

@@ -33,6 +33,15 @@ const COVER_TITLE_MAX_FONT_SIZE = 17;
 const COVER_TITLE_FONT_RATIO = 0.105;
 /** 标题行高相对字号的比例。 */
 const COVER_TITLE_LINE_HEIGHT_RATIO = 1.15;
+/**
+ * 标题距封面底边的基础留白比例。
+ *
+ * 内框底线距底 `width * 0.05`（viewBox y = 136/141），图案底界距底 `width * 0.25`
+ * （y = 116/141）；标题必须落在两者之间的留白带里，绝不能压在框线上。
+ */
+const COVER_TITLE_BOTTOM_RATIO = 0.085;
+/** 留白带中线的比例：`width * 0.15` 再减去半个行高，恰好让文字居中且不贴线。 */
+const COVER_TITLE_BAND_RATIO = 0.15;
 /** 极窄封面的圆角（dp）：小于等于该宽度时不再按比例放大。 */
 const TINY_COVER_WIDTH = 36;
 /** 极窄封面使用的固定圆角（dp）。 */
@@ -159,6 +168,12 @@ export const PosterCover = memo(function PosterCover({
     Math.max(COVER_TITLE_MIN_FONT_SIZE, width * COVER_TITLE_FONT_RATIO),
   );
   const lineHeight = fontSize * COVER_TITLE_LINE_HEIGHT_RATIO;
+  // 标题基线：在「图案底界」与「内框底线」之间的留白带正中央，
+  // 上下留白匀称，绝不压住 116/141 处图案或 136/141 处内框线。
+  const titleBottom = Math.max(
+    width * COVER_TITLE_BOTTOM_RATIO,
+    width * COVER_TITLE_BAND_RATIO - lineHeight / 2,
+  );
 
   return (
     <View style={[styles.cover, style, { width, height, borderRadius: radius }]}>
@@ -203,7 +218,7 @@ export const PosterCover = memo(function PosterCover({
             {
               left: width * 0.1,
               right: width * 0.1,
-              bottom: width * 0.05,
+              bottom: titleBottom,
               fontSize,
               lineHeight,
               color: spec.palette.ink,
