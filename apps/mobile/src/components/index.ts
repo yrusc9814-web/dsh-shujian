@@ -83,6 +83,10 @@ export {
   DynamicPillToast,
   showPillToast,
   MultiDetentSpringSheet,
+  ArcCardDeckFanPicker,
+  DEFAULT_KNOWLEDGE_DECK,
+  DEFAULT_VINYL_SHELF_BOOKS,
+  Vinyl3dPerspectiveShelf,
 } from './motion';
 export type {
   ReducedMotionOverrideProviderProps,
@@ -98,4 +102,10 @@ export type {
   MultiDetentSpringSheetHandle,
   MultiDetentSpringSheetProps,
   SheetComposeMode,
+  ArcCardDeckFanPickerHandle,
+  ArcCardDeckFanPickerProps,
+  KnowledgeCardTemplate,
+  KnowledgeDeckCard,
+  Vinyl3dPerspectiveShelfProps,
+  VinylShelfBook,
 } from './motion';

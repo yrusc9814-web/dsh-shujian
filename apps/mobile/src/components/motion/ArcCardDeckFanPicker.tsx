@@ -1,0 +1,711 @@
+/**
+ * 扇形知识卡抽卡器（Arc Card Deck Fan Picker，Tier 1 动效组件）。
+ *
+ * 行为约定：
+ * - 知识卡以扇形排布，横向拖拽连续驱动 `continuousIndex`（浮点 SharedValue），
+ *   松手按速度投射整数下标并弹簧吸附；左右 `RoundKey` 与侧卡轻点也可切卡；
+ * - 轻点居中主卡触发双面 3D 翻转（rotateY + perspective，Android 防反字：
+ *   perspective 必须是 transform 第 0 项，背面角度必须 `deg - 180`，
+ *   完全不使用 `backfaceVisibility`）；
+ * - 系统「移除动画」或展台「减弱动态」时：扇面 rotateZ 归零、吸附与翻面
+ *   改用 `REDUCED_MOTION_DURATION_MS` 的 `withTiming`，翻面退化为纯透明度交叉淡入；
+ * - 卡组下方提供无障碍切卡控件（计数 + 左右张）与「翻面看解析」Chip。
+ *
+ * 工艺红线：零 Skia、零模糊、零渐变、零图片、零 emoji 图标；纸卡零阴影
+ * （全文件不出现 elevation / shadow* 属性）；颜色只取 `../../theme`；
+ * 中文文案只用常见规范汉字（GB2312），装饰符号只用「·」。
+ */
+import { forwardRef, useCallback, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import type { ReactElement } from 'react';
+import { Pressable, StyleSheet, View, useWindowDimensions } from 'react-native';
+import type { StyleProp, ViewStyle } from 'react-native';
+import { ChevronLeft, ChevronRight } from 'lucide-react-native';
+import Animated, {
+  Easing,
+  runOnJS,
+  useAnimatedReaction,
+  useAnimatedStyle,
+  useSharedValue,
+  withSpring,
+  withTiming,
+} from 'react-native-reanimated';
+import type { SharedValue } from 'react-native-reanimated';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
+
+import { colors, SansText, SerifText } from '../../theme';
+import { Chip, Hairline, RoundKey, WashWell } from '../primitives';
+import { REDUCED_MOTION_DURATION_MS, useEffectiveReducedMotion } from './ReducedMotionContext';
+
+/** 知识卡模板：文学人文摘句 / 阅读方法论。 */
+export type KnowledgeCardTemplate = 'literary' | 'methodology';
+
+/** 知识卡数据。 */
+export interface KnowledgeDeckCard {
+  readonly id: string;
+  readonly template: KnowledgeCardTemplate;
+  /** 卡面顶部小字栏目说明。 */
+  readonly eyebrow: string;
+  /** literary 为衬线金句，methodology 为衬线标题。 */
+  readonly title: string;
+  /** methodology 卡面正文；literary 可留空字符串。 */
+  readonly body: string;
+  /** 出处，右对齐印在 Hairline 之下。 */
+  readonly source: string;
+  /** literary 为主题标签，methodology 为步骤关键词。 */
+  readonly tags?: readonly string[];
+  /** 反面短语结论；缺省时用固定兜底文案。 */
+  readonly backHeadline?: string;
+  /** 反面详细解析；缺省时回退到正面 `body`。 */
+  readonly backBody?: string;
+}
+
+/** ArcCardDeckFanPicker 的 props。 */
+export interface ArcCardDeckFanPickerProps {
+  /** 卡组数据；缺省用内置 5 张中文知识卡夹具。 */
+  readonly cards?: readonly KnowledgeDeckCard[];
+  /** 初始居中卡下标，越界自动夹取。 */
+  readonly initialIndex?: number;
+  /** 居中卡变化（含拖拽吸附与按键切卡）时回调一次。 */
+  readonly onCardChange?: (index: number, card: KnowledgeDeckCard) => void;
+  /** 翻面状态变化时回调。 */
+  readonly onFlipChange?: (flipped: boolean) => void;
+  /** 宿主底面：台呢用 felt（默认），纸面用 paper。 */
+  readonly surface?: 'paper' | 'felt';
+  readonly style?: StyleProp<ViewStyle>;
+}
+
+/** 命令式句柄：让宿主底部主按钮联动「翻看解析 / 下一张卡」。 */
+export interface ArcCardDeckFanPickerHandle {
+  /** 切到下一张卡（到末尾后钳制在最后一张），并复位回正面。 */
+  nextCard: () => void;
+  /** 翻转当前居中卡；返回翻转后的状态。 */
+  toggleFlip: () => boolean;
+  /** 当前居中卡下标与翻面状态快照。 */
+  getState: () => { readonly index: number; readonly flipped: boolean };
+}
+
+/** 内置默认卡组：3 张文学人文 + 2 张阅读方法论。 */
+export const DEFAULT_KNOWLEDGE_DECK: readonly KnowledgeDeckCard[] = [
+  {
+    id: 'deck-literary-01',
+    template: 'literary',
+    eyebrow: '文学人文 · 摘句',
+    title: '人不是在城市里长大的，而是在某个夏天、某条河边，忽然长大的。',
+    body: '',
+    source: '《呼兰河传》萧红',
+    tags: ['童年', '河流', '故乡'],
+    backHeadline: '回忆的笔调，让平凡事物有了光。',
+    backBody:
+      '萧红写后花园、写祖父，用的都是极浅的句子，情感却压在句子的缝隙里。读的时候不必急着找中心思想，先把节奏放慢，注意她反复回到的那些细节，那是记忆在替她说话。',
+  },
+  {
+    id: 'deck-literary-02',
+    template: 'literary',
+    eyebrow: '文学人文 · 摘句',
+    title: '满地都是六便士，他却抬头看见了月亮。',
+    body: '',
+    source: '《月亮与六便士》毛姆',
+    tags: ['理想', '选择', '代价'],
+    backHeadline: '名句其实不在原著正文。',
+    backBody:
+      '这句话是对主人公经历的概括，并非小说原文。它之所以流传，是因为把一个老问题说得干净：安稳与热爱之间，总要付一样代价。引用时最好注明出处，避免误传。',
+  },
+  {
+    id: 'deck-method-01',
+    template: 'methodology',
+    eyebrow: '阅读方法论 · 检视',
+    title: '先看骨架，再读血肉：一本书的检视阅读法。',
+    body: '拿到书先别逐字读。看书名与序言，翻目录，抽读两三个与主题相关的章节，再回头读开头与结尾。十分钟到半小时之后，你就应该能回答：这本书在谈什么，值不值得我精读。',
+    source: '《如何阅读一本书》',
+    tags: ['检视阅读', '目录', '提问'],
+    backHeadline: '检视的目的不是快，而是决定。',
+    backBody:
+      '检视阅读是一种筛选动作：它替你决定这本书要不要进入精读队列。判断标准很朴素：问题是否与你有关，论证是否扎实，读完后你能不能用三句话复述它的主张。',
+  },
+  {
+    id: 'deck-method-02',
+    template: 'methodology',
+    eyebrow: '阅读方法论 · 笔记',
+    title: '用自己的话重写一遍，才算真的读过。',
+    body: '读到有共鸣的地方，合上书，凭记忆写两三句卡片笔记：一句原文出处，一句自己的转述，一句它让你想到的旧知识。卡片之间互相引用，时间久了，笔记会自己长出结构。',
+    source: '《卡片笔记写作法》',
+    tags: ['卡片笔记', '转述', '联结'],
+    backHeadline: '转述是最便宜的深度加工。',
+    backBody:
+      '抄原文几乎不消耗理解力，转述却强迫大脑重新组织语言。写得卡顿没关系，卡顿恰恰说明你在调动理解，而不是在搬运文字。',
+  },
+  {
+    id: 'deck-literary-03',
+    template: 'literary',
+    eyebrow: '文学人文 · 摘句',
+    title: '世界以痛吻我，要我报之以歌。',
+    body: '',
+    source: '《飞鸟集》泰戈尔',
+    tags: ['苦难', '坚韧'],
+    backHeadline: '诗句的力量在于姿态，不在辩解。',
+    backBody:
+      '这不是教人粉饰痛苦，而是给出一种回应方式：承认它发生了，然后选择用怎样的声音活下去。朗读一遍原句，注意「要我」二字，是主动领受，不是被动挨打。',
+  },
+];
+
+/** 卡面固定高度（正反面同高，固定值最稳）。 */
+const CARD_HEIGHT = 300;
+/** 卡面圆角：22dp（允许直接写数字，不新增主题 token）。 */
+const CARD_RADIUS = 22;
+/** 主卡宽度夹取下限。 */
+const CARD_WIDTH_MIN = 256;
+/** 主卡宽度夹取上限。 */
+const CARD_WIDTH_MAX = 268;
+/** 拖拽步距：横向拖 52dp 换一张。 */
+const CARD_STEP = 52;
+/** 扇形横向位移：每偏一张 26dp。 */
+const FAN_X_STEP = 26;
+/** 扇形最大下沉量（offset 2 时 2 * 8 + 4 * 2 = 24）。 */
+const FAN_SINK_MAX = 24;
+/** 渲染窗口：只渲染与居中卡相距不超过 2 张的卡。 */
+const FAN_WINDOW = 2;
+/** 弹簧吸附配置（切卡与翻面共用）。 */
+const SPRING_CONFIG = { damping: 18, stiffness: 170 } as const;
+
+/** 把值夹进闭区间。 */
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+/** 扇形卡槽（含扇形动画与双面翻转），由主组件按渲染窗口挂载。 */
+interface FanCardProps {
+  readonly index: number;
+  readonly card: KnowledgeDeckCard;
+  readonly cardWidth: number;
+  readonly isCenter: boolean;
+  readonly faceFlipped: boolean;
+  readonly reduceMotion: boolean;
+  readonly continuousIndex: SharedValue<number>;
+  readonly flipProgress: SharedValue<number>;
+  readonly onPressCard: (index: number) => void;
+  readonly onToggleFlip: () => void;
+}
+
+/** 单张扇形卡。 */
+function FanCard({
+  index,
+  card,
+  cardWidth,
+  isCenter,
+  faceFlipped,
+  reduceMotion,
+  continuousIndex,
+  flipProgress,
+  onPressCard,
+  onToggleFlip,
+}: FanCardProps): ReactElement {
+  // 扇形常态位姿：横向 26dp/张、弧形下沉、倾斜 6 度/张、远卡缩小减淡。
+  const fanStyle = useAnimatedStyle(() => {
+    const offset = index - continuousIndex.value;
+    const distance = Math.abs(offset);
+    return {
+      transform: [
+        { translateX: offset * FAN_X_STEP },
+        { translateY: distance * 8 + distance * distance * 2 },
+        { rotateZ: `${reduceMotion ? 0 : offset * 6}deg` },
+        { scale: 1 - Math.min(0.12, distance * 0.06) },
+      ],
+      opacity: Math.max(0.25, 1 - distance * 0.3),
+      zIndex: Math.round(30 - distance * 10),
+    };
+  });
+
+  // 正面：只有居中主卡跟随翻面进度；侧卡恒为 0 度正面。
+  // 正常态 rotateY 0 到 180 度，90 度后整体隐去；降级态纯透明度淡出。
+  const frontStyle = useAnimatedStyle(() => {
+    if (!isCenter) {
+      return {
+        transform: reduceMotion
+          ? []
+          : [{ perspective: 1000 }, { rotateY: '0deg' }],
+        opacity: 1,
+        zIndex: 2,
+      };
+    }
+    const deg = flipProgress.value * 180;
+    if (reduceMotion) {
+      return {
+        transform: [],
+        opacity: 1 - flipProgress.value,
+        zIndex: flipProgress.value > 0.5 ? 1 : 2,
+      };
+    }
+    return {
+      transform: [{ perspective: 1000 }, { rotateY: `${deg}deg` }],
+      opacity: deg <= 90 ? 1 : 0,
+      zIndex: deg <= 90 ? 2 : 1,
+    };
+  });
+
+  // 背面：正常态 rotateY 从 -180 度转到 0 度（deg - 180），文字始终正向；
+  // 降级态纯透明度淡入，zIndex 按过半切换，避免两面同时命中。
+  const backStyle = useAnimatedStyle(() => {
+    if (!isCenter) {
+      return {
+        transform: reduceMotion
+          ? []
+          : [{ perspective: 1000 }, { rotateY: '-180deg' }],
+        opacity: 0,
+        zIndex: 1,
+      };
+    }
+    const deg = flipProgress.value * 180;
+    if (reduceMotion) {
+      return {
+        transform: [],
+        opacity: flipProgress.value,
+        zIndex: flipProgress.value > 0.5 ? 2 : 1,
+      };
+    }
+    return {
+      transform: [{ perspective: 1000 }, { rotateY: `${deg - 180}deg` }],
+      opacity: deg > 90 ? 1 : 0,
+      zIndex: deg > 90 ? 2 : 1,
+    };
+  });
+
+  const handlePress = useCallback(() => {
+    if (isCenter) {
+      onToggleFlip();
+    } else {
+      onPressCard(index);
+    }
+  }, [index, isCenter, onPressCard, onToggleFlip]);
+
+  const backHeadline = card.backHeadline ?? '换个角度，再看一遍。';
+  const backBody = card.backBody ?? card.body;
+
+  return (
+    <Animated.View
+      style={[
+        styles.cardSlot,
+        { width: cardWidth, marginLeft: -cardWidth / 2 },
+        fanStyle,
+      ]}
+    >
+      <Pressable
+        onPress={handlePress}
+        accessibilityRole="button"
+        accessibilityLabel={`第${index + 1}张，${card.title}`}
+        accessibilityState={{ selected: isCenter }}
+        style={styles.pressArea}
+      >
+        <View style={styles.cardShell}>
+          <View
+            pointerEvents={faceFlipped ? 'none' : 'auto'}
+            style={StyleSheet.absoluteFill}
+          >
+            <Animated.View style={[StyleSheet.absoluteFill, styles.faceClip, frontStyle]}>
+              <CardFront card={card} />
+            </Animated.View>
+          </View>
+          <View
+            pointerEvents={faceFlipped ? 'auto' : 'none'}
+            style={StyleSheet.absoluteFill}
+          >
+            <Animated.View style={[StyleSheet.absoluteFill, styles.faceClip, backStyle]}>
+              <CardBack backHeadline={backHeadline} backBody={backBody} />
+            </Animated.View>
+          </View>
+        </View>
+      </Pressable>
+    </Animated.View>
+  );
+}
+
+/** 卡面正面排版：literary 金句式 / methodology 正文式，共用 eyebrow 与出处。 */
+function CardFront({ card }: { readonly card: KnowledgeDeckCard }): ReactElement {
+  const tags = card.tags;
+  const tagLine = tags === undefined ? null : tags.join(' · ');
+  return (
+    <View style={styles.faceContent}>
+      <SansText variant="eyebrow" style={styles.faceEyebrow}>
+        {card.eyebrow}
+      </SansText>
+      {card.template === 'literary' ? (
+        <SerifText variant="name" numberOfLines={4} style={styles.faceQuote}>
+          {card.title}
+        </SerifText>
+      ) : (
+        <View>
+          <SerifText variant="name" numberOfLines={2} style={styles.faceTitle}>
+            {card.title}
+          </SerifText>
+          <SansText variant="body" numberOfLines={5} style={styles.faceBody}>
+            {card.body}
+          </SansText>
+        </View>
+      )}
+      <View style={styles.faceFooter}>
+        <Hairline style={styles.faceHairline} />
+        <SansText variant="caption" style={styles.faceSource}>
+          {card.source}
+        </SansText>
+        {tagLine === null ? null : (
+          <WashWell style={styles.faceTagWell}>
+            <SansText variant="meta" style={styles.faceTagText}>
+              {tagLine}
+            </SansText>
+          </WashWell>
+        )}
+      </View>
+    </View>
+  );
+}
+
+/** 卡面背面排版：解析短语 + 详细说明，底部提示翻回。 */
+function CardBack({
+  backHeadline,
+  backBody,
+}: {
+  readonly backHeadline: string;
+  readonly backBody: string;
+}): ReactElement {
+  return (
+    <View style={styles.faceContent}>
+      <SansText variant="eyebrow" style={styles.faceEyebrow}>
+        反面 · 解析
+      </SansText>
+      <SerifText variant="name" numberOfLines={2} style={styles.faceTitle}>
+        {backHeadline}
+      </SerifText>
+      <Hairline style={styles.faceHairline} />
+      <SansText variant="body" numberOfLines={6} style={styles.faceBody}>
+        {backBody}
+      </SansText>
+      <View style={styles.faceFooter}>
+        <SansText variant="caption" style={styles.faceHint}>
+          轻点卡片翻回正面
+        </SansText>
+      </View>
+    </View>
+  );
+}
+
+/**
+ * 扇形知识卡抽卡器：拖拽扇形切卡，轻点主卡双面 3D 翻转。
+ *
+ * 通过 `ref` 暴露 `nextCard` / `toggleFlip` / `getState`，便于宿主底部主按钮
+ * 联动「翻看解析」与「下一张卡」（沿用 `MultiDetentSpringSheetHandle` 的既有模式）。
+ */
+export const ArcCardDeckFanPicker = forwardRef<
+  ArcCardDeckFanPickerHandle,
+  ArcCardDeckFanPickerProps
+>(function ArcCardDeckFanPicker(
+  {
+    cards = DEFAULT_KNOWLEDGE_DECK,
+    initialIndex,
+    onCardChange,
+    onFlipChange,
+    surface = 'felt',
+    style,
+  }: ArcCardDeckFanPickerProps,
+  ref,
+): ReactElement {
+  const reduceMotion = useEffectiveReducedMotion();
+  const { width: windowWidth } = useWindowDimensions();
+  const felt = surface === 'felt';
+
+  const cardCount = cards.length;
+  const initial = clamp(Math.round(initialIndex ?? 0), 0, Math.max(0, cardCount - 1));
+  const [activeIndex, setActiveIndex] = useState(initial);
+  const [windowIndex, setWindowIndex] = useState(initial);
+  const [flipped, setFlipped] = useState(false);
+  // 翻面状态镜像：供换卡复位时判断「是否需要通知宿主」。
+  const flippedRef = useRef(false);
+
+  // 连续下标：拖拽期间每帧更新，松手后弹簧（或降级 timing）吸附到整数。
+  const continuousIndex = useSharedValue(initial);
+  // 拖拽起点下标快照。
+  const panStartIndex = useSharedValue(initial);
+  // 翻面进度：0 正面，1 背面。
+  const flipProgress = useSharedValue(0);
+
+  // 渲染窗口：跨整数时才 runOnJS 一次，避免每帧通知 JS。
+  useAnimatedReaction(
+    () => Math.round(continuousIndex.value),
+    (current, previous) => {
+      if (current !== previous) {
+        runOnJS(setWindowIndex)(current);
+      }
+    },
+  );
+
+  /** 主卡宽度：360dp 屏取 268，窄屏下限 256。 */
+  const cardWidth = Math.max(
+    CARD_WIDTH_MIN,
+    Math.min(CARD_WIDTH_MAX, Math.min(280, windowWidth - 92)),
+  );
+
+  /** 复位翻面回正面（150ms 平稳过渡），并同步通知宿主复位按钮文案。 */
+  const resetFlip = useCallback(() => {
+    const wasFlipped = flippedRef.current;
+    flippedRef.current = false;
+    setFlipped(false);
+    flipProgress.value = withTiming(0, { duration: REDUCED_MOTION_DURATION_MS });
+    if (wasFlipped) {
+      onFlipChange?.(false);
+    }
+  }, [flipProgress, onFlipChange]);
+
+  /** 吸附落定：更新 JS 下标、复位翻面并回调父级（只触发一次）。 */
+  const settleOnIndex = useCallback(
+    (target: number) => {
+      setActiveIndex(target);
+      resetFlip();
+      const card = cards[target];
+      if (card !== undefined) {
+        onCardChange?.(target, card);
+      }
+    },
+    [cards, onCardChange, resetFlip],
+  );
+
+  /** 切到指定下标：弹簧（或降级 timing）吸附 + 复位翻面 + 回调。 */
+  const goToCard = useCallback(
+    (index: number) => {
+      const target = clamp(Math.round(index), 0, Math.max(0, cardCount - 1));
+      continuousIndex.value = reduceMotion
+        ? withTiming(target, {
+            duration: REDUCED_MOTION_DURATION_MS,
+            easing: Easing.out(Easing.quad),
+          })
+        : withSpring(target, SPRING_CONFIG);
+      settleOnIndex(target);
+    },
+    [cardCount, continuousIndex, reduceMotion, settleOnIndex],
+  );
+
+  /** 翻面切换：正常态弹簧 0 到 1，降级态 150ms timing 纯透明度交叉。 */
+  const toggleFlip = useCallback(() => {
+    const next = flipped ? 0 : 1;
+    flippedRef.current = next === 1;
+    setFlipped(next === 1);
+    flipProgress.value = reduceMotion
+      ? withTiming(next, { duration: REDUCED_MOTION_DURATION_MS })
+      : withSpring(next, SPRING_CONFIG);
+    onFlipChange?.(next === 1);
+  }, [flipped, flipProgress, onFlipChange, reduceMotion]);
+
+  // 横向拖拽：铁律配置 activeOffsetX([-12, 12]) 与 failOffsetY([-18, 18])。
+  const panGesture = useMemo(
+    () =>
+      Gesture.Pan()
+        .activeOffsetX([-12, 12])
+        .failOffsetY([-18, 18])
+        .onBegin(() => {
+          panStartIndex.value = continuousIndex.value;
+        })
+        .onUpdate((event) => {
+          continuousIndex.value = clamp(
+            panStartIndex.value - event.translationX / CARD_STEP,
+            0,
+            cardCount - 1,
+          );
+        })
+        .onEnd((event) => {
+          const projected =
+            panStartIndex.value - (event.translationX + event.velocityX * 0.08) / CARD_STEP;
+          const target = clamp(Math.round(projected), 0, cardCount - 1);
+          continuousIndex.value = reduceMotion
+            ? withTiming(target, {
+                duration: REDUCED_MOTION_DURATION_MS,
+                easing: Easing.out(Easing.quad),
+              })
+            : withSpring(target, SPRING_CONFIG);
+          runOnJS(settleOnIndex)(target);
+        }),
+    [cardCount, continuousIndex, panStartIndex, reduceMotion, settleOnIndex],
+  );
+
+  const goPrev = useCallback(() => {
+    goToCard(activeIndex - 1);
+  }, [activeIndex, goToCard]);
+  const goNext = useCallback(() => {
+    goToCard(activeIndex + 1);
+  }, [activeIndex, goToCard]);
+
+  // 宿主底部主按钮的联动句柄：只暴露最小动作与只读快照。
+  useImperativeHandle(
+    ref,
+    () => ({
+      nextCard: () => {
+        // 与左右 RoundKey 一致：末尾钳制在最后一张，不做长距离回卷。
+        goToCard(clamp(activeIndex + 1, 0, Math.max(0, cardCount - 1)));
+      },
+      toggleFlip: () => {
+        const next = !flipped;
+        toggleFlip();
+        return next;
+      },
+      getState: () => ({ index: activeIndex, flipped }),
+    }),
+    [activeIndex, cardCount, flipped, goToCard, toggleFlip],
+  );
+
+  if (cardCount === 0) {
+    return <View style={style} />;
+  }
+
+  const counterColor = felt ? colors.onBaize2 : colors.ink2;
+  const hintColor = felt ? colors.onBaize3 : colors.ink3;
+
+  return (
+    <View style={style}>
+      <View style={[styles.stage, { height: CARD_HEIGHT + FAN_SINK_MAX + 4 }]}>
+        <GestureDetector gesture={panGesture}>
+          <View style={styles.stageInner}>
+            {cards.map((card, index) => {
+              if (Math.abs(index - windowIndex) > FAN_WINDOW) {
+                return null;
+              }
+              return (
+                <FanCard
+                  key={card.id}
+                  index={index}
+                  card={card}
+                  cardWidth={cardWidth}
+                  isCenter={index === activeIndex}
+                  faceFlipped={flipped && index === activeIndex}
+                  reduceMotion={reduceMotion}
+                  continuousIndex={continuousIndex}
+                  flipProgress={flipProgress}
+                  onPressCard={goToCard}
+                  onToggleFlip={toggleFlip}
+                />
+              );
+            })}
+          </View>
+        </GestureDetector>
+      </View>
+
+      <View style={styles.controlsRow}>
+        <RoundKey
+          icon={ChevronLeft}
+          onPress={goPrev}
+          accessibilityLabel="上一张知识卡"
+          surface={surface}
+        />
+        <View style={styles.controlsMeta}>
+          <SansText variant="meta" style={{ color: counterColor }}>
+            {`第 ${activeIndex + 1} / ${cardCount} 张`}
+          </SansText>
+          <SansText variant="caption" style={{ color: hintColor }}>
+            轻点卡片翻面
+          </SansText>
+        </View>
+        <RoundKey
+          icon={ChevronRight}
+          onPress={goNext}
+          accessibilityLabel="下一张知识卡"
+          surface={surface}
+        />
+      </View>
+
+      <View style={styles.flipRow}>
+        {/* Chip 传 onPress 时自带 hitSlop 7，34dp 视觉高度补足 48dp 热区。 */}
+        <Chip label={flipped ? '翻回正面' : '翻面看解析'} onPress={toggleFlip} surface={surface} />
+      </View>
+    </View>
+  );
+});
+
+const styles = StyleSheet.create({
+  stage: {
+    overflow: 'hidden',
+    justifyContent: 'flex-start',
+  },
+  stageInner: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'flex-start',
+  },
+  cardSlot: {
+    position: 'absolute',
+    left: '50%',
+    top: 0,
+    height: CARD_HEIGHT,
+  },
+  pressArea: {
+    width: '100%',
+    height: '100%',
+  },
+  cardShell: {
+    width: '100%',
+    height: '100%',
+    borderRadius: CARD_RADIUS,
+    backgroundColor: colors.sheet,
+    borderWidth: 0.5,
+    borderColor: colors.hairline,
+    overflow: 'hidden',
+  },
+  faceClip: {
+    borderRadius: CARD_RADIUS,
+    overflow: 'hidden',
+    backgroundColor: colors.sheet,
+  },
+  faceContent: {
+    flex: 1,
+    paddingTop: 24,
+    paddingBottom: 20,
+    paddingHorizontal: 22,
+  },
+  faceEyebrow: {
+    color: colors.ink3,
+  },
+  faceQuote: {
+    color: colors.ink,
+    marginTop: 18,
+  },
+  faceTitle: {
+    color: colors.ink,
+    marginTop: 16,
+  },
+  faceBody: {
+    color: colors.ink2,
+    marginTop: 10,
+  },
+  faceFooter: {
+    marginTop: 'auto',
+  },
+  faceHairline: {
+    marginBottom: 10,
+  },
+  faceSource: {
+    color: colors.ink3,
+    textAlign: 'right',
+  },
+  faceTagWell: {
+    marginTop: 12,
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+  },
+  faceTagText: {
+    color: colors.ink2,
+  },
+  faceHint: {
+    color: colors.ink3,
+    textAlign: 'center',
+  },
+  controlsRow: {
+    marginTop: 16,
+    paddingHorizontal: 20,
+    alignItems: 'center',
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+  },
+  controlsMeta: {
+    alignItems: 'center',
+    flex: 1,
+    rowGap: 2,
+  },
+  flipRow: {
+    marginTop: 8,
+    alignItems: 'center',
+  },
+});

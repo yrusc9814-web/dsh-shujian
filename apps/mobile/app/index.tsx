@@ -67,12 +67,16 @@ import {
   TextLink,
   WashWell,
   CalendarWeekMonthMorph,
+  ArcCardDeckFanPicker,
+  Vinyl3dPerspectiveShelf,
   showPillToast,
 } from '../src/components';
 import type {
+  ArcCardDeckFanPickerHandle,
   BaizeTabSlotKey,
   MultiDetentSpringSheetHandle,
   ShelfMorphBook,
+  VinylShelfBook,
 } from '../src/components';
 import {
   colors,
@@ -401,6 +405,36 @@ function LibraryTab({
     [onSelectBook],
   );
 
+  /** 3D 书架初始焦点：对齐当前单书预览在前 8 本夹具里的位置。 */
+  const shelfInitialIndex = Math.max(0, selectedIndex);
+
+  /** 3D 书架焦点跨册：命中前 8 本夹具时同步下方单书预览。 */
+  const handleVinylFocus = useCallback(
+    (book: VinylShelfBook) => {
+      const matched = BOOKS.find((item) => item.id === book.bookId);
+      if (matched !== undefined) {
+        onSelectBook(matched);
+      }
+    },
+    [onSelectBook],
+  );
+
+  /** 3D 书架点按：前 8 本打开详情，其余 12 本给出灵动胶囊反馈。 */
+  const handleVinylSelect = useCallback(
+    (book: VinylShelfBook) => {
+      const matched = BOOKS.find((item) => item.id === book.bookId);
+      if (matched !== undefined) {
+        onSelectBook(matched);
+        return;
+      }
+      showPillToast({
+        message: `已选中《${book.title}》，这本书的详情还在整理`,
+        kind: 'score',
+      });
+    },
+    [onSelectBook],
+  );
+
   return (
     <SheetLedScreen
       bottomGap={0}
@@ -419,6 +453,19 @@ function LibraryTab({
       }
     >
       <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollBody}>
+        <SectionHead
+          title="透视巡礼 · 二十册"
+          count="二十册"
+          subtitle="横向拖动书架换册，轻点中心书封翻开；两侧书封可轻点居中。"
+        />
+        <View style={styles.sectionGap}>
+          <Vinyl3dPerspectiveShelf
+            initialIndex={shelfInitialIndex}
+            onFocusChange={handleVinylFocus}
+            onSelectBook={handleVinylSelect}
+          />
+        </View>
+        <Hairline style={styles.sectionDivider} />
         <SectionHead title="全部藏书" count="八册" />
         <View style={styles.sectionGap}>
           <GridToListLayoutMorph
@@ -481,12 +528,23 @@ function LibraryTab({
   );
 }
 
-/** 训练页：FeltBar + 知识卡 + PO-3 正误反馈 + 底部唯一实心键。 */
+/** 训练页的两种模式：扇形知识卡组 / 随堂问答。 */
+type PracticeMode = 'deck' | 'quiz';
+
+/**
+ * 训练页：FeltBar + 顶部双模 Chip + （扇形知识卡组 | PO-3 正误反馈题卡）+ 底部唯一实心键。
+ *
+ * 知识卡组是默认模式：底部主按钮联动「翻看解析 / 下一张卡」；
+ * 切到随堂问答后完整保留原有 QUESTIONS 题卡与「下一题」。
+ */
 function PracticeTab({
   onBack,
 }: {
   readonly onBack: () => void;
 }): React.JSX.Element {
+  const [mode, setMode] = useState<PracticeMode>('deck');
+  const [deckFlipped, setDeckFlipped] = useState(false);
+  const deckRef = useRef<ArcCardDeckFanPickerHandle>(null);
   const [questionIndex, setQuestionIndex] = useState(0);
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
   const [hintVisible, setHintVisible] = useState(false);
@@ -495,11 +553,43 @@ function PracticeTab({
   const answered = selectedIndex !== null;
   const isCorrect = answered && selectedIndex === question?.answer;
 
-  const handleNext = useCallback(() => {
+  const handleNextQuestion = useCallback(() => {
     setQuestionIndex((previous) => (previous + 1) % QUESTIONS.length);
     setSelectedIndex(null);
     setHintVisible(false);
   }, []);
+
+  /** 主按钮：知识卡组先翻解析、翻面后再下一张；问答模式照旧下一题。 */
+  const handlePrimaryAction = useCallback(() => {
+    if (mode === 'deck') {
+      if (deckFlipped) {
+        deckRef.current?.nextCard();
+        setDeckFlipped(false);
+        return;
+      }
+      deckRef.current?.toggleFlip();
+      return;
+    }
+    handleNextQuestion();
+  }, [deckFlipped, handleNextQuestion, mode]);
+
+  const handleDeckFlipChange = useCallback((next: boolean) => {
+    setDeckFlipped(next);
+  }, []);
+
+  const handleSelectDeck = useCallback(() => {
+    setMode('deck');
+  }, []);
+  const handleSelectQuiz = useCallback(() => {
+    setMode('quiz');
+  }, []);
+
+  const isDeck = mode === 'deck';
+  const primaryLabel = isDeck
+    ? deckFlipped
+      ? '下一张卡'
+      : '翻看解析'
+    : '下一题';
 
   if (question === undefined) {
     return <View style={styles.blank} />;
@@ -518,85 +608,109 @@ function PracticeTab({
               onPress={onBack}
             />
           }
-          label={`训练 · 第 ${(questionIndex % QUESTIONS.length) + 1} 题`}
+          label={
+            isDeck
+              ? '训练 · 知识卡组'
+              : `训练 · 第 ${(questionIndex % QUESTIONS.length) + 1} 题`
+          }
           right={
-            <RoundKey
-              icon={Sparkles}
-              surface="felt"
-              accessibilityLabel="显示提示"
-              onPress={() => {
-                setHintVisible((previous) => !previous);
-              }}
-            />
+            isDeck ? undefined : (
+              <RoundKey
+                icon={Sparkles}
+                surface="felt"
+                accessibilityLabel="显示提示"
+                onPress={() => {
+                  setHintVisible((previous) => !previous);
+                }}
+              />
+            )
           }
         />
       }
-      bottomPanel={<KeyCapsule label="下一题" onPress={handleNext} />}
+      bottomPanel={<KeyCapsule label={primaryLabel} onPress={handlePrimaryAction} />}
     >
-      <FreeCard>
-        <SansText variant="eyebrow" style={styles.cardEyebrow}>
-          KNOWLEDGE CARD
-        </SansText>
-        <SerifText style={styles.cardPrompt}>{question.prompt}</SerifText>
-        <Hairline style={styles.cardDivider} />
-        <View style={styles.optionList}>
-          {question.options.map((option, index) => {
-            const chosen = selectedIndex === index;
-            const correctOption = answered && index === question.answer;
-            const wrongOption = chosen && index !== question.answer;
-            return (
-              <Pressable
-                key={`${question.prompt}-${index}`}
-                disabled={answered}
-                accessibilityRole="button"
-                accessibilityLabel={option}
-                accessibilityState={{ disabled: answered, selected: chosen }}
-                onPress={() => {
-                  setSelectedIndex(index);
-                }}
-                style={[
-                  styles.option,
-                  correctOption ? styles.optionCorrect : null,
-                  wrongOption ? styles.optionWrong : null,
-                ]}
-              >
-                {correctOption ? (
-                  <CheckRing checked accessibilityLabel="选对" />
-                ) : (
-                  <CheckRing checked={false} accessibilityLabel="待选" />
-                )}
-                <SansText
+      <View style={styles.modeRow}>
+        <Chip label="知识卡组" surface="felt" selected={isDeck} onPress={handleSelectDeck} />
+        <Chip
+          label="随堂问答"
+          surface="felt"
+          selected={!isDeck}
+          onPress={handleSelectQuiz}
+        />
+      </View>
+
+      {isDeck ? (
+        <ArcCardDeckFanPicker
+          ref={deckRef}
+          surface="felt"
+          onFlipChange={handleDeckFlipChange}
+        />
+      ) : (
+        <FreeCard>
+          <SansText variant="eyebrow" style={styles.cardEyebrow}>
+            KNOWLEDGE CARD
+          </SansText>
+          <SerifText style={styles.cardPrompt}>{question.prompt}</SerifText>
+          <Hairline style={styles.cardDivider} />
+          <View style={styles.optionList}>
+            {question.options.map((option, index) => {
+              const chosen = selectedIndex === index;
+              const correctOption = answered && index === question.answer;
+              const wrongOption = chosen && index !== question.answer;
+              return (
+                <Pressable
+                  key={`${question.prompt}-${index}`}
+                  disabled={answered}
+                  accessibilityRole="button"
+                  accessibilityLabel={option}
+                  accessibilityState={{ disabled: answered, selected: chosen }}
+                  onPress={() => {
+                    setSelectedIndex(index);
+                  }}
                   style={[
-                    styles.optionLabel,
-                    correctOption ? styles.optionLabelCorrect : null,
-                    wrongOption ? styles.optionLabelWrong : null,
+                    styles.option,
+                    correctOption ? styles.optionCorrect : null,
+                    wrongOption ? styles.optionWrong : null,
                   ]}
                 >
-                  {option}
-                </SansText>
-                {wrongOption ? <X size={18} strokeWidth={1.8} color={colors.warning} /> : null}
-              </Pressable>
-            );
-          })}
-        </View>
-        {hintVisible ? (
-          <WashWell style={styles.hintWell}>
-            <SansText variant="meta" style={styles.hintText}>
-              提示：{question.hint}
+                  {correctOption ? (
+                    <CheckRing checked accessibilityLabel="选对" />
+                  ) : (
+                    <CheckRing checked={false} accessibilityLabel="待选" />
+                  )}
+                  <SansText
+                    style={[
+                      styles.optionLabel,
+                      correctOption ? styles.optionLabelCorrect : null,
+                      wrongOption ? styles.optionLabelWrong : null,
+                    ]}
+                  >
+                    {option}
+                  </SansText>
+                  {wrongOption ? <X size={18} strokeWidth={1.8} color={colors.warning} /> : null}
+                </Pressable>
+              );
+            })}
+          </View>
+          {hintVisible ? (
+            <WashWell style={styles.hintWell}>
+              <SansText variant="meta" style={styles.hintText}>
+                提示：{question.hint}
+              </SansText>
+            </WashWell>
+          ) : null}
+          {answered ? (
+            <SansText
+              variant="meta"
+              style={[styles.feedback, isCorrect ? styles.feedbackCorrect : styles.feedbackWrong]}
+            >
+              {isCorrect
+                ? '答对了。选对只做淡底与勾环，不做大面积填色。'
+                : '再想想：锈橙只做描边与这一行文字。'}
             </SansText>
-          </WashWell>
-        ) : null}
-        {answered ? (
-          <SansText
-            variant="meta"
-            style={[styles.feedback, isCorrect ? styles.feedbackCorrect : styles.feedbackWrong]}
-          >
-            {isCorrect
-              ? '答对了。选对只做淡底与勾环，不做大面积填色。'
-              : '再想想：锈橙只做描边与这一行文字。'}
-          </SansText>
-        ) : null}
-      </FreeCard>
+          ) : null}
+        </FreeCard>
+      )}
     </TableScreen>
   );
 }
@@ -1129,6 +1243,13 @@ const styles = StyleSheet.create({
   },
   cardEyebrow: {
     color: colors.ink3,
+  },
+  modeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    columnGap: 8,
+    paddingHorizontal: 16,
+    marginBottom: 6,
   },
   cardPrompt: {
     marginTop: 8,

@@ -43,3 +43,17 @@ export type {
   MultiDetentSpringSheetProps,
   SheetComposeMode,
 } from './MultiDetentSpringSheet';
+
+export { ArcCardDeckFanPicker, DEFAULT_KNOWLEDGE_DECK } from './ArcCardDeckFanPicker';
+export type {
+  ArcCardDeckFanPickerHandle,
+  ArcCardDeckFanPickerProps,
+  KnowledgeCardTemplate,
+  KnowledgeDeckCard,
+} from './ArcCardDeckFanPicker';
+
+export { DEFAULT_VINYL_SHELF_BOOKS, Vinyl3dPerspectiveShelf } from './Vinyl3dPerspectiveShelf';
+export type {
+  Vinyl3dPerspectiveShelfProps,
+  VinylShelfBook,
+} from './Vinyl3dPerspectiveShelf';
