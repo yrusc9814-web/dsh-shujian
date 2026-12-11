@@ -1,0 +1,74 @@
+/**
+ * UI 组件统一出口（VAN-235）。
+ *
+ * 原语在 ./primitives 下，书封与底栏在本目录；业务代码只从这个入口取组件，
+ * 不直连内部文件，避免路径散落。全部显式具名 re-export，不用 `export *`。
+ */
+export {
+  BaizeGround,
+  FullBaizeScreen,
+  SheetLedScreen,
+  SplitScreen,
+  TableScreen,
+  FolioSheet,
+  FreeCard,
+  WashWell,
+  DateTile,
+  GlyphTile,
+  Hairline,
+  SectionHead,
+  FeltTitleBlock,
+  FeltBar,
+  SheetBar,
+  FigureTrio,
+  FactTrio,
+  ProgressLine,
+  KeyCapsule,
+  QuietCapsule,
+  TextLink,
+  RoundKey,
+  Chip,
+  CheckRing,
+  Portrait,
+  StateRow,
+  ItemRow,
+} from './primitives';
+export type {
+  BaizeGroundProps,
+  FullBaizeScreenProps,
+  SheetLedScreenProps,
+  SplitScreenProps,
+  TableScreenProps,
+  FolioSheetProps,
+  FreeCardProps,
+  WashWellProps,
+  DateTileProps,
+  GlyphTileProps,
+  HairlineProps,
+  SectionHeadProps,
+  FeltTitleBlockProps,
+  FeltBarProps,
+  SheetBarProps,
+  FigureTrioItem,
+  FigureTrioProps,
+  FactTrioItem,
+  FactTrioProps,
+  ProgressLineProps,
+  KeyCapsuleProps,
+  QuietCapsuleProps,
+  TextLinkProps,
+  RoundKeyProps,
+  ChipProps,
+  CheckRingProps,
+  PortraitProps,
+  StateRowProps,
+} from './primitives';
+
+export { PosterCover, InsetCover } from './PosterCover';
+export type { PosterCoverProps, InsetCoverProps } from './PosterCover';
+
+export { ShelfItem } from './ShelfItem';
+export type { ShelfItemProps } from './ShelfItem';
+
+export { BaizeTabBar } from './BaizeTabBar';
+export type { BaizeTabBarProps, BaizeTabKey, BaizeTabSlotKey } from './BaizeTabBar';

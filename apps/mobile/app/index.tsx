@@ -1,43 +1,149 @@
 /**
- * M0-4 探针首页（Baize Folio：台呢 + 白纸）。
+ * Baize Folio 5-Tab 设计系统展台（VAN-235）。
  *
- * 首屏一次性自检三件事，并给出三个专项探针入口：
- * 1. 冷启动耗时：模块顶层 APP_BOOT_START_MS → 本页主容器首次 onLayout；
- * 2. expo-sqlite：PRAGMA journal_mode = WAL + 建表 + 中文写入读回；
- * 3. react-native-svg：两张 1 : 1.41 扁平双色海报书封（零渐变、零文字）。
+ * 五个真实中文夹具页，全部由原语拼装：
+ * - 今日：SplitScreen（台呢标题 + 三列数字 + 白纸书架与待办）；
+ * - 书房：SheetLedScreen（SheetBar + 4 列书架 + 单书详情双操作）；
+ * - 训练：TableScreen（FeltBar + 知识卡正误反馈 + 唯一底部实心键）；
+ * - 书院：SplitScreen 与 FullBaizeScreen 可切，含展台开关与 M0-4 探针收纳。
+ *
+ * 本页同时保留 M0-4 冷启动 / SQLite 自检读数与三个专项探针入口；
+ * 绝不改动探针页本身。整页只从 theme 与 components 两个公开入口取件。
  */
 import { Link } from 'expo-router';
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Pressable, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import {
+  ArrowLeft,
+  Bell,
+  BookOpen,
+  Clock,
+  Compass,
+  Feather,
+  NotebookPen,
+  PenLine,
+  Sparkles,
+  Users,
+  X,
+} from 'lucide-react-native';
+import type { PosterHue, PosterMotif } from '@glint/core';
 
 import { lockBootTiming, type BootTiming } from '../src/probe/boot-timing';
-import { PROBE_COVERS } from '../src/probe/covers';
 import { runSqliteWalProbe, type SqliteProbeResult } from '../src/probe/sqlite';
 import { round1 } from '../src/probe/stats';
-import { SerifText } from '../src/theme';
+import {
+  BaizeTabBar,
+  CheckRing,
+  Chip,
+  DateTile,
+  FactTrio,
+  FeltBar,
+  FeltTitleBlock,
+  FigureTrio,
+  FreeCard,
+  FullBaizeScreen,
+  GlyphTile,
+  Hairline,
+  InsetCover,
+  KeyCapsule,
+  Portrait,
+  PosterCover,
+  QuietCapsule,
+  RoundKey,
+  SectionHead,
+  SheetBar,
+  SheetLedScreen,
+  ShelfItem,
+  SplitScreen,
+  StateRow,
+  TableScreen,
+  TextLink,
+  WashWell,
+} from '../src/components';
+import type { BaizeTabSlotKey } from '../src/components';
+import {
+  colors,
+  radii,
+  resolveResponsiveTypography,
+  resolveShelfLayout,
+  SansText,
+  SerifText,
+} from '../src/theme';
 
-const colors = {
-  baize: '#0E3B2C',
-  baizeDeep: '#0A2E22',
-  onBaize2: '#A9C4B7',
-  onBaize3: '#6E9483',
-  baizeChip: 'rgba(255,255,255,0.09)',
-  baizeHairline: 'rgba(255,255,255,0.13)',
-  sheet: '#FFFFFF',
-  wash: '#F4F2EC',
-  hairline: '#E9E7E1',
-  ink: '#17171A',
-  ink2: '#5E6064',
-  ink3: '#9A9CA1',
-  key: '#1B1B1F',
-  link: '#3B36D9',
-  leaf: '#1F7A4D',
-  rust: '#C9500F',
-} as const;
+/** FolioSheet 的 feed 内边距：书架负边距由它反推屏幕级边距。 */
+const SHEET_FEED_PADDING = 20;
 
-const COVER_WIDTH = 88;
+/** 模拟经典三键导航时的底部安全区高度（dp）。 */
+const THREE_KEY_NAV_INSET = 48;
 
+/** 书架夹具：书封色相与纹样覆盖 6 种 motif、8 组 hue。 */
+interface BookFixture {
+  readonly id: string;
+  readonly title: string;
+  readonly caption: string;
+  readonly progress: number;
+  readonly hue: PosterHue;
+  readonly motif: PosterMotif;
+}
+
+const BOOKS: readonly BookFixture[] = [
+  { id: 'shan-yue-ji', title: '山月记', caption: '读了 86 页', progress: 0.62, hue: 'orange', motif: 'overlapping_discs' },
+  { id: 'ren-jian-cao-mu', title: '人间草木', caption: '读完 2 遍', progress: 1, hue: 'leaf', motif: 'leaf_fan' },
+  { id: 'bian-cheng', title: '边城', caption: '已读 42 页', progress: 0.28, hue: 'cobalt', motif: 'stacked_bars' },
+  { id: 'bei-ying', title: '背影', caption: '读完 1 遍', progress: 1, hue: 'plum', motif: 'compass_star' },
+  { id: 'ya-she-xiao-pin', title: '雅舍小品', caption: '读了 31 页', progress: 0.44, hue: 'yellow', motif: 'arch_window' },
+  { id: 'wei-cheng', title: '围城', caption: '读了 18 页', progress: 0.15, hue: 'rose', motif: 'diagonal_ribbon' },
+  { id: 'yue-xia-xiao-jing', title: '月下小景', caption: '读了 55 页', progress: 0.7, hue: 'pink', motif: 'overlapping_discs' },
+  { id: 'deng-xia-man-bi', title: '灯下漫笔', caption: '读完 3 遍', progress: 1, hue: 'mint', motif: 'arch_window' },
+];
+
+/** 今日待办夹具：done 决定勾环初始状态。 */
+interface TodoFixture {
+  readonly id: string;
+  readonly title: string;
+  readonly meta: string;
+  readonly done: boolean;
+}
+
+const TODOS: readonly TodoFixture[] = [
+  { id: 'todo-1', title: '读《边城》第三章', meta: '今日 · 二十页', done: true },
+  { id: 'todo-2', title: '记下三句喜欢的句子', meta: '今日 · 随手记', done: false },
+  { id: 'todo-3', title: '给书友回一条短评', meta: '今晚 · 书院', done: true },
+];
+
+/** 亲友夹具：名字首字即头像上的衬线字。 */
+const FRIENDS: readonly { readonly name: string; readonly meta: string; readonly hue: PosterHue }[] = [
+  { name: '王岚', meta: '本周 3 条', hue: 'orange' },
+  { name: '李满', meta: '本周 5 条', hue: 'cobalt' },
+  { name: '陈禾', meta: '本周 2 条', hue: 'plum' },
+  { name: '周宁', meta: '本周 1 条', hue: 'leaf' },
+];
+
+/** 训练题库：answer 为正确项下标。 */
+interface QuestionFixture {
+  readonly prompt: string;
+  readonly hint: string;
+  readonly options: readonly string[];
+  readonly answer: number;
+}
+
+const QUESTIONS: readonly QuestionFixture[] = [
+  {
+    prompt: '「乡」字的本义更接近下面哪一项？',
+    hint: '想想古代两人对坐共食的画面。',
+    options: ['城镇，有人围墙聚居', '乡野，两人相对共食', '方向，朝向自己的家'],
+    answer: 1,
+  },
+  {
+    prompt: '「学而时习之」的「习」本义是什么？',
+    hint: '「习」的本字与鸟有关。',
+    options: ['复习旧课', '小鸟练飞', '养成习惯'],
+    answer: 1,
+  },
+];
+
+/** 探针入口：保留 M0-4 的三个专项页。 */
 interface ProbeEntry {
   readonly href: '/reader-probe' | '/safe-area-probe' | '/sheet-probe';
   readonly title: string;
@@ -66,8 +172,616 @@ const PROBE_ENTRIES: readonly ProbeEntry[] = [
   },
 ];
 
-export default function ProbeHomeScreen(): React.JSX.Element {
+/** 4 列书架：按窗口宽解析列宽，用负边距把屏幕级边距对齐到 sheet 内。 */
+function ShelfGrid({
+  books,
+  onSelect,
+}: {
+  readonly books: readonly BookFixture[];
+  readonly onSelect: (book: BookFixture) => void;
+}): React.JSX.Element {
+  const { width } = useWindowDimensions();
+  const shelf = resolveShelfLayout(width);
+  const rows = useMemo(() => {
+    const chunks: BookFixture[][] = [];
+    for (let index = 0; index < books.length; index += shelf.columns) {
+      chunks.push(books.slice(index, index + shelf.columns));
+    }
+    return chunks;
+  }, [books, shelf.columns]);
+
+  return (
+    <View style={{ marginHorizontal: shelf.edgeInset - SHEET_FEED_PADDING }}>
+      {rows.map((row, rowIndex) => (
+        <View
+          key={`shelf-row-${rowIndex}`}
+          style={{
+            flexDirection: 'row',
+            columnGap: shelf.columnGap,
+            marginBottom: rowIndex === rows.length - 1 ? 0 : 18,
+          }}
+        >
+          {row.map((book) => (
+            <ShelfItem
+              key={book.id}
+              bookId={book.id}
+              title={book.title}
+              coverWidth={shelf.coverWidth}
+              progress={book.progress}
+              caption={book.caption}
+              hue={book.hue}
+              motif={book.motif}
+              onPress={() => {
+                onSelect(book);
+              }}
+            />
+          ))}
+        </View>
+      ))}
+    </View>
+  );
+}
+
+/** 亲友头像行：44dp 圆形海报色头像 + 衬线名字 + 无衬线副行。 */
+function FriendRow(): React.JSX.Element {
+  return (
+    <View style={styles.friendRow}>
+      {FRIENDS.map((friend) => (
+        <View key={friend.name} style={styles.friendCell}>
+          <Portrait name={friend.name} hue={friend.hue} />
+          <SerifText variant="shelfTitle" numberOfLines={1} style={styles.friendName}>
+            {friend.name}
+          </SerifText>
+          <SansText variant="caption" numberOfLines={1} style={styles.friendMeta}>
+            {friend.meta}
+          </SansText>
+        </View>
+      ))}
+    </View>
+  );
+}
+
+/** 今日页：台呢标题 + 三列数字 + 白纸书架与可勾选待办。 */
+function TodayTab({
+  onOpenBook,
+}: {
+  readonly onOpenBook: (book: BookFixture) => void;
+}): React.JSX.Element {
+  const [doneIds, setDoneIds] = useState<readonly string[]>(() =>
+    TODOS.filter((todo) => todo.done).map((todo) => todo.id),
+  );
+
+  const toggleTodo = useCallback((id: string) => {
+    setDoneIds((previous) =>
+      previous.includes(id) ? previous.filter((item) => item !== id) : [...previous, id],
+    );
+  }, []);
+
+  return (
+    <SplitScreen
+      bottomGap={0}
+      contentPadding="feed"
+      title={
+        <FeltTitleBlock
+          title="今日"
+          subtitle="十二月十一日 · 周五 · 第二册在读"
+          trailing={<Chip label="本周" surface="felt" selected />}
+        />
+      }
+      figures={
+        <FigureTrio
+          items={[
+            { value: '12', unit: '天', label: '连续打卡' },
+            { value: '86', unit: '页', label: '今日阅读' },
+            { value: '4', unit: '册', label: '本月读完' },
+          ]}
+        />
+      }
+    >
+      <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollBody}>
+        <SectionHead title="书架" count="四册" />
+        <View style={styles.sectionGap}>
+          <ShelfGrid books={BOOKS.slice(0, 4)} onSelect={onOpenBook} />
+        </View>
+        <Hairline style={styles.sectionDivider} />
+        <SectionHead title="今日待办" count={`${doneIds.length} / ${TODOS.length}`} />
+        <View style={styles.rowGroup}>
+          {TODOS.map((todo) => {
+            const done = doneIds.includes(todo.id);
+            return (
+              <StateRow
+                key={todo.id}
+                title={todo.title}
+                meta={todo.meta}
+                done={done}
+                leading={
+                  <CheckRing
+                    checked={done}
+                    accessibilityLabel={`${done ? '取消完成' : '标记完成'}：${todo.title}`}
+                    onPress={() => {
+                      toggleTodo(todo.id);
+                    }}
+                  />
+                }
+              />
+            );
+          })}
+        </View>
+      </ScrollView>
+    </SplitScreen>
+  );
+}
+
+/** 书房页：SheetBar + 全量书架 + 单书详情（大封面 / InsetCover / FactTrio / 双操作）。 */
+function LibraryTab({
+  selectedBook,
+  onSelectBook,
+}: {
+  readonly selectedBook: BookFixture;
+  readonly onSelectBook: (book: BookFixture) => void;
+}): React.JSX.Element {
+  const selectedIndex = BOOKS.findIndex((book) => book.id === selectedBook.id);
+  const handleNext = useCallback(() => {
+    const next = BOOKS[(selectedIndex + 1) % BOOKS.length];
+    if (next !== undefined) {
+      onSelectBook(next);
+    }
+  }, [onSelectBook, selectedIndex]);
+
+  return (
+    <SheetLedScreen
+      bottomGap={0}
+      contentPadding="feed"
+      sheetBar={
+        <SheetBar
+          title="书房"
+          trailing={
+            <RoundKey
+              icon={Compass}
+              accessibilityLabel="浏览分类"
+              onPress={handleNext}
+            />
+          }
+        />
+      }
+    >
+      <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollBody}>
+        <SectionHead title="全部藏书" count="八册" />
+        <View style={styles.sectionGap}>
+          <ShelfGrid books={BOOKS} onSelect={onSelectBook} />
+        </View>
+        <Hairline style={styles.sectionDivider} />
+        <SectionHead
+          title="单书预览"
+          action={<TextLink label="换一本" onPress={handleNext} />}
+        />
+        <View style={styles.detailRow}>
+          <PosterCover
+            bookId={selectedBook.id}
+            width={132}
+            title={selectedBook.title}
+            hue={selectedBook.hue}
+            motif={selectedBook.motif}
+            showCoverTitle
+          />
+          <View style={styles.detailBody}>
+            <SerifText variant="name" numberOfLines={1} style={styles.detailTitle}>
+              {selectedBook.title}
+            </SerifText>
+            <SansText variant="meta" numberOfLines={2} style={styles.detailMeta}>
+              {selectedBook.caption} · 共 210 页
+            </SansText>
+            <SansText variant="caption" style={styles.detailIntro}>
+              从上次停下的那一段接着读，读到今夜收灯。
+            </SansText>
+          </View>
+        </View>
+        <View style={styles.insetRow}>
+          <InsetCover
+            bookId={selectedBook.id}
+            width={76}
+            hue={selectedBook.hue}
+            motif={selectedBook.motif}
+            tiltDeg={-4}
+          />
+          <SansText variant="caption" style={styles.insetNote}>
+            白边与唯一投影只属于这一枚压在纸上的小书封。
+          </SansText>
+        </View>
+        <Hairline style={styles.sectionDivider} />
+        <FactTrio
+          items={[
+            { value: '210', label: '全书页数' },
+            { value: '62%', label: '当前进度' },
+            { value: '4', label: '我的笔记' },
+          ]}
+        />
+        <View style={styles.actionStack}>
+          <KeyCapsule label="继续阅读" onPress={handleNext} />
+          <QuietCapsule label="直接刷题" onPress={handleNext} />
+        </View>
+      </ScrollView>
+    </SheetLedScreen>
+  );
+}
+
+/** 训练页：FeltBar + 知识卡 + PO-3 正误反馈 + 底部唯一实心键。 */
+function PracticeTab({
+  onBack,
+}: {
+  readonly onBack: () => void;
+}): React.JSX.Element {
+  const [questionIndex, setQuestionIndex] = useState(0);
+  const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
+  const [hintVisible, setHintVisible] = useState(false);
+
+  const question = QUESTIONS[questionIndex % QUESTIONS.length] ?? QUESTIONS[0];
+  const answered = selectedIndex !== null;
+  const isCorrect = answered && selectedIndex === question?.answer;
+
+  const handleNext = useCallback(() => {
+    setQuestionIndex((previous) => (previous + 1) % QUESTIONS.length);
+    setSelectedIndex(null);
+    setHintVisible(false);
+  }, []);
+
+  if (question === undefined) {
+    return <View style={styles.blank} />;
+  }
+
+  return (
+    <TableScreen
+      bottomGap={0}
+      bar={
+        <FeltBar
+          left={
+            <RoundKey
+              icon={ArrowLeft}
+              surface="felt"
+              accessibilityLabel="回到今日"
+              onPress={onBack}
+            />
+          }
+          label={`训练 · 第 ${(questionIndex % QUESTIONS.length) + 1} 题`}
+          right={
+            <RoundKey
+              icon={Sparkles}
+              surface="felt"
+              accessibilityLabel="显示提示"
+              onPress={() => {
+                setHintVisible((previous) => !previous);
+              }}
+            />
+          }
+        />
+      }
+      bottomPanel={<KeyCapsule label="下一题" onPress={handleNext} />}
+    >
+      <FreeCard>
+        <SansText variant="eyebrow" style={styles.cardEyebrow}>
+          KNOWLEDGE CARD
+        </SansText>
+        <SerifText style={styles.cardPrompt}>{question.prompt}</SerifText>
+        <Hairline style={styles.cardDivider} />
+        <View style={styles.optionList}>
+          {question.options.map((option, index) => {
+            const chosen = selectedIndex === index;
+            const correctOption = answered && index === question.answer;
+            const wrongOption = chosen && index !== question.answer;
+            return (
+              <Pressable
+                key={`${question.prompt}-${index}`}
+                disabled={answered}
+                accessibilityRole="button"
+                accessibilityLabel={option}
+                accessibilityState={{ disabled: answered, selected: chosen }}
+                onPress={() => {
+                  setSelectedIndex(index);
+                }}
+                style={[
+                  styles.option,
+                  correctOption ? styles.optionCorrect : null,
+                  wrongOption ? styles.optionWrong : null,
+                ]}
+              >
+                {correctOption ? (
+                  <CheckRing checked accessibilityLabel="选对" />
+                ) : (
+                  <CheckRing checked={false} accessibilityLabel="待选" />
+                )}
+                <SansText
+                  style={[
+                    styles.optionLabel,
+                    correctOption ? styles.optionLabelCorrect : null,
+                    wrongOption ? styles.optionLabelWrong : null,
+                  ]}
+                >
+                  {option}
+                </SansText>
+                {wrongOption ? <X size={18} strokeWidth={1.8} color={colors.warning} /> : null}
+              </Pressable>
+            );
+          })}
+        </View>
+        {hintVisible ? (
+          <WashWell style={styles.hintWell}>
+            <SansText variant="meta" style={styles.hintText}>
+              提示：{question.hint}
+            </SansText>
+          </WashWell>
+        ) : null}
+        {answered ? (
+          <SansText
+            variant="meta"
+            style={[styles.feedback, isCorrect ? styles.feedbackCorrect : styles.feedbackWrong]}
+          >
+            {isCorrect
+              ? '答对了。选对只做淡底与勾环，不做大面积填色。'
+              : '再想想：锈橙只做描边与这一行文字。'}
+          </SansText>
+        ) : null}
+      </FreeCard>
+    </TableScreen>
+  );
+}
+
+/** 探针入口行：整行可点，右侧只放 eyebrow 文案，不放箭头。 */
+function ProbeLinks(): React.JSX.Element {
+  return (
+    <View>
+      {PROBE_ENTRIES.map((entry) => (
+        <Link key={entry.href} href={entry.href} asChild>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`打开${entry.title}`}
+            style={({ pressed }) => [styles.probeRow, pressed ? styles.pressed : null]}
+          >
+            <View style={styles.probeBody}>
+              <SerifText variant="name" numberOfLines={1} style={styles.probeTitle}>
+                {entry.title}
+              </SerifText>
+              <SansText variant="meta" numberOfLines={1} style={styles.probeCaption}>
+                {entry.caption}
+              </SansText>
+            </View>
+            <SansText variant="eyebrow" style={styles.probeEyebrow}>
+              {entry.eyebrow}
+            </SansText>
+          </Pressable>
+        </Link>
+      ))}
+    </View>
+  );
+}
+
+/** 书院常态：SplitScreen + 亲友 + 近况 + 展台开关 + 探针收纳。 */
+function ClubTab({
+  clubUnread,
+  onToggleUnread,
+  threeKeyNav,
+  onToggleThreeKey,
+  onOpenWelcome,
+  bottomInset,
+  bootValue,
+  sqliteValue,
+}: {
+  readonly clubUnread: boolean;
+  readonly onToggleUnread: () => void;
+  readonly threeKeyNav: boolean;
+  readonly onToggleThreeKey: () => void;
+  readonly onOpenWelcome: () => void;
+  readonly bottomInset: number;
+  readonly bootValue: string;
+  readonly sqliteValue: string;
+}): React.JSX.Element {
+  return (
+    <SplitScreen
+      bottomGap={0}
+      contentPadding="feed"
+      title={
+        <FeltTitleBlock
+          title="书院"
+          subtitle="亲友共读 · 每周一次线上夜谈"
+          trailing={<Chip label="六人" surface="felt" selected />}
+        />
+      }
+      figures={
+        <FigureTrio
+          items={[
+            { value: '6', unit: '人', label: '共读亲友' },
+            { value: '12', unit: '条', label: '本周发言' },
+            { value: '3', unit: '本', label: '本月共读' },
+          ]}
+        />
+      }
+    >
+      <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollBody}>
+        <SectionHead title="亲友" count="四人在线" />
+        <View style={styles.sectionGap}>
+          <FriendRow />
+        </View>
+        <Hairline style={styles.sectionDivider} />
+        <SectionHead title="近况" count="三条" />
+        <View style={styles.rowGroup}>
+          <StateRow
+            title="今晚八点共读《边城》"
+            meta="六人 · 线上"
+            leading={<DateTile weekday="周五" day="11" />}
+            trailing={<SansText variant="meta" style={styles.trailingMeta}>今晚</SansText>}
+          />
+          <StateRow
+            title="李满分享了读书笔记"
+            meta="十分钟前 · 书院"
+            leading={<GlyphTile icon={NotebookPen} />}
+            trailing={<Portrait name="李满" hue="cobalt" size={26} />}
+          />
+          <StateRow
+            title="本月共读选书已定"
+            meta="《人间草木》· 下周开读"
+            leading={<GlyphTile icon={BookOpen} />}
+            trailing={<SansText variant="meta" style={styles.trailingMeta}>已定</SansText>}
+          />
+        </View>
+        <Hairline style={styles.sectionDivider} />
+        <SectionHead title="展台开关" subtitle="验证底栏未读点、安全区与全台呢姿态。" />
+        <View style={styles.rowGroup}>
+          <StateRow
+            title="书院未读圆点"
+            meta="关闭后底栏不再显示 indigo 圆点。"
+            leading={<GlyphTile icon={Bell} />}
+            onPress={onToggleUnread}
+            trailing={
+              <Chip label={clubUnread ? '已开' : '已关'} selected={clubUnread} />
+            }
+          />
+          <StateRow
+            title="模拟经典三键导航"
+            meta={`底部安全区 ${bottomInset}dp · 一键切换 48dp。`}
+            leading={<GlyphTile icon={Compass} />}
+            onPress={onToggleThreeKey}
+            trailing={<Chip label={threeKeyNav ? '三键 48dp' : '手势条'} selected={threeKeyNav} />}
+          />
+          <StateRow
+            title="全台呢欢迎态预览"
+            meta="切到 FullBaizeScreen：台呢铺满、无白纸。"
+            leading={<GlyphTile icon={Feather} />}
+            onPress={onOpenWelcome}
+            trailing={<Chip label="预览" />}
+          />
+        </View>
+        <Hairline style={styles.sectionDivider} />
+        <SectionHead title="M0-4 自检" subtitle="冷启动与 SQLite 读数沿用探针结果。" />
+        <View style={styles.rowGroup}>
+          <StateRow
+            title="冷启动耗时"
+            meta="模块顶层到首帧 onLayout"
+            leading={<GlyphTile icon={Clock} />}
+            trailing={<SansText variant="meta" style={styles.trailingMeta}>{bootValue}</SansText>}
+          />
+          <StateRow
+            title="SQLite WAL"
+            meta="PRAGMA journal_mode · 中文读回"
+            leading={<GlyphTile icon={Users} />}
+            trailing={<SansText variant="meta" style={styles.trailingMeta}>{sqliteValue}</SansText>}
+          />
+        </View>
+        <Hairline style={styles.sectionDivider} />
+        <SectionHead title="探针入口" subtitle="专项页保持原样，仅作为跳转入口。" />
+        <ProbeLinks />
+      </ScrollView>
+    </SplitScreen>
+  );
+}
+
+/** 书院欢迎态：全台呢铺满，唯一实心键反转为白底墨字。 */
+function ClubWelcome({
+  onBack,
+  onLeave,
+}: {
+  readonly onBack: () => void;
+  readonly onLeave: () => void;
+}): React.JSX.Element {
+  const { width } = useWindowDimensions();
+  const welcome = resolveResponsiveTypography(width).welcome;
+  return (
+    <FullBaizeScreen bottomGap={0}>
+      <View style={styles.welcomeBody}>
+        <SansText variant="eyebrow" style={styles.welcomeEyebrow}>
+          GLINT FOLIO
+        </SansText>
+        <SerifText
+          style={[styles.welcomeLine, { fontSize: welcome.fontSize, lineHeight: welcome.lineHeight }]}
+        >
+          把书读成自己的
+        </SerifText>
+        <SansText variant="body" style={styles.welcomeSubtitle}>
+          白泽书斋 · 亲友共读
+        </SansText>
+        <View style={styles.welcomeCovers}>
+          <InsetCover
+            bookId="shan-yue-ji"
+            width={92}
+            title="山月记"
+            hue="orange"
+            motif="overlapping_discs"
+            tiltDeg={-5}
+          />
+          <InsetCover
+            bookId="ren-jian-cao-mu"
+            width={92}
+            title="人间草木"
+            hue="leaf"
+            motif="leaf_fan"
+            tiltDeg={7}
+          />
+        </View>
+        <KeyCapsule label="回到今日" surface="felt" onPress={onBack} />
+        <View style={styles.welcomeLink}>
+          <TextLink label="回到书院常态" surface="felt" onPress={onLeave} />
+        </View>
+      </View>
+    </FullBaizeScreen>
+  );
+}
+
+/** 书架与详情夹具的首册：常量非空，读取时用显式兜底避免 undefined。 */
+const FIRST_BOOK: BookFixture = BOOKS[0] ?? {
+  id: 'shan-yue-ji',
+  title: '山月记',
+  caption: '读了 86 页',
+  progress: 0.62,
+  hue: 'orange',
+  motif: 'overlapping_discs',
+};
+
+/** 五个可停留页签的渲染分派。 */
+function renderTab(
+  activeTab: BaizeTabSlotKey,
+  options: {
+    readonly selectedBook: BookFixture;
+    readonly clubUnread: boolean;
+    readonly threeKeyNav: boolean;
+    readonly bottomInset: number;
+    readonly bootValue: string;
+    readonly sqliteValue: string;
+    readonly onOpenBook: (book: BookFixture) => void;
+    readonly onBackToday: () => void;
+    readonly onToggleUnread: () => void;
+    readonly onToggleThreeKey: () => void;
+    readonly onOpenWelcome: () => void;
+  },
+): React.JSX.Element {
+  switch (activeTab) {
+    case 'today':
+      return <TodayTab onOpenBook={options.onOpenBook} />;
+    case 'library':
+      return <LibraryTab selectedBook={options.selectedBook} onSelectBook={options.onOpenBook} />;
+    case 'practice':
+      return <PracticeTab onBack={options.onBackToday} />;
+    case 'club':
+      return (
+        <ClubTab
+          clubUnread={options.clubUnread}
+          onToggleUnread={options.onToggleUnread}
+          threeKeyNav={options.threeKeyNav}
+          onToggleThreeKey={options.onToggleThreeKey}
+          onOpenWelcome={options.onOpenWelcome}
+          bottomInset={options.bottomInset}
+          bootValue={options.bootValue}
+          sqliteValue={options.sqliteValue}
+        />
+      );
+  }
+}
+
+export default function ShowcaseScreen(): React.JSX.Element {
   const insets = useSafeAreaInsets();
+  const [activeTab, setActiveTab] = useState<BaizeTabSlotKey>('today');
+  const [selectedBook, setSelectedBook] = useState<BookFixture>(FIRST_BOOK);
+  const [clubUnread, setClubUnread] = useState(true);
+  const [threeKeyNav, setThreeKeyNav] = useState(false);
+  const [clubWelcome, setClubWelcome] = useState(false);
+  const [createTipVisible, setCreateTipVisible] = useState(false);
   const [boot, setBoot] = useState<BootTiming | null>(null);
   const [sqlite, setSqlite] = useState<SqliteProbeResult | null>(null);
   const [sqliteRunning, setSqliteRunning] = useState(true);
@@ -91,281 +805,304 @@ export default function ProbeHomeScreen(): React.JSX.Element {
     setBoot((previous) => previous ?? lockBootTiming());
   }, []);
 
-  const bootValue = useMemo(() => {
-    if (boot === null) {
-      return '测量中…';
+  const bootValue = boot === null ? '测量中…' : `${round1(boot.elapsedMs)} ms`;
+  const sqliteValue = sqliteRunning
+    ? '探测中…'
+    : sqlite === null
+      ? '无结果'
+      : sqlite.ok
+        ? `WAL · ${round1(sqlite.roundTripMs)} ms`
+        : '未通过';
+
+  const bottomInset = threeKeyNav ? THREE_KEY_NAV_INSET : insets.bottom;
+  const tabBarVariant = activeTab === 'club' && clubWelcome ? 'dark' : 'light';
+
+  const handleOpenBook = useCallback((book: BookFixture) => {
+    setSelectedBook(book);
+    setActiveTab('library');
+  }, []);
+
+  const handleBackToday = useCallback(() => {
+    setActiveTab('today');
+    setClubWelcome(false);
+  }, []);
+
+  const handlePressCreate = useCallback(() => {
+    setCreateTipVisible((previous) => !previous);
+  }, []);
+
+  const handleSelectTab = useCallback((tab: BaizeTabSlotKey) => {
+    setActiveTab(tab);
+    if (tab !== 'club') {
+      setClubWelcome(false);
     }
-    return `${round1(boot.elapsedMs)} ms`;
-  }, [boot]);
+  }, []);
+
+  const handleToggleUnread = useCallback(() => {
+    setClubUnread((previous) => !previous);
+  }, []);
+
+  const handleToggleThreeKey = useCallback(() => {
+    setThreeKeyNav((previous) => !previous);
+  }, []);
+
+  const handleOpenWelcome = useCallback(() => {
+    setClubWelcome(true);
+  }, []);
+
+  const handleCloseWelcome = useCallback(() => {
+    setClubWelcome(false);
+  }, []);
+
+  const handleCloseTip = useCallback(() => {
+    setCreateTipVisible(false);
+  }, []);
+
+  const showClubWelcome = activeTab === 'club' && clubWelcome;
+  const tabContent = showClubWelcome ? (
+    <ClubWelcome onBack={handleBackToday} onLeave={handleCloseWelcome} />
+  ) : (
+    renderTab(activeTab, {
+      selectedBook,
+      clubUnread,
+      threeKeyNav,
+      bottomInset,
+      bootValue,
+      sqliteValue,
+      onOpenBook: handleOpenBook,
+      onBackToday: handleBackToday,
+      onToggleUnread: handleToggleUnread,
+      onToggleThreeKey: handleToggleThreeKey,
+      onOpenWelcome: handleOpenWelcome,
+    })
+  );
 
   return (
-    <View style={[styles.screen, { paddingTop: insets.top }]} onLayout={handleLayout}>
-      <ScrollView
-        style={styles.scroll}
-        contentContainerStyle={[styles.content, { paddingBottom: insets.bottom + 32 }]}
-      >
-        <View style={styles.feltHeader}>
-          <SerifText style={styles.brand}>Glint</SerifText>
-          <Text style={styles.tagline}>M0-4 Build Spike · 真机自检台</Text>
+    <View style={styles.root} onLayout={handleLayout}>
+      <View style={styles.content}>{tabContent}</View>
+      {createTipVisible ? (
+        <View style={styles.createTipWrap}>
+          <WashWell style={styles.createTip}>
+            <PenLine size={18} strokeWidth={1.8} color={colors.ink} />
+            <SansText variant="meta" style={styles.createTipText} numberOfLines={2}>
+              独立录入：不切换页签，就地展开一条提示。
+            </SansText>
+            <TextLink label="收起" onPress={handleCloseTip} />
+          </WashWell>
         </View>
-
-        <View style={styles.sheet}>
-          <Text style={styles.sheetEyebrow}>SELF CHECK</Text>
-          <SerifText style={styles.sheetTitle}>四件套自检</SerifText>
-
-          <View style={styles.readoutRow}>
-            <Text style={styles.readoutLabel}>JS 加载至首帧渲染耗时</Text>
-            <Text style={styles.readoutValue}>{bootValue}</Text>
-          </View>
-          <Text style={styles.readoutHint}>
-            含字体加载等待；口径为模块顶层 Date.now() → 本容器首次 onLayout。
-          </Text>
-
-          <View style={styles.hairline} />
-
-          <View style={styles.readoutRow}>
-            <Text style={styles.readoutLabel}>expo-sqlite · journal_mode</Text>
-            <Text
-              style={[
-                styles.readoutValue,
-                sqlite === null ? null : sqlite.ok ? styles.okText : styles.badText,
-              ]}
-            >
-              {sqliteRunning ? '探测中…' : (sqlite?.journalMode ?? 'unknown')}
-            </Text>
-          </View>
-          <Text style={styles.readoutHint}>
-            {sqliteRunning
-              ? '正在打开 glint_probe.db 并执行 WAL 写入 / 读回…'
-              : sqlite === null
-                ? '探针未返回结果。'
-                : sqlite.ok
-                  ? `中文读回通过 · ${round1(sqlite.roundTripMs)} ms · ${sqlite.readBackBody ?? ''}`
-                  : `失败：${sqlite.error ?? '未知原因'}`}
-          </Text>
-
-          <View style={styles.hairline} />
-
-          <Text style={styles.sectionLabel}>react-native-svg · 海报书封</Text>
-          <View style={styles.coverRow}>
-            {PROBE_COVERS.map((cover) => {
-              const Cover = cover.render;
-              return (
-                <View key={cover.key} style={styles.coverCell}>
-                  <Cover width={COVER_WIDTH} accessibilityLabel={`书封：${cover.label}`} />
-                  <Text style={styles.coverCaption}>
-                    {cover.label} · 1:1.41
-                  </Text>
-                </View>
-              );
-            })}
-            <View style={styles.coverNoteCell}>
-              <Text style={styles.coverNote}>
-                零渐变、零阴影、无内嵌文字；SVG 原生渲染链路可用性自检。
-              </Text>
-            </View>
-          </View>
-        </View>
-
-        <View style={styles.entryBlock}>
-          <SerifText style={styles.feltSectionTitle}>探针入口</SerifText>
-          {PROBE_ENTRIES.map((entry, index) => (
-            <Link key={entry.href} href={entry.href} asChild>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={`打开${entry.title}`}
-                style={({ pressed }) => [styles.entryCard, pressed ? styles.entryCardPressed : null]}
-              >
-                <View style={styles.entryTextBlock}>
-                  <Text style={styles.entryEyebrow}>{entry.eyebrow}</Text>
-                  <SerifText style={styles.entryTitle}>{entry.title}</SerifText>
-                  <Text style={styles.entryCaption}>{entry.caption}</Text>
-                </View>
-                <SerifText style={styles.entryIndex}>{`0${index + 1}`}</SerifText>
-              </Pressable>
-            </Link>
-          ))}
-        </View>
-
-        <Text style={styles.footnote}>
-          M0-4 只在云端 GitHub Actions 出包；本机不执行 prebuild / Gradle。
-        </Text>
-      </ScrollView>
+      ) : null}
+      <BaizeTabBar
+        activeTab={activeTab}
+        onSelectTab={handleSelectTab}
+        onPressCreate={handlePressCreate}
+        clubUnread={clubUnread}
+        variant={tabBarVariant}
+        bottomInsetOverride={threeKeyNav ? THREE_KEY_NAV_INSET : undefined}
+      />
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  screen: {
+  root: {
     flex: 1,
     backgroundColor: colors.baize,
   },
-  scroll: {
+  content: {
     flex: 1,
   },
-  content: {
-    paddingHorizontal: 16,
+  scrollBody: {
+    paddingBottom: 24,
   },
-  feltHeader: {
-    paddingHorizontal: 8,
-    paddingTop: 10,
-    paddingBottom: 18,
+  sectionGap: {
+    paddingTop: 14,
   },
-  brand: {
-    fontSize: 42,
-    lineHeight: 46,
-    color: colors.sheet,
+  sectionDivider: {
+    marginVertical: 20,
   },
-  tagline: {
-    fontSize: 14,
-    lineHeight: 20,
-    color: colors.onBaize2,
-    marginTop: 4,
+  rowGroup: {
+    paddingTop: 4,
   },
-  sheet: {
-    backgroundColor: colors.sheet,
-    borderTopLeftRadius: 28,
-    borderTopRightRadius: 28,
-    borderRadius: 18,
-    paddingHorizontal: 20,
-    paddingTop: 22,
-    paddingBottom: 20,
+  friendRow: {
+    flexDirection: 'row',
   },
-  sheetEyebrow: {
-    fontSize: 11,
-    letterSpacing: 1.1,
+  friendCell: {
+    flex: 1,
+    alignItems: 'center',
+  },
+  friendName: {
+    marginTop: 8,
+    color: colors.ink,
+  },
+  friendMeta: {
+    marginTop: 2,
     color: colors.ink3,
-    marginBottom: 6,
   },
-  sheetTitle: {
+  detailRow: {
+    flexDirection: 'row',
+    columnGap: 16,
+    paddingTop: 14,
+  },
+  detailBody: {
+    flex: 1,
+  },
+  detailTitle: {
+    color: colors.ink,
+  },
+  detailMeta: {
+    marginTop: 3,
+    color: colors.ink2,
+  },
+  detailIntro: {
+    marginTop: 10,
+    color: colors.ink2,
+  },
+  insetRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    columnGap: 14,
+    marginTop: 18,
+  },
+  insetNote: {
+    flex: 1,
+    color: colors.ink2,
+  },
+  actionStack: {
+    marginTop: 22,
+    rowGap: 10,
+  },
+  cardEyebrow: {
+    color: colors.ink3,
+  },
+  cardPrompt: {
+    marginTop: 8,
+    marginBottom: 16,
     fontSize: 28,
     lineHeight: 34,
     color: colors.ink,
-    marginBottom: 14,
   },
-  readoutRow: {
-    flexDirection: 'row',
-    alignItems: 'baseline',
-    justifyContent: 'space-between',
-    gap: 12,
+  cardDivider: {
+    marginHorizontal: -20,
   },
-  readoutLabel: {
-    flexShrink: 1,
-    fontSize: 14,
-    lineHeight: 20,
-    color: colors.ink2,
+  optionList: {
+    paddingTop: 6,
+    rowGap: 8,
   },
-  readoutValue: {
-    fontSize: 17,
-    lineHeight: 24,
-    color: colors.ink,
-    fontVariant: ['tabular-nums'],
-  },
-  okText: {
-    color: colors.leaf,
-  },
-  badText: {
-    color: colors.rust,
-  },
-  readoutHint: {
-    fontSize: 12.5,
-    lineHeight: 18,
-    color: colors.ink3,
-    marginTop: 4,
-  },
-  hairline: {
-    height: 1,
-    backgroundColor: colors.hairline,
-    marginVertical: 16,
-  },
-  sectionLabel: {
-    fontSize: 13,
-    lineHeight: 18,
-    color: colors.ink2,
-    marginBottom: 10,
-  },
-  coverRow: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    gap: 14,
-  },
-  coverCell: {
-    width: COVER_WIDTH,
-  },
-  coverCaption: {
-    fontSize: 11,
-    lineHeight: 15,
-    color: colors.ink3,
-    marginTop: 6,
-  },
-  coverNoteCell: {
-    flex: 1,
-    backgroundColor: colors.wash,
-    borderRadius: 10,
-    padding: 10,
-  },
-  coverNote: {
-    fontSize: 12,
-    lineHeight: 18,
-    color: colors.ink2,
-  },
-  entryBlock: {
-    marginTop: 18,
-    paddingHorizontal: 8,
-  },
-  feltSectionTitle: {
-    fontSize: 23,
-    lineHeight: 28,
-    color: colors.sheet,
-    marginBottom: 12,
-  },
-  entryCard: {
+  option: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    backgroundColor: colors.baizeChip,
-    borderWidth: 1,
-    borderColor: colors.baizeHairline,
-    borderRadius: 18,
-    paddingHorizontal: 16,
-    paddingVertical: 14,
-    marginBottom: 10,
-    minHeight: 72,
+    columnGap: 12,
+    minHeight: 54,
+    paddingHorizontal: 14,
+    borderRadius: radii.well,
+    borderWidth: 1.5,
+    borderColor: 'transparent',
   },
-  entryCardPressed: {
-    opacity: 0.85,
+  optionCorrect: {
+    backgroundColor: colors.correctOptionTint,
   },
-  entryTextBlock: {
+  optionWrong: {
+    borderColor: colors.warning,
+  },
+  optionLabel: {
     flex: 1,
-    paddingRight: 12,
+    fontSize: 15,
+    lineHeight: 21,
+    color: colors.ink2,
   },
-  entryEyebrow: {
-    fontSize: 10.5,
-    letterSpacing: 1.1,
-    color: colors.onBaize3,
+  optionLabelCorrect: {
+    color: colors.ink,
   },
-  entryTitle: {
-    fontSize: 19.5,
-    lineHeight: 25,
-    color: colors.sheet,
-    marginTop: 2,
+  optionLabelWrong: {
+    color: colors.warning,
   },
-  entryCaption: {
-    fontSize: 12.5,
-    lineHeight: 18,
-    color: colors.onBaize2,
-    marginTop: 2,
-  },
-  entryIndex: {
-    fontSize: 22,
-    lineHeight: 26,
-    color: colors.onBaize3,
-  },
-  footnote: {
-    fontSize: 11.5,
-    lineHeight: 17,
-    color: colors.onBaize3,
+  hintWell: {
     marginTop: 14,
-    paddingHorizontal: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+  },
+  hintText: {
+    color: colors.ink2,
+  },
+  feedback: {
+    marginTop: 14,
+    fontSize: 13.5,
+    lineHeight: 18,
+    fontWeight: '500',
+  },
+  feedbackCorrect: {
+    color: colors.done,
+  },
+  feedbackWrong: {
+    color: colors.warning,
+  },
+  probeRow: {
+    minHeight: 64,
+    flexDirection: 'row',
+    alignItems: 'center',
+    columnGap: 12,
+  },
+  probeBody: {
+    flex: 1,
+  },
+  probeTitle: {
+    color: colors.ink,
+  },
+  probeCaption: {
+    marginTop: 3,
+    color: colors.ink2,
+  },
+  probeEyebrow: {
+    color: colors.ink3,
+  },
+  pressed: {
+    opacity: 0.7,
+  },
+  trailingMeta: {
+    color: colors.ink3,
+  },
+  welcomeBody: {
+    flex: 1,
+    paddingHorizontal: 24,
+  },
+  welcomeEyebrow: {
+    color: colors.onBaize3,
+  },
+  welcomeLine: {
+    marginTop: 14,
+    color: colors.onBaize,
+  },
+  welcomeSubtitle: {
+    marginTop: 10,
+    color: colors.onBaize2,
+  },
+  welcomeCovers: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    columnGap: 18,
+  },
+  welcomeLink: {
+    marginTop: 14,
+    alignItems: 'center',
+  },
+  createTipWrap: {
+    paddingHorizontal: 16,
+    paddingBottom: 10,
+  },
+  createTip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    columnGap: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+  },
+  createTipText: {
+    flex: 1,
+    color: colors.ink2,
+  },
+  blank: {
+    flex: 1,
+    backgroundColor: colors.baize,
   },
 });

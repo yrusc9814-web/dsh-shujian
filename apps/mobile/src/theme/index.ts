@@ -21,6 +21,7 @@ export {
   typography,
   resolveResponsiveTypography,
   resolveShelfLayout,
+  insetCoverShadow,
 } from './tokens';
 
 export type {

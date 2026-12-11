@@ -59,6 +59,8 @@ export const colors = {
   ink2: '#5E6064',
   /** 三级墨：时间、计数、eyebrow、未选中 Tab。 */
   ink3: '#9A9CA1',
+  /** 书封外沿 0.5dp 细边（黑 10%，DESIGN.md Cover Tile）；只做书封轮廓，不做纸面描边。 */
+  coverEdge: 'rgba(0,0,0,0.10)',
 
   // ---- 双界面墨色：界面只拥有这两种有彩色 ----
   /** indigo：只用于文字链接与未读点，绝不做按钮 / chip / 条 / 图标的填充；台呢上不可用。 */
@@ -209,6 +211,26 @@ export const layout = {
   inputHeight: 50,
   /** 书封纵横比（1 : 1.41）。 */
   coverAspectRatio: 1.41,
+  /** Inset Cover 的纯白外边宽度（DESIGN.md §6「Laid on top」）。 */
+  insetRimWidth: 2.5,
+} as const;
+
+/**
+ * Inset Cover 唯一允许的投影（DESIGN.md §6「Laid on top」）。
+ *
+ * 纸与卡片永远零阴影；`rgba(0,0,0,0.22) 0 5 10` 只属于两处「物理压在别的东西上」的小物件：
+ * Inset Cover（本常量）与可选的 Floating Button。业务代码不得另写投影色值，
+ * 也不得把本常量用于 sheet / card / tab bar / 胶囊键。
+ *
+ * 同时给出 `elevation`，保证 Android（targetSdk 36）上投影真实可见；
+ * 10 与 shadowRadius 同值，避免两端明暗差异过大。
+ */
+export const insetCoverShadow = {
+  shadowColor: '#000000',
+  shadowOffset: { width: 0, height: 5 },
+  shadowOpacity: 0.22,
+  shadowRadius: 10,
+  elevation: 10,
 } as const;
 
 /**
