@@ -4,7 +4,8 @@
  * 行为约定：
  * - 常态是一张纸面紧凑卡：小书封 + 眉题 + 两行金句 + 出处，整卡可点；
  * - 点按时先 `measureInWindow` 记录卡片在屏幕上的真实矩形，再用全屏 Modal
- *   把同一张卡从源矩形弹簧形变到接近全屏的目标框，遮罩同步淡入到 0.88；
+ *   把同一张卡从源矩形弹簧形变到垂直居中的匀称阅读目标框（高 300~368，
+ *   360×800dp 上为 368），遮罩同步淡入到 0.94；
  * - 收起时反向形变回源矩形，弹簧结束（或被 150ms timing 收尾）后才卸载 Modal；
  * - 系统「移除动画」、展台「减弱动态」，或量到的源矩形无效时，不做几何位移，
  *   直接把四个共享值设为目标框，只做 150ms 透明度淡入淡出；
@@ -74,14 +75,16 @@ export interface SharedElementCardExpandProps {
 
 /** 目标框与屏幕左右缘的距离。 */
 const TARGET_SIDE_MARGIN = 16;
-/** 目标框与状态栏底部的距离。 */
+/** 目标框与状态栏底部的最小距离。 */
 const TARGET_TOP_GAP = 28;
 /** 目标框高度扣掉的上下留白合计。 */
 const TARGET_VERTICAL_RESERVE = 56;
-/** 目标框最小高度。 */
-const TARGET_MIN_HEIGHT = 360;
-/** 遮罩最终不透明度。 */
-const MASK_OPACITY = 0.88;
+/** 目标框最大高度：360×800dp 上是 368，展开后不再空出半个屏幕。 */
+const TARGET_MAX_HEIGHT = 368;
+/** 目标框最小高度：保证内部阅读区始终可用，正文过长时由既有 ScrollView 滚动。 */
+const TARGET_MIN_HEIGHT = 300;
+/** 遮罩最终不透明度：0.94 让背景底栏与标题彻底退隐。 */
+const MASK_OPACITY = 0.94;
 /** 展开 / 收起时遮罩淡变时长（ms）。 */
 const MASK_DURATION_MS = 220;
 /** 几何收起时长（ms）：干脆无回弹，保证 Modal 在 0.25 秒内卸载。 */
@@ -134,22 +137,26 @@ export function SharedElementCardExpand({
   const closingRef = useRef(false);
   const [visible, setVisible] = useState(false);
 
-  // 目标框：左右各留 16，顶部越过状态栏 28，底部留出安全区与 56dp 空隙。
-  const target = useMemo<SourceRect>(
-    () => ({
+  // 目标框：左右各留 16，高度钳在 300~368 并垂直居中——展开后是匀称阅读卡，
+  // 「收藏这句灵感」下方只留恰到好处的纸面呼吸留白，不再空出半个屏幕。
+  const target = useMemo<SourceRect>(() => {
+    const usableHeight = windowHeight - insets.top - insets.bottom - TARGET_VERTICAL_RESERVE;
+    const height = Math.max(
+      TARGET_MIN_HEIGHT,
+      Math.min(TARGET_MAX_HEIGHT, usableHeight),
+    );
+    return {
       x: TARGET_SIDE_MARGIN,
-      y: insets.top + TARGET_TOP_GAP,
+      y:
+        insets.top +
+        Math.max(
+          TARGET_TOP_GAP,
+          Math.round((windowHeight - insets.top - insets.bottom - height) / 2),
+        ),
       width: windowWidth - TARGET_SIDE_MARGIN * 2,
-      height: Math.max(
-        TARGET_MIN_HEIGHT,
-        windowHeight -
-          insets.top -
-          insets.bottom -
-          TARGET_VERTICAL_RESERVE,
-      ),
-    }),
-    [insets.bottom, insets.top, windowHeight, windowWidth],
-  );
+      height,
+    };
+  }, [insets.bottom, insets.top, windowHeight, windowWidth]);
 
   // 几何共享值：收起时回到源矩形，展开时补间到目标框。
   const top = useSharedValue(0);
@@ -565,7 +572,7 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   mask: {
-    backgroundColor: colors.baize,
+    backgroundColor: colors.baizeDeep,
   },
   expandedCard: {
     backgroundColor: colors.sheet,

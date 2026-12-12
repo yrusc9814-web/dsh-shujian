@@ -11,7 +11,8 @@
  *   否则外层纵向滚动会死锁；松手按速度投射整数下标并弹簧吸附；
  * - 轻点居中书封直接打开，轻点侧边书封先平滑居中；左右圆键逐册移动；
  * - 系统「移除动画」或展台「减弱动态」时关闭 perspective 与 rotateY，
- *   退化为平面横向位移加轻微透明度，吸附与居中改用 150ms 平稳过渡；
+ *   退化为平面横向位移，吸附与居中改用 150ms 平稳过渡；
+ * - 窗口内挂载的书封一律 100% 不透明（实体纸封，绝不透底）；
  * - 窗口约 220dp 总高（舞台约 153dp + 紧凑信息区 3 行），
  *   信息区控件紧凑居中（28dp 圆键 + 位置标签 + 详情入口）。
  *
@@ -261,8 +262,8 @@ const COVER_HEIGHT = COVER_WIDTH * 1.41;
 const STAGE_HEIGHT = COVER_HEIGHT + 12;
 /** 书封在舞台内的顶部偏移（垂直居中）。 */
 const STAGE_TOP = (STAGE_HEIGHT - COVER_HEIGHT) / 2;
-/** 相邻书封的横向步距（dp）。 */
-const CARD_GAP = 66;
+/** 相邻书封的横向步距（dp）：72 让右侧四字书名完整露出，不被中心书封压住。 */
+const CARD_GAP = 72;
 /** 透视距离：必须是 transform 数组第 0 项。 */
 const PERSPECTIVE = 900;
 /** 每偏离一册的 rotateY 角度。 */
@@ -273,8 +274,13 @@ const MAX_ROTATE_Y = 44;
 const SCALE_STEP = 0.06;
 /** 缩放下限。 */
 const MIN_SCALE = 0.8;
-/** 每偏离一册的透明度衰减。 */
-const OPACITY_STEP = 0.22;
+/**
+ * 每偏离一册的透明度衰减：恒为 0。
+ *
+ * 书封是实体纸封，窗口内一律 100% 不透明：半透明会让底色发白、
+ * 白字对比度跌破 WCAG 4.5:1，并与相邻书封互相透底。
+ */
+const OPACITY_STEP = 0;
 /** 层级基数。 */
 const BASE_Z_INDEX = 100;
 /** 每偏离一册的层级衰减。 */
@@ -321,7 +327,7 @@ const ShelfBookPoster = memo(function ShelfBookPoster({
     const opacity = Math.max(0, 1 - distance * OPACITY_STEP);
     const zIndex = Math.round(BASE_Z_INDEX - distance * Z_INDEX_STEP);
 
-    // 降级：关闭 perspective 与 rotateY，只留平面横向位移与轻微透明度。
+    // 降级：关闭 perspective 与 rotateY，只留平面横向位移（书封仍 100% 不透明）。
     if (reduceMotion) {
       return {
         transform: [{ translateX }],

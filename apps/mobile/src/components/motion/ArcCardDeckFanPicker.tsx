@@ -11,6 +11,9 @@
  *   改用 `REDUCED_MOTION_DURATION_MS` 的 `withTiming`，翻面退化为纯透明度交叉淡入；
  * - 卡组下方提供无障碍切卡控件（计数 + 左右张）；「翻面看解析」Chip 行可选
  *   （`showFlipChip`，默认隐藏）：宿主已有底部主按钮时不再重复放一枚；
+ * - 实体叠卡质感：整卡恒 100% 不透明（绝不透出台呢底色），侧卡的字面按
+ *   `distance` 淡出到 0（杜绝下层透字），并以暖米 `colors.wash` 色阶遮罩
+ *   形成叠纸层次；居中主卡纯白、字面清晰；
  * - 卡面高度 260dp，宽度 360dp 屏约 256（下限 244 / 上限 256）。
  *
  * 工艺红线：零 Skia、零模糊、零渐变、零图片、零 emoji 图标；纸卡零阴影
@@ -228,9 +231,23 @@ function FanCard({
         { rotateZ: `${reduceMotion ? 0 : offset * 6}deg` },
         { scale: 1 - Math.min(0.12, distance * 0.06) },
       ],
-      opacity: Math.max(0.25, 1 - distance * 0.3),
+      // 实体厚纸卡：整卡恒 100% 不透明，绝不透出台呢底色。
+      opacity: 1,
       zIndex: Math.round(30 - distance * 10),
     };
+  });
+
+  // 字面透明度：居中主卡 100% 清晰，`distance >= 0.72` 的侧卡完全隐去，
+  // 彻底杜绝下层卡文字透过叠卡外露；横向拖卡滑向中心时字面平滑浮现。
+  const faceContentFadeStyle = useAnimatedStyle(() => {
+    const distance = Math.abs(index - continuousIndex.value);
+    return { opacity: Math.max(0, 1 - distance * 1.4) };
+  });
+
+  // 叠纸色阶遮罩：居中主卡 0（纯白），第 2 / 3 层侧卡逐层加深暖米纸张色差。
+  const stackShadeStyle = useAnimatedStyle(() => {
+    const distance = Math.abs(index - continuousIndex.value);
+    return { opacity: Math.min(0.82, distance * 0.44) };
   });
 
   // 正面：只有居中主卡跟随翻面进度；侧卡恒为 0 度正面。
@@ -319,7 +336,10 @@ function FanCard({
             style={StyleSheet.absoluteFill}
           >
             <Animated.View style={[StyleSheet.absoluteFill, styles.faceClip, frontStyle]}>
-              <CardFront card={card} />
+              {/* 字面跟随 distance 淡隐：侧卡彻底不露字，滑向中心时平滑浮现 */}
+              <Animated.View style={[styles.faceInner, faceContentFadeStyle]}>
+                <CardFront card={card} />
+              </Animated.View>
             </Animated.View>
           </View>
           <View
@@ -327,9 +347,16 @@ function FanCard({
             style={StyleSheet.absoluteFill}
           >
             <Animated.View style={[StyleSheet.absoluteFill, styles.faceClip, backStyle]}>
-              <CardBack backHeadline={backHeadline} backBody={backBody} />
+              <Animated.View style={[styles.faceInner, faceContentFadeStyle]}>
+                <CardBack backHeadline={backHeadline} backBody={backBody} />
+              </Animated.View>
             </Animated.View>
           </View>
+          {/* 叠纸色阶遮罩：最上层、不接触摸，居中主卡为 0（纯白），侧卡呈暖米层次 */}
+          <Animated.View
+            pointerEvents="none"
+            style={[StyleSheet.absoluteFill, styles.stackShade, stackShadeStyle]}
+          />
         </View>
       </Pressable>
     </Animated.View>
@@ -678,6 +705,13 @@ const styles = StyleSheet.create({
     borderRadius: CARD_RADIUS,
     overflow: 'hidden',
     backgroundColor: colors.sheet,
+  },
+  faceInner: {
+    flex: 1,
+  },
+  stackShade: {
+    backgroundColor: colors.wash,
+    borderRadius: CARD_RADIUS,
   },
   faceContent: {
     flex: 1,

@@ -104,7 +104,7 @@ export function BookDetailContent({
         </View>
       }
     >
-      <FreeCard>
+      <FreeCard style={styles.heroCard}>
         <View style={styles.topRow}>
           <PosterCover
             bookId={book.bookId}
@@ -172,9 +172,14 @@ const styles = StyleSheet.create({
     color: colors.ink3,
   },
   cardDivider: {
-    marginVertical: 14,
+    marginVertical: 10,
+  },
+  /** 顶部书籍信息卡：收回 8dp 纵向留白，给首屏试读卡腾出空间。 */
+  heroCard: {
+    paddingVertical: 14,
   },
   readerCard: {
-    marginTop: 12,
+    marginTop: 10,
+    paddingVertical: 14,
   },
 });

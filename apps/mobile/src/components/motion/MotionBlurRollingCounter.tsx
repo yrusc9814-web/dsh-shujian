@@ -220,6 +220,20 @@ function DigitColumn({
 }
 
 /**
+ * 数字滚轮画布高度：留出上下各约 0.175 字号的呼吸位。
+ *
+ * 与单位底部补偿共用同一份几何，保证 Canvas 盒底边与数字真实基线关系稳定。
+ */
+function getCanvasHeight(fontSize: number): number {
+  return Math.ceil(fontSize * 1.35);
+}
+
+/** 数字真实基线：画布垂直中点下移 0.36 字号，与 RN 单位文本基线视觉一致。 */
+function getBaselineY(fontSize: number): number {
+  return getCanvasHeight(fontSize) / 2 + fontSize * 0.36;
+}
+
+/**
  * 数字滚轮画布：整个组件唯一的一个 `<Canvas>`。
  * 每列自持模糊强度，位数变化时由外层 key 重建。
  */
@@ -238,9 +252,9 @@ function RollingDigits({
   readonly digitXOffsets: readonly number[];
   readonly digitColor: string;
 }): ReactElement {
-  const canvasHeight = Math.ceil(fontSize * 1.35);
+  const canvasHeight = getCanvasHeight(fontSize);
   const lineStep = canvasHeight;
-  const baselineY = canvasHeight / 2 + fontSize * 0.36;
+  const baselineY = getBaselineY(fontSize);
   const canvasWidth = glyphWidth * digits.length;
 
   return (
@@ -337,6 +351,12 @@ export function MotionBlurRollingCounter({
     opacity: fallbackMode ? fade.value : 1,
   }));
 
+  // Skia 分支的单位底部补偿：Canvas 盒底边对齐会随字内部留白下沉单位，
+  // 按画布高与数字真实基线之差算出应回补的距离（fontSize = 28 时约 5dp）。
+  const canvasHeight = getCanvasHeight(fontSize);
+  const baselineY = getBaselineY(fontSize);
+  const unitBottomOffset = Math.max(0, Math.round(canvasHeight - baselineY - 3.5));
+
   return (
     <View
       style={[styles.host, style]}
@@ -350,18 +370,21 @@ export function MotionBlurRollingCounter({
               fontSize,
               lineHeight: Math.round(fontSize * 1.2),
               color: digitColor,
+              includeFontPadding: false,
             }}
           >
             {digitText}
           </SerifText>
           {unitLabel === undefined ? null : (
-            <SansText style={[styles.unitBase, { color: unitColor }]}>
+            <SansText
+              style={[styles.unitBase, { color: unitColor, includeFontPadding: false }]}
+            >
               {unitLabel}
             </SansText>
           )}
         </Animated.View>
       ) : font !== null ? (
-        <View style={styles.row}>
+        <View style={styles.skiaRow}>
           {/* 位数变化时 key 变化 → 整列重建为新位数，不做滚动、不越界 */}
           <RollingDigits
             key={digitText.length}
@@ -373,7 +396,16 @@ export function MotionBlurRollingCounter({
             digitColor={digitColor}
           />
           {unitLabel === undefined ? null : (
-            <SansText style={[styles.unitBase, { color: unitColor }]}>
+            <SansText
+              style={[
+                styles.unitBase,
+                {
+                  color: unitColor,
+                  includeFontPadding: false,
+                  marginBottom: unitBottomOffset,
+                },
+              ]}
+            >
               {unitLabel}
             </SansText>
           )}
@@ -390,6 +422,12 @@ const styles = StyleSheet.create({
   row: {
     flexDirection: 'row',
     alignItems: 'baseline',
+    columnGap: 6,
+  },
+  // Skia 分支：Canvas 没有文本基线，只能按盒底对齐；单位另用 marginBottom 回补。
+  skiaRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-end',
     columnGap: 6,
   },
   unitBase: {

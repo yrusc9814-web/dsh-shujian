@@ -508,7 +508,9 @@ const styles = StyleSheet.create({
   pillRow: {
     flexDirection: 'row',
     columnGap: 10,
-    marginBottom: 12,
+    // pillSlot 高 48 包 32 胶囊自带 8dp 底留白，下方 fontKey 也自带 8dp 顶留白，
+    // 收成 2 后视觉间距仍有舒适的 18dp。
+    marginBottom: 2,
   },
   pillSlot: {
     height: 48,
@@ -533,7 +535,8 @@ const styles = StyleSheet.create({
     opacity: 0.85,
   },
   fontRowSlot: {
-    marginBottom: 12,
+    // fontKey 自带 8dp 底留白，6 + 8 = 14dp，距阅读卡顶边视觉间距正好。
+    marginBottom: 6,
   },
   fontRow: {
     flexDirection: 'row',
@@ -609,21 +612,22 @@ const styles = StyleSheet.create({
     bottom: 0,
   },
   body: {
-    padding: 20,
+    paddingHorizontal: 18,
+    paddingVertical: 15,
   },
   chapterTitle: {
     fontSize: 20,
     lineHeight: 28,
-    marginTop: 10,
+    marginTop: 8,
   },
   excerpt: {
     fontSize: 15,
     lineHeight: 26,
-    marginTop: 12,
+    marginTop: 10,
   },
   hairline: {
     height: StyleSheet.hairlineWidth,
-    marginTop: 16,
-    marginBottom: 10,
+    marginTop: 12,
+    marginBottom: 8,
   },
 });

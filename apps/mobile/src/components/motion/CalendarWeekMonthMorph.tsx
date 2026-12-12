@@ -69,8 +69,14 @@ const MONTH_GRID_HEIGHT =
   CALENDAR_ROWS * DAY_CELL_HEIGHT + (CALENDAR_ROWS - 1) * ROW_GAP;
 /** 展开增量：264 - 48 = 216。 */
 const EXPAND_HEIGHT_DELTA = MONTH_GRID_HEIGHT - DAY_CELL_HEIGHT;
-/** 左右负外边距：抵消每格内层 2dp 留白，让 7 列在 360dp 屏上每列约 48dp。 */
-const GRID_SIDE_BLEED = -8;
+/**
+ * 左右负外边距：恒为 0。
+ *
+ * 这里是 `ScrollView` 的内容区，任何负外边距都会被父级滚动视口硬裁，
+ * 导致周一列左圆角与周日列右圆角被切平、列宽缩窄。7 列严格排在
+ * `FolioSheet` 内容宽（320dp）内部，每列约 45.7dp。
+ */
+const GRID_SIDE_BLEED = 0;
 /** 非当前行淡入时的上移距离（dp）。 */
 const ROW_FADE_OFFSET = 10;
 /** 星期表头，从周一排到周日。 */
@@ -365,7 +371,10 @@ const styles = StyleSheet.create({
   cellFill: {
     alignSelf: 'stretch',
     height: 44,
-    margin: 2,
+    // 水平 1.5dp、垂直 2dp：45.7dp 槽位内色块宽约 42.7dp、高 44dp，列间留白 3dp，
+    // 7 列全部拥有完整圆润的 radii.well 四角（外层 Pressable 仍保持 48 高）。
+    marginHorizontal: 1.5,
+    marginVertical: 2,
     borderRadius: radii.well,
     alignItems: 'center',
     justifyContent: 'center',

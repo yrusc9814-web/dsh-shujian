@@ -28,6 +28,9 @@ export function FigureTrio({ items }: FigureTrioProps): ReactElement {
   const { width } = useWindowDimensions();
   const feltFigure = resolveResponsiveTypography(width).feltFigure;
   const unitFontSize = Math.round(feltFigure.fontSize * 0.48);
+  // 单位用自身自然行高，不再继承大数字的 lineHeight：否则 Android 会在
+  // 33dp 的行高盒内垂直居中 14dp 字形，把单位顶到偏上、与大数字错基线。
+  const unitLineHeight = Math.round(unitFontSize * 1.25);
   const shown = items.slice(0, 3);
   return (
     <View style={{ paddingHorizontal: 24 }}>
@@ -47,13 +50,14 @@ export function FigureTrio({ items }: FigureTrioProps): ReactElement {
               />
             )}
             <View style={{ flex: 1, paddingLeft: index === 0 ? 0 : 14 }}>
-              <View style={{ flexDirection: 'row', alignItems: 'flex-end' }}>
+              <View style={{ flexDirection: 'row', alignItems: 'baseline' }}>
                 <SerifText
                   numberOfLines={1}
                   style={{
                     fontSize: feltFigure.fontSize,
                     lineHeight: feltFigure.lineHeight,
                     color: colors.onBaize,
+                    includeFontPadding: false,
                   }}
                 >
                   {item.value}
@@ -63,8 +67,9 @@ export function FigureTrio({ items }: FigureTrioProps): ReactElement {
                     style={{
                       marginLeft: 3,
                       fontSize: unitFontSize,
-                      lineHeight: feltFigure.lineHeight,
+                      lineHeight: unitLineHeight,
                       color: colors.onBaize2,
+                      includeFontPadding: false,
                     }}
                   >
                     {item.unit}
