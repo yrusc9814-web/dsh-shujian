@@ -245,9 +245,11 @@ function FanCard({
   });
 
   // 叠纸色阶遮罩：居中主卡 0（纯白），第 2 / 3 层侧卡逐层加深暖米纸张色差。
+  // 必须显式给 zIndex 3：正反面面层分别持有 zIndex 2 / 1，无 zIndex 的遮罩会被它们
+  // 整层盖住，只在圆角抗锯齿缝隙透出细边（实测侧卡内部仍是纯白 #FFFFFF）。
   const stackShadeStyle = useAnimatedStyle(() => {
     const distance = Math.abs(index - continuousIndex.value);
-    return { opacity: Math.min(0.82, distance * 0.44) };
+    return { opacity: Math.min(0.82, distance * 0.44), zIndex: 3 };
   });
 
   // 正面：只有居中主卡跟随翻面进度；侧卡恒为 0 度正面。
