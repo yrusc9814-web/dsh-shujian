@@ -9,12 +9,18 @@ on:
         required: true
         default: release
         options: [release, probe_dryrun]
+      target_abi:
+        description: 'arm64-v8a = 手机真机正式包（默认）; x86_64 = 本地 PC 模拟器自动化测试包'
+        type: choice
+        required: false
+        default: arm64-v8a
+        options: [arm64-v8a, x86_64]
 
 permissions:
   contents: read
 
 concurrency:
-  group: build-android-${{ github.ref }}-${{ inputs.signing_mode }}
+  group: build-android-${{ github.ref }}-${{ inputs.signing_mode }}-${{ inputs.target_abi || 'arm64-v8a' }}
   cancel-in-progress: false
 
 jobs:
@@ -230,17 +236,22 @@ jobs:
           rm -rf android
           npx expo prebuild --platform android --clean
 
-      - name: Lock ABI to arm64-v8a and tune Gradle memory
+      - name: Lock target ABI and tune Gradle memory
         shell: bash
         run: |
           set -euo pipefail
+          TARGET_ABI="${{ inputs.target_abi || 'arm64-v8a' }}"
+          case "$TARGET_ABI" in
+            arm64-v8a|x86_64) ;;
+            *) echo "::error::Unsupported ABI: $TARGET_ABI"; exit 1 ;;
+          esac
           PROPS=apps/mobile/android/gradle.properties
           # Drop every existing reactNativeArchitectures= line, then write ours.
           grep -v '^reactNativeArchitectures=' "$PROPS" > "$PROPS.tmp" || true
           mv "$PROPS.tmp" "$PROPS"
-          echo 'reactNativeArchitectures=arm64-v8a' >> "$PROPS"
-          grep -qx 'reactNativeArchitectures=arm64-v8a' "$PROPS" \
-            || { echo "::error::Failed to lock reactNativeArchitectures=arm64-v8a."; exit 1; }
+          echo "reactNativeArchitectures=${TARGET_ABI}" >> "$PROPS"
+          grep -qx "reactNativeArchitectures=${TARGET_ABI}" "$PROPS" \
+            || { echo "::error::Failed to lock reactNativeArchitectures=${TARGET_ABI}."; exit 1; }
           # Bump Gradle heap to avoid OOM on release builds (keep other props intact).
           sed -i 's/^org.gradle.jvmargs=.*/org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1024m/' "$PROPS"
           grep -qx 'org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1024m' "$PROPS" \
@@ -248,7 +259,7 @@ jobs:
           # Legacy packaging must stay off; fail loudly if the prop was lost.
           grep -qx 'expo.useLegacyPackaging=false' "$PROPS" \
             || { echo "::error::expo.useLegacyPackaging=false missing after edit."; exit 1; }
-          echo "gradle.properties updated (arm64-v8a only, 4g heap)."
+          echo "gradle.properties updated (${TARGET_ABI} only, 4g heap)."
 
       - name: Inject release signing and print measured SDK versions
         shell: bash
@@ -326,13 +337,13 @@ jobs:
             || { echo "::error::mipmap-anydpi-v26/ic_launcher_round.xml missing."; exit 1; }
           echo "CNG icon verification passed ($MIPMAP_COUNT mipmap dirs, anydpi-v26 adaptive icons present)."
 
-      - name: Assemble release APK (arm64-v8a)
+      - name: Assemble release APK
         working-directory: apps/mobile/android
         shell: bash
         run: |
           set -euo pipefail
           START=$(date +%s)
-          ./gradlew assembleRelease --no-daemon -PreactNativeArchitectures=arm64-v8a
+          ./gradlew assembleRelease --no-daemon -PreactNativeArchitectures="${{ inputs.target_abi || 'arm64-v8a' }}"
           END=$(date +%s)
           BUILD_SECONDS=$((END - START))
           echo "BUILD_SECONDS=$BUILD_SECONDS"
@@ -437,7 +448,7 @@ jobs:
       - name: Upload APK artifact
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: ${{ inputs.signing_mode == 'release' && 'glint-release-arm64-v8a' || 'glint-probe-dryrun-DO-NOT-INSTALL-arm64' }}
+          name: ${{ inputs.signing_mode == 'release' && format('glint-release-{0}', inputs.target_abi || 'arm64-v8a') || format('glint-probe-dryrun-DO-NOT-INSTALL-{0}', inputs.target_abi || 'arm64-v8a') }}
           path: apps/mobile/android/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
           retention-days: 7
