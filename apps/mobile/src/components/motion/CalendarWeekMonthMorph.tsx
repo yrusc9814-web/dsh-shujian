@@ -85,6 +85,8 @@ const WEEKDAY_LABELS: readonly string[] = ['一', '二', '三', '四', '五', '�
 const DEFAULT_CHECKED_DAYS: readonly number[] = [1, 2, 3, 4, 5, 8, 9, 10, 11];
 /** 板外热区：32dp 的 Chip 视觉高度补到 48。 */
 const HIT_SLOP_8 = { top: 8, bottom: 8, left: 8, right: 8 } as const;
+/** 日期格水平热区补足：45.7dp 槽位 + 左右各 1.5dp ≈ 48.7dp，高度已 48dp。 */
+const HIT_SLOP_CELL = { top: 0, bottom: 0, left: 1.5, right: 1.5 } as const;
 
 /** CalendarRow 的 props：共享值、是否今天所在行、是否降级与是否可交互。 */
 interface CalendarRowProps {
@@ -289,6 +291,9 @@ export function CalendarWeekMonthMorph({
                       accessibilityRole="checkbox"
                       accessibilityState={{ checked }}
                       accessibilityLabel={`${monthLabel}${day}日`}
+                      // 7 列排在 320dp 内容宽内，单格实际宽约 45.7dp；水平各补 1.5dp
+                      // hitSlop 后命中区约 48.7dp，高度 48dp 不变，满足 >= 48×48dp 铁律。
+                      hitSlop={HIT_SLOP_CELL}
                       style={({ pressed }) => [
                         styles.cell,
                         pressed ? styles.pressed : null,
@@ -298,7 +303,6 @@ export function CalendarWeekMonthMorph({
                         style={[
                           styles.cellFill,
                           checked ? styles.cellFillDone : styles.cellFillWash,
-                          isToday ? styles.todayRing : null,
                         ]}
                       >
                         <SerifText
@@ -309,6 +313,9 @@ export function CalendarWeekMonthMorph({
                         >
                           {day}
                         </SerifText>
+                        {/* 今日细环单独一层：与色块同圆角同心，避免 border 与
+                            圆角曲线不贴合而在四角露出白色缺口。 */}
+                        {isToday ? <View pointerEvents="none" style={styles.todayRing} /> : null}
                       </View>
                     </Pressable>
                   );
@@ -385,10 +392,16 @@ const styles = StyleSheet.create({
   cellFillWash: {
     backgroundColor: colors.wash,
   },
-  // 今日细环：全组件唯一允许的描边。
+  // 今日细环：全组件唯一允许的描边。绝对定位铺满色块、同圆角，环形与色块同心。
   todayRing: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
     borderWidth: 1.5,
     borderColor: colors.ink,
+    borderRadius: radii.well,
   },
   cellNumber: {
     fontSize: 15,
