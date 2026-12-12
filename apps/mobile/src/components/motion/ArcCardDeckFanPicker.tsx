@@ -9,7 +9,9 @@
  *   完全不使用 `backfaceVisibility`）；
  * - 系统「移除动画」或展台「减弱动态」时：扇面 rotateZ 归零、吸附与翻面
  *   改用 `REDUCED_MOTION_DURATION_MS` 的 `withTiming`，翻面退化为纯透明度交叉淡入；
- * - 卡组下方提供无障碍切卡控件（计数 + 左右张）与「翻面看解析」Chip。
+ * - 卡组下方提供无障碍切卡控件（计数 + 左右张）；「翻面看解析」Chip 行可选
+ *   （`showFlipChip`，默认隐藏）：宿主已有底部主按钮时不再重复放一枚；
+ * - 卡面高度 260dp，宽度 360dp 屏约 256（下限 244 / 上限 256）。
  *
  * 工艺红线：零 Skia、零模糊、零渐变、零图片、零 emoji 图标；纸卡零阴影
  * （全文件不出现 elevation / shadow* 属性）；颜色只取 `../../theme`；
@@ -71,6 +73,11 @@ export interface ArcCardDeckFanPickerProps {
   readonly onFlipChange?: (flipped: boolean) => void;
   /** 宿主底面：台呢用 felt（默认），纸面用 paper。 */
   readonly surface?: 'paper' | 'felt';
+  /**
+   * 是否显示「翻面看解析」Chip 行，默认 false：
+   * 宿主已有底部主按钮时隐藏重复的翻面入口。
+   */
+  readonly showFlipChip?: boolean;
   readonly style?: StyleProp<ViewStyle>;
 }
 
@@ -149,19 +156,24 @@ export const DEFAULT_KNOWLEDGE_DECK: readonly KnowledgeDeckCard[] = [
 ];
 
 /** 卡面固定高度（正反面同高，固定值最稳）。 */
-const CARD_HEIGHT = 300;
+const CARD_HEIGHT = 260;
 /** 卡面圆角：22dp（允许直接写数字，不新增主题 token）。 */
 const CARD_RADIUS = 22;
 /** 主卡宽度夹取下限。 */
-const CARD_WIDTH_MIN = 256;
+const CARD_WIDTH_MIN = 244;
 /** 主卡宽度夹取上限。 */
-const CARD_WIDTH_MAX = 268;
+const CARD_WIDTH_MAX = 256;
 /** 拖拽步距：横向拖 52dp 换一张。 */
 const CARD_STEP = 52;
 /** 扇形横向位移：每偏一张 26dp。 */
 const FAN_X_STEP = 26;
-/** 扇形最大下沉量（offset 2 时 2 * 8 + 4 * 2 = 24）。 */
-const FAN_SINK_MAX = 24;
+/**
+ * 扇形卡的下沉余量上限：最远卡（offset 2）纵向下沉 `2 * 8 + 2 * 2 * 2 = 24dp`。
+ *
+ * 舞台高度按 `CARD_HEIGHT + FAN_SINK_MAX + 4` 计算，24dp 下沉 + 4dp 底部呼吸
+ * 恰好完整容纳最远一张侧卡，卡面不被舞台裁切。
+ */
+const FAN_SINK_MAX = 20;
 /** 渲染窗口：只渲染与居中卡相距不超过 2 张的卡。 */
 const FAN_WINDOW = 2;
 /** 弹簧吸附配置（切卡与翻面共用）。 */
@@ -342,7 +354,7 @@ function CardFront({ card }: { readonly card: KnowledgeDeckCard }): ReactElement
           <SerifText variant="name" numberOfLines={2} style={styles.faceTitle}>
             {card.title}
           </SerifText>
-          <SansText variant="body" numberOfLines={5} style={styles.faceBody}>
+          <SansText variant="body" numberOfLines={4} style={styles.faceBody}>
             {card.body}
           </SansText>
         </View>
@@ -381,7 +393,7 @@ function CardBack({
         {backHeadline}
       </SerifText>
       <Hairline style={styles.faceHairline} />
-      <SansText variant="body" numberOfLines={6} style={styles.faceBody}>
+      <SansText variant="body" numberOfLines={5} style={styles.faceBody}>
         {backBody}
       </SansText>
       <View style={styles.faceFooter}>
@@ -409,6 +421,7 @@ export const ArcCardDeckFanPicker = forwardRef<
     onCardChange,
     onFlipChange,
     surface = 'felt',
+    showFlipChip = false,
     style,
   }: ArcCardDeckFanPickerProps,
   ref,
@@ -442,7 +455,7 @@ export const ArcCardDeckFanPicker = forwardRef<
     },
   );
 
-  /** 主卡宽度：360dp 屏取 268，窄屏下限 256。 */
+  /** 主卡宽度：360dp 屏约 256，窄屏下限 244。 */
   const cardWidth = Math.max(
     CARD_WIDTH_MIN,
     Math.min(CARD_WIDTH_MAX, Math.min(280, windowWidth - 92)),
@@ -598,6 +611,8 @@ export const ArcCardDeckFanPicker = forwardRef<
       <View style={styles.controlsRow}>
         <RoundKey
           icon={ChevronLeft}
+          size={32}
+          compactLayout
           onPress={goPrev}
           accessibilityLabel="上一张知识卡"
           surface={surface}
@@ -612,16 +627,20 @@ export const ArcCardDeckFanPicker = forwardRef<
         </View>
         <RoundKey
           icon={ChevronRight}
+          size={32}
+          compactLayout
           onPress={goNext}
           accessibilityLabel="下一张知识卡"
           surface={surface}
         />
       </View>
 
-      <View style={styles.flipRow}>
-        {/* Chip 传 onPress 时自带 hitSlop 7，34dp 视觉高度补足 48dp 热区。 */}
-        <Chip label={flipped ? '翻回正面' : '翻面看解析'} onPress={toggleFlip} surface={surface} />
-      </View>
+      {showFlipChip ? (
+        <View style={styles.flipRow}>
+          {/* Chip 传 onPress 时自带 hitSlop 7，34dp 视觉高度补足 48dp 热区。 */}
+          <Chip label={flipped ? '翻回正面' : '翻面看解析'} onPress={toggleFlip} surface={surface} />
+        </View>
+      ) : null}
     </View>
   );
 });
@@ -662,39 +681,41 @@ const styles = StyleSheet.create({
   },
   faceContent: {
     flex: 1,
-    paddingTop: 24,
-    paddingBottom: 20,
-    paddingHorizontal: 22,
+    paddingTop: 18,
+    paddingBottom: 16,
+    paddingHorizontal: 18,
   },
   faceEyebrow: {
     color: colors.ink3,
   },
   faceQuote: {
     color: colors.ink,
-    marginTop: 18,
+    marginTop: 12,
   },
   faceTitle: {
     color: colors.ink,
-    marginTop: 16,
+    marginTop: 10,
   },
   faceBody: {
     color: colors.ink2,
-    marginTop: 10,
+    marginTop: 8,
+    fontSize: 13,
+    lineHeight: 19,
   },
   faceFooter: {
     marginTop: 'auto',
   },
   faceHairline: {
-    marginBottom: 10,
+    marginBottom: 8,
   },
   faceSource: {
     color: colors.ink3,
     textAlign: 'right',
   },
   faceTagWell: {
-    marginTop: 12,
-    paddingVertical: 8,
-    paddingHorizontal: 12,
+    marginTop: 8,
+    paddingVertical: 5,
+    paddingHorizontal: 10,
   },
   faceTagText: {
     color: colors.ink2,
@@ -704,7 +725,7 @@ const styles = StyleSheet.create({
     textAlign: 'center',
   },
   controlsRow: {
-    marginTop: 16,
+    marginTop: 10,
     paddingHorizontal: 20,
     alignItems: 'center',
     flexDirection: 'row',

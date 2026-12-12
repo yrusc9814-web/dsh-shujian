@@ -1,7 +1,7 @@
 /**
  * 行组件：StateRow（别名 ItemRow）——列表中的单行条目。
  *
- * 行高 58 起步已满足 48dp 热区；底部通栏 hairline 横跨整行（含 leading 下方）；
+ * 行高 52 起步，仍满足 48dp 触控热区；底部通栏 hairline 横跨整行（含 leading 下方）；
  * done 态只降色、严禁删除线；不允许右侧 chevron 箭头。
  */
 import type { ReactElement, ReactNode } from 'react';
@@ -13,7 +13,7 @@ import { SansText, SerifText } from '../../theme';
 
 import { Hairline } from './Surfaces';
 
-/** StateRow 的 props：leading 容器宽 46 居中，可放 DateTile / GlyphTile / CheckRing / Portrait。 */
+/** StateRow 的 props：leading 容器默认宽 46 居中，可放 DateTile / GlyphTile / CheckRing / Portrait。 */
 export interface StateRowProps {
   readonly title: string;
   readonly meta?: string;
@@ -23,9 +23,11 @@ export interface StateRowProps {
   readonly onPress?: () => void;
   readonly showDivider?: boolean;
   readonly style?: StyleProp<ViewStyle>;
+  /** 左侧 leading 槽宽，默认 46；CheckRing 行传 28 收紧留白。 */
+  readonly leadingWidth?: number;
 }
 
-/** 列表单行：46 宽 leading 槽 + 衬线标题（可带 meta）+ 可选 trailing + 通栏 hairline。 */
+/** 列表单行：leading 槽（默认 46 宽）+ 衬线标题（可带 meta）+ 可选 trailing + 通栏 hairline。 */
 export function StateRow({
   title,
   meta,
@@ -35,16 +37,17 @@ export function StateRow({
   onPress,
   showDivider = true,
   style,
+  leadingWidth = 46,
 }: StateRowProps): ReactElement {
   const rowStyle: ViewStyle = {
-    minHeight: 58,
+    minHeight: 52,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 14,
+    gap: 12,
   };
   const inner = (
     <>
-      <View style={{ width: 46, alignItems: 'center' }}>
+      <View style={{ width: leadingWidth, alignItems: 'center' }}>
         {leading === undefined ? null : leading}
       </View>
       <View style={{ flex: 1 }}>

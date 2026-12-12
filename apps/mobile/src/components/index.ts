@@ -67,6 +67,9 @@ export type {
 export { PosterCover, InsetCover } from './PosterCover';
 export type { PosterCoverProps, InsetCoverProps } from './PosterCover';
 
+export { BookDetailContent } from './BookDetailContent';
+export type { BookDetailContentProps, BookDetailItem } from './BookDetailContent';
+
 export { ShelfItem } from './ShelfItem';
 export type { ShelfItemProps } from './ShelfItem';
 
@@ -95,6 +98,7 @@ export {
   READER_FONT_SIZE_DEFAULT,
   READER_FONT_SIZE_MAX,
   READER_FONT_SIZE_MIN,
+  preloadSkiaSerifTypeface,
 } from './motion';
 export type {
   ReducedMotionOverrideProviderProps,

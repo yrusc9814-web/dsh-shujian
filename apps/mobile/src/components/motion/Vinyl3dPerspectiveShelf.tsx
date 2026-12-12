@@ -6,12 +6,14 @@
  *   每张挂载书封按 `offset = index - scrollIndex` 算透视位姿：
  *   `perspective: 900` 恒为 transform 第 0 项，随后 translateX、rotateY（钳在正负 44 度）、scale；
  * - 严格窗口化：只在跨整数边界时 `runOnJS` 一次把居中下标同步到 JS，
- *   React 树里只挂载与居中下标相距不超过 3 的书封（同屏最多 7 张 SVG 封面）；
+ *   React 树里只挂载与居中下标相距不超过 2 的书封（同屏最多 5 张 SVG 封面）；
  * - 横向拖动按铁律配置 `activeOffsetX([-12, 12])` 与 `failOffsetY([-18, 18])`，
  *   否则外层纵向滚动会死锁；松手按速度投射整数下标并弹簧吸附；
  * - 轻点居中书封直接打开，轻点侧边书封先平滑居中；左右圆键逐册移动；
  * - 系统「移除动画」或展台「减弱动态」时关闭 perspective 与 rotateY，
- *   退化为平面横向位移加轻微透明度，吸附与居中改用 150ms 平稳过渡。
+ *   退化为平面横向位移加轻微透明度，吸附与居中改用 150ms 平稳过渡；
+ * - 窗口约 220dp 总高（舞台约 153dp + 紧凑信息区 3 行），
+ *   信息区控件紧凑居中（28dp 圆键 + 位置标签 + 详情入口）。
  *
  * 工艺红线：不引第三方绘图库、不做模糊、不做渐变、不用图片、不用表情符号图标；
  * 全文件不出现任何投影类样式属性；颜色只取 `../../theme`；中文文案只用常见规范汉字。
@@ -251,16 +253,16 @@ export interface Vinyl3dPerspectiveShelfProps {
   readonly style?: StyleProp<ViewStyle>;
 }
 
-/** 书封宽度（dp）；高度按 1 : 1.41 推导，约 164。 */
-const COVER_WIDTH = 116;
+/** 书封宽度（dp）；高度按 1 : 1.41 推导，约 141。 */
+const COVER_WIDTH = 100;
 /** 书封高度（dp）。 */
 const COVER_HEIGHT = COVER_WIDTH * 1.41;
-/** 舞台高度：书封高度加上下各 8 的呼吸位，约 172。 */
-const STAGE_HEIGHT = COVER_HEIGHT + 16;
+/** 舞台高度：书封高度加上下各 6 的呼吸位，约 153。 */
+const STAGE_HEIGHT = COVER_HEIGHT + 12;
 /** 书封在舞台内的顶部偏移（垂直居中）。 */
 const STAGE_TOP = (STAGE_HEIGHT - COVER_HEIGHT) / 2;
 /** 相邻书封的横向步距（dp）。 */
-const CARD_GAP = 78;
+const CARD_GAP = 66;
 /** 透视距离：必须是 transform 数组第 0 项。 */
 const PERSPECTIVE = 900;
 /** 每偏离一册的 rotateY 角度。 */
@@ -277,8 +279,8 @@ const OPACITY_STEP = 0.22;
 const BASE_Z_INDEX = 100;
 /** 每偏离一册的层级衰减。 */
 const Z_INDEX_STEP = 15;
-/** 渲染窗口半径：只挂载与居中下标相距不超过 3 的书封。 */
-const WINDOW_RADIUS = 3;
+/** 渲染窗口半径：只挂载与居中下标相距不超过 2 的书封（同屏最多 5 张 SVG 封面）。 */
+const WINDOW_RADIUS = 2;
 /** 弹簧吸附配置。 */
 const SPRING_CONFIG = { damping: 18, stiffness: 170 } as const;
 /** 松手速度投射系数（秒）。 */
@@ -553,16 +555,14 @@ export function Vinyl3dPerspectiveShelf({
         <SerifText variant="name" numberOfLines={1} style={{ color: titleColor }}>
           {focusedBook?.title ?? ''}
         </SerifText>
-        <SansText variant="meta" numberOfLines={1} style={{ color: metaColor }}>
+        <SansText variant="caption" numberOfLines={1} style={{ color: metaColor }}>
           {`${focusedBook?.author ?? ''} · 读了 ${percent}%`}
-        </SansText>
-        <SansText variant="caption" numberOfLines={1} style={{ color: captionColor }}>
-          {focusedBook?.intro ?? ''}
         </SansText>
         <View style={styles.controlsRow}>
           <RoundKey
             icon={ChevronLeft}
-            size={36}
+            size={28}
+            compactLayout
             onPress={goPrev}
             accessibilityLabel="上一册"
             surface={surface}
@@ -573,18 +573,19 @@ export function Vinyl3dPerspectiveShelf({
             </SansText>
             <Pressable
               onPress={handleOpenBook}
-              hitSlop={{ top: 10, bottom: 10, left: 8, right: 8 }}
+              hitSlop={{ top: 16, bottom: 16, left: 8, right: 8 }}
               accessibilityRole="button"
               accessibilityLabel="翻看这本书"
             >
               <SansText variant="link" style={{ color: felt ? colors.onBaize2 : colors.link }}>
-                翻看
+                详情
               </SansText>
             </Pressable>
           </View>
           <RoundKey
             icon={ChevronRight}
-            size={36}
+            size={28}
+            compactLayout
             onPress={goNext}
             accessibilityLabel="下一册"
             surface={surface}
@@ -623,15 +624,13 @@ const styles = StyleSheet.create({
   controlsRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    alignSelf: 'stretch',
+    justifyContent: 'center',
+    columnGap: spacing.s12,
     marginTop: spacing.s6,
   },
   controlsMeta: {
-    flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
     columnGap: spacing.s8,
   },
 });

@@ -41,7 +41,7 @@ export function FigureTrio({ items }: FigureTrioProps): ReactElement {
               <View
                 style={{
                   width: 1,
-                  height: 54,
+                  height: 44,
                   backgroundColor: colors.baizeHairline,
                 }}
               />

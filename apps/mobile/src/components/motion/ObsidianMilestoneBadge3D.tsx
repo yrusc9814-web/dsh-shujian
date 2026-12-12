@@ -58,7 +58,7 @@ import {
 
 /** ObsidianMilestoneBadge3D 的 props。 */
 export interface ObsidianMilestoneBadge3DProps {
-  /** 徽章边长（dp），默认 168。 */
+  /** 徽章边长（dp），默认 116。 */
   readonly size?: number;
   /** 标题（衬线，外部渲染），默认「白泽共读 · 十二日连读」。 */
   readonly title?: string;
@@ -66,6 +66,11 @@ export interface ObsidianMilestoneBadge3DProps {
   readonly subtitle?: string;
   /** 宿主底面：纸面用 paper（默认），台呢用 felt。 */
   readonly surface?: 'paper' | 'felt';
+  /**
+   * 页签可见性门控，默认 true。隐藏时卸下手势与 Canvas，
+   * 只渲染 size×size 轻量占位，隐藏页签持有 0 个 Skia surface。
+   */
+  readonly active?: boolean;
   readonly style?: StyleProp<ViewStyle>;
 }
 
@@ -86,7 +91,7 @@ const PAN_FAIL_OFFSET_Y = 18;
 const TILT_SPRING = { damping: 16, stiffness: 140 } as const;
 /** 八边形起始角（弧度）：22.5°，平边朝正上，形成宝石切面环带。 */
 const OCTAGON_START_RAD = Math.PI / 8;
-/** 徽章外围触控区：徽章本体 168 已大于 48，无需 hitSlop。 */
+/** 徽章外围触控区：徽章本体 116 已大于 48，无需 hitSlop。 */
 const BADGE_MIN_TOUCH_TARGET = 48;
 
 /**
@@ -256,10 +261,11 @@ function buildBadgeGeometry(size: number) {
  * 深森绿烫金 3D 里程碑结算徽章：八边形宝石折面 + 烫金纹章 + 高光扫掠与轻视差。
  */
 export function ObsidianMilestoneBadge3D({
-  size = 168,
+  size = 116,
   title = '白泽共读 · 十二日连读',
   subtitle = '十二月一日至十二月十二日 · 每日共读',
   surface = 'paper',
+  active = true,
   style,
 }: ObsidianMilestoneBadge3DProps): ReactElement {
   const reduceMotion = useEffectiveReducedMotion();
@@ -286,6 +292,19 @@ export function ObsidianMilestoneBadge3D({
     tiltY.value = 0;
     sweep.value = 1;
   }, [reduceMotion, reducedMotionSV, sweep, tiltX, tiltY]);
+
+  // 页签隐藏时收住全部在途动效：tilt 归零（sweep 不必归零），避免
+  // 隐藏页签残留动画回调；返回时从静态姿态重新开始。
+  useEffect(() => {
+    if (active) {
+      return;
+    }
+    cancelAnimation(tiltX);
+    cancelAnimation(tiltY);
+    cancelAnimation(sweep);
+    tiltX.value = 0;
+    tiltY.value = 0;
+  }, [active, sweep, tiltX, tiltY]);
 
   const { geo, sweepColors } = useMemo(
     () => ({ geo: buildBadgeGeometry(size), sweepColors: buildSweepGradientColors() }),
@@ -379,13 +398,14 @@ export function ObsidianMilestoneBadge3D({
       accessibilityRole="image"
       accessibilityLabel={`${title}，${subtitle}`}
     >
-      <GestureDetector gesture={combinedGesture}>
-        <Animated.View style={[styles.badgeSlot, badgeOpacityStyle]}>
-          <Canvas
-            style={{ width: size, height: size }}
-            accessibilityElementsHidden
-            importantForAccessibility="no"
-          >
+      {active ? (
+        <GestureDetector gesture={combinedGesture}>
+          <Animated.View style={[styles.badgeSlot, badgeOpacityStyle]}>
+            <Canvas
+              style={{ width: size, height: size }}
+              accessibilityElementsHidden
+              importantForAccessibility="no"
+            >
             <Group transform={tiltTransform} origin={vec(geo.cx, geo.cy)}>
               {/* Layer 1: gem tiers - deep base, mid tier, alternating facets, table */}
               <Path
@@ -538,9 +558,17 @@ export function ObsidianMilestoneBadge3D({
                 </Group>
               </Group>
             </Group>
-          </Canvas>
+            </Canvas>
+          </Animated.View>
+        </GestureDetector>
+      ) : (
+        /* 页签隐藏：轻量占位，不挂 GestureDetector 与 Canvas，
+         * 隐藏页签持有 0 个 Skia EGL surface；保持 size×size 高度，
+         * 返回时布局零滚动跳动。 */
+        <Animated.View style={styles.badgeSlot}>
+          <View style={{ width: size, height: size }} />
         </Animated.View>
-      </GestureDetector>
+      )}
 
       {/* 全部中文由外部 RN 文字渲染，Canvas 内零字形 */}
       <SerifText numberOfLines={2} style={[styles.title, { color: titleColor }]}>
@@ -561,7 +589,7 @@ export function ObsidianMilestoneBadge3D({
 const styles = StyleSheet.create({
   wrap: {
     alignItems: 'center',
-    // 徽章本体 168 见方，远超最小触控热区。
+    // 徽章本体 116 见方，远超最小触控热区。
     minHeight: BADGE_MIN_TOUCH_TARGET,
   },
   badgeSlot: {
@@ -569,17 +597,17 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   title: {
-    fontSize: 15.5,
-    lineHeight: 21,
+    fontSize: 14.5,
+    lineHeight: 20,
     textAlign: 'center',
-    marginTop: 14,
+    marginTop: 10,
   },
   subtitle: {
     textAlign: 'center',
-    marginTop: 6,
+    marginTop: 4,
   },
   divider: {
     width: 56,
-    marginTop: 12,
+    marginTop: 10,
   },
 });

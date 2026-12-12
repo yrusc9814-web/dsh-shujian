@@ -7,6 +7,9 @@
  * - 每格热区 48 见方（外层 48 高、内层 44 高 + 上下 2dp 留白），不额外 hitSlop；
  * - 周历只显示今天所在那一周，月历显示整月；切换由同一个共享值驱动，
  *   容器高度在 48 与 264 之间弹簧变化，非当前行只做透明度与 10dp 上移的淡入；
+ * - 首次进入周历只挂载今天所在那一行的 7 个日期格，其余整行渲染等高
+ *   占位 View（不挂 Pressable / Animated 单元）；点开月历（hasExpandedMonth）
+ *   后才挂载全部行，之后收起也不再回退占位，保证轨道对齐与零闪烁；
  * - 系统「移除动画」或展台「减弱动态」时，只保留 150ms 平稳 height / opacity 过渡，
  *   去掉 translateY 位移与弹簧回弹。
  *
@@ -135,6 +138,9 @@ export function CalendarWeekMonthMorph({
 }: CalendarWeekMonthMorphProps): ReactElement {
   const reduceMotion = useEffectiveReducedMotion();
   const [mode, setMode] = useState<CalendarMorphMode>('week');
+  // 是否真正展开过月历：首次进入只挂当前周的 7 个日期格，其余整行占位；
+  // 一旦展开过就保持全部行挂载，收起后不再回退占位。
+  const [hasExpandedMonth, setHasExpandedMonth] = useState(mode === 'month');
   const [checkedDays, setCheckedDays] = useState<ReadonlySet<number>>(
     () => new Set(initialCheckedDays),
   );
@@ -166,6 +172,9 @@ export function CalendarWeekMonthMorph({
   const toggleMode = useCallback(() => {
     const next: CalendarMorphMode = mode === 'week' ? 'month' : 'week';
     const target = next === 'month' ? 1 : 0;
+    if (next === 'month') {
+      setHasExpandedMonth(true);
+    }
     setMode(next);
     cancelAnimation(expand);
     expand.value = reduceMotion
@@ -200,7 +209,7 @@ export function CalendarWeekMonthMorph({
       {/* 顶行：月份标题 + 模式 Chip（Chip 不接 accessibilityLabel，外层补明确的动作标签） */}
       <View style={styles.headerRow}>
         <SerifText
-          variant="sectionHead"
+          variant="name"
           numberOfLines={1}
           style={styles.monthTitle}
         >
@@ -233,6 +242,17 @@ export function CalendarWeekMonthMorph({
         <Animated.View style={[styles.track, trackStyle]}>
           {Array.from({ length: CALENDAR_ROWS }, (_, rowIndex) => {
             const isCurrent = rowIndex === currentWeek;
+            // 首次进入周历：非当前行且从未展开过月历时只挂等高占位，
+            // 不挂 CalendarRow 与 7 个 Pressable / Animated 单元；
+            // 占位行高度精确等于 DAY_CELL_HEIGHT，配合 rowGap 轨道对齐不变。
+            if (!hasExpandedMonth && !isCurrent) {
+              return (
+                <View
+                  key={`week-placeholder-${rowIndex}`}
+                  style={{ height: DAY_CELL_HEIGHT }}
+                />
+              );
+            }
             const interactive = isMonth || isCurrent;
             return (
               <CalendarRow
@@ -310,7 +330,7 @@ const styles = StyleSheet.create({
   weekdayRow: {
     flexDirection: 'row',
     marginHorizontal: GRID_SIDE_BLEED,
-    marginTop: 12,
+    marginTop: 8,
     marginBottom: 4,
   },
   weekdayCell: {

@@ -210,6 +210,8 @@ export interface RoundKeyProps {
   readonly accessibilityLabel: string;
   readonly surface?: 'paper' | 'felt';
   readonly size?: number;
+  /** 紧凑布局：视觉圆与热区盒同为 size，缺口用 hitSlop 补足 48dp；默认 false 保持既有调用不变。 */
+  readonly compactLayout?: boolean;
 }
 
 /** 圆形图标键：40dp 视觉圆放在 48dp 热区里，按压只降透明度。 */
@@ -219,18 +221,22 @@ export function RoundKey({
   accessibilityLabel,
   surface = 'paper',
   size = 40,
+  compactLayout = false,
 }: RoundKeyProps): ReactElement {
   const IconGlyph = icon;
   const felt = surface === 'felt';
+  const slop = Math.max(0, Math.ceil((layout.minTouchTarget - size) / 2));
+  const glyphSize = size <= 32 ? 14 : 16;
   return (
     <Pressable
       onPress={onPress}
       accessibilityRole="button"
       accessibilityLabel={accessibilityLabel}
+      hitSlop={compactLayout && slop > 0 ? { top: slop, bottom: slop, left: slop, right: slop } : undefined}
       style={(state) => [
         {
-          width: layout.minTouchTarget,
-          height: layout.minTouchTarget,
+          width: compactLayout ? size : layout.minTouchTarget,
+          height: compactLayout ? size : layout.minTouchTarget,
           alignItems: 'center',
           justifyContent: 'center',
         },
@@ -247,7 +253,7 @@ export function RoundKey({
           justifyContent: 'center',
         }}
       >
-        <IconGlyph size={16} strokeWidth={1.8} color={felt ? colors.sheet : colors.ink} />
+        <IconGlyph size={glyphSize} strokeWidth={1.8} color={felt ? colors.sheet : colors.ink} />
       </View>
     </Pressable>
   );

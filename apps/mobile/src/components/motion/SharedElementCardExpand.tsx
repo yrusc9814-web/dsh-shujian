@@ -64,6 +64,11 @@ export interface SharedElementCardExpandProps {
   readonly insightBody?: string;
   /** 点按「收藏这句灵感」后回调金句原文。 */
   readonly onFavorite?: (quote: string) => void;
+  /**
+   * 右侧兄弟动作位（如心形收藏）：与展开热区并列，绝不嵌套 Pressable
+   * （嵌套按钮会破坏无障碍语义与命中判定）。
+   */
+  readonly trailingAction?: ReactElement;
   readonly style?: StyleProp<ViewStyle>;
 }
 
@@ -115,6 +120,7 @@ export function SharedElementCardExpand({
   insightTitle = '每日书见',
   insightBody,
   onFavorite,
+  trailingAction,
   style,
 }: SharedElementCardExpandProps): ReactElement {
   const reduceMotion = useEffectiveReducedMotion();
@@ -397,34 +403,42 @@ export function SharedElementCardExpand({
 
   return (
     <View style={style}>
-      {/* 常态紧凑卡：整卡即按钮，热区远大于 48dp */}
-      <Pressable
+      {/* 常态紧凑卡：展开热区为左侧兄弟 Pressable，右侧 trailingAction 并列，绝不嵌套按钮 */}
+      <View
         ref={cardRef}
-        onPress={expand}
-        accessibilityRole="button"
-        accessibilityLabel={`展开灵感卡：${quote}`}
-        style={({ pressed }) => [styles.card, pressed ? styles.pressed : null]}
+        collapsable={false}
+        style={[styles.card, { paddingRight: trailingAction === undefined ? 14 : 8 }]}
       >
-        <PosterCover
-          bookId={bookId}
-          width={THUMBNAIL_WIDTH}
-          hue={hue}
-          motif={motif}
-          showCoverTitle={false}
-          accessibilityLabel={`书封：${bookTitle}`}
-        />
-        <View style={styles.cardBody}>
-          <SansText variant="eyebrow" numberOfLines={1} style={styles.eyebrow}>
-            {insightTitle}
-          </SansText>
-          <SerifText numberOfLines={2} style={styles.quote}>
-            {quote}
-          </SerifText>
-          <SansText variant="caption" numberOfLines={1} style={styles.source}>
-            {`摘自《${bookTitle}》`}
-          </SansText>
-        </View>
-      </Pressable>
+        <Pressable
+          onPress={expand}
+          accessibilityRole="button"
+          accessibilityLabel={`展开灵感卡：${quote}`}
+          style={({ pressed }) => [styles.expandPressArea, pressed ? styles.pressed : null]}
+        >
+          <PosterCover
+            bookId={bookId}
+            width={THUMBNAIL_WIDTH}
+            hue={hue}
+            motif={motif}
+            showCoverTitle={false}
+            accessibilityLabel={`书封：${bookTitle}`}
+          />
+          <View style={styles.cardBody}>
+            <SansText variant="eyebrow" numberOfLines={1} style={styles.eyebrow}>
+              {insightTitle}
+            </SansText>
+            <SerifText numberOfLines={2} style={styles.quote}>
+              {quote}
+            </SerifText>
+            <SansText variant="caption" numberOfLines={1} style={styles.source}>
+              {`摘自《${bookTitle}》`}
+            </SansText>
+          </View>
+        </Pressable>
+        {trailingAction === undefined ? null : (
+          <View style={styles.trailingSlot}>{trailingAction}</View>
+        )}
+      </View>
 
       <Modal
         transparent
@@ -505,12 +519,27 @@ export function SharedElementCardExpand({
 const styles = StyleSheet.create({
   card: {
     flexDirection: 'row',
-    columnGap: 14,
-    // 常态卡自然高度已超过 86dp，远超 48dp 最小热区。
-    minHeight: 86,
-    padding: 14,
+    alignItems: 'center',
+    // 常态卡自然高度已超过 82dp，远超 48dp 最小热区。
+    // 绝不加 overflow:'hidden'：HeartParticleSprayBurst 的 120×120 粒子层
+    // 需要溢出卡外扩散，裁切会切掉粒子。
+    minHeight: 82,
+    paddingVertical: 12,
+    paddingLeft: 14,
     borderRadius: radii.card,
     backgroundColor: colors.sheet,
+  },
+  expandPressArea: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    columnGap: 14,
+    minHeight: 48,
+  },
+  trailingSlot: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingLeft: 8,
   },
   pressed: {
     opacity: 0.85,

@@ -314,7 +314,7 @@ interface ResponsiveTypeSteps {
  *
  * - wide（> 402，430–440 基准）：42/46 · 34/38 · 40/42 · 28/32 · 24/28
  * - regular（375..402，390–402 基准）：38/42 · 31/35 · 36/38 · 25/29 · 22/26
- * - narrow（< 375，主力测试机 360dp）：34/38 · 28/32 · 32/34 · 22/26 · 20/24
+ * - narrow（< 375，主力测试机 360dp）：34/38 · 26/30 · 28/30 · 22/26 · 20/24
  *
  * 注：DESIGN.md §8 里 375pt 的中间值（44/36/42/30/26）已被 regular 档吸收——
  * 375 落在 regular 区间内，采用 38/31/36/25/22，偏大一档，待真机微调时只改本表。
@@ -336,8 +336,8 @@ const RESPONSIVE_TYPE_STEPS: Readonly<Record<TypeTier, ResponsiveTypeSteps>> = {
   },
   narrow: {
     welcome: { fontSize: 34, lineHeight: 38 },
-    screenTitle: { fontSize: 28, lineHeight: 32 },
-    feltFigure: { fontSize: 32, lineHeight: 34 },
+    screenTitle: { fontSize: 26, lineHeight: 30 },
+    feltFigure: { fontSize: 28, lineHeight: 30 },
     cardTitle: { fontSize: 22, lineHeight: 26 },
     headline: { fontSize: 20, lineHeight: 24 },
   },

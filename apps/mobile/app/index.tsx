@@ -11,8 +11,18 @@
  * 绝不改动探针页本身。整页只从 theme 与 components 两个公开入口取件。
  */
 import { Link } from 'expo-router';
+import { StatusBar } from 'expo-status-bar';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Pressable, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native';
+import type { ReactNode } from 'react';
+import {
+  BackHandler,
+  InteractionManager,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  View,
+  useWindowDimensions,
+} from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   Activity,
@@ -28,18 +38,23 @@ import {
   Users,
   X,
 } from 'lucide-react-native';
-import type { PosterHue, PosterMotif } from '@glint/core';
+import type { PosterHue } from '@glint/core';
+import Animated, {
+  runOnJS,
+  useSharedValue,
+  withTiming,
+} from 'react-native-reanimated';
 
 import { lockBootTiming, type BootTiming } from '../src/probe/boot-timing';
 import { runSqliteWalProbe, type SqliteProbeResult } from '../src/probe/sqlite';
 import { round1 } from '../src/probe/stats';
 import {
   BaizeTabBar,
+  BookDetailContent,
   CheckRing,
   Chip,
   DateTile,
   DynamicPillToast,
-  FactTrio,
   FeltBar,
   FeltTitleBlock,
   FigureTrio,
@@ -52,8 +67,6 @@ import {
   KeyCapsule,
   MultiDetentSpringSheet,
   Portrait,
-  PosterCover,
-  QuietCapsule,
   ReducedMotionOverrideProvider,
   RoundKey,
   SectionHead,
@@ -70,17 +83,18 @@ import {
   ArcCardDeckFanPicker,
   Vinyl3dPerspectiveShelf,
   AnimatedLeaderboardScoreText,
+  DEFAULT_VINYL_SHELF_BOOKS,
   HeartParticleSprayBurst,
-  InkDropThemeFlip,
   MotionBlurRollingCounter,
   ObsidianMilestoneBadge3D,
+  preloadSkiaSerifTypeface,
   showPillToast,
 } from '../src/components';
 import type {
   ArcCardDeckFanPickerHandle,
   BaizeTabSlotKey,
+  BookDetailItem,
   MultiDetentSpringSheetHandle,
-  ShelfMorphBook,
   VinylShelfBook,
 } from '../src/components';
 import {
@@ -99,26 +113,52 @@ const SHEET_FEED_PADDING = 20;
 /** 模拟经典三键导航时的底部安全区高度（dp）。 */
 const THREE_KEY_NAV_INSET = 48;
 
-/** 书架夹具：书封色相与纹样覆盖 6 种 motif、8 组 hue。 */
-interface BookFixture {
-  readonly id: string;
-  readonly title: string;
-  readonly caption: string;
-  readonly progress: number;
-  readonly hue: PosterHue;
-  readonly motif: PosterMotif;
-}
-
-const BOOKS: readonly BookFixture[] = [
-  { id: 'shan-yue-ji', title: '山月记', caption: '读了 86 页', progress: 0.62, hue: 'orange', motif: 'overlapping_discs' },
-  { id: 'ren-jian-cao-mu', title: '人间草木', caption: '读完 2 遍', progress: 1, hue: 'leaf', motif: 'leaf_fan' },
-  { id: 'bian-cheng', title: '边城', caption: '已读 42 页', progress: 0.28, hue: 'cobalt', motif: 'stacked_bars' },
-  { id: 'bei-ying', title: '背影', caption: '读完 1 遍', progress: 1, hue: 'plum', motif: 'compass_star' },
-  { id: 'ya-she-xiao-pin', title: '雅舍小品', caption: '读了 31 页', progress: 0.44, hue: 'yellow', motif: 'arch_window' },
-  { id: 'wei-cheng', title: '围城', caption: '读了 18 页', progress: 0.15, hue: 'rose', motif: 'diagonal_ribbon' },
-  { id: 'yue-xia-xiao-jing', title: '月下小景', caption: '读了 55 页', progress: 0.7, hue: 'pink', motif: 'overlapping_discs' },
-  { id: 'deng-xia-man-bi', title: '灯下漫笔', caption: '读完 3 遍', progress: 1, hue: 'mint', motif: 'arch_window' },
-];
+/** 20 册统一目录的分页数（确定性夹具，按 DEFAULT_VINYL_SHELF_BOOKS 下标对齐）。 */
+const CATALOG_PAGE_COUNTS = [210,186,168,152,240,296,178,204,232,190,224,160,172,148,258,280,196,266,320,208] as const;
+/** 20 册统一目录的笔记数。 */
+const CATALOG_NOTE_COUNTS = [4,7,2,5,3,6,1,8,3,2,4,5,2,3,6,1,4,2,5,3] as const;
+/** 20 册一试读节选（只用规范简体中文，GB2312 常用字）。 */
+const CATALOG_EXCERPTS: Readonly<Record<string, string>> = {
+  'shan-yue-ji': '我生怕自己并非明珠，故不敢刻苦琢磨；又半信自己是块美玉，故不肯与瓦砾为伍。',
+  'ren-jian-cao-mu': '如果你来访我，我不在，请和我门外的花坐一会儿。',
+  'bian-cheng': '这个人也许永远不回来了，也许明天回来！',
+  'bei-ying': '我与父亲不相见已二年余了，我最不能忘记的是他的背影。',
+  'ya-she-xiao-pin': '雅舍最宜月夜，地势较高，得月较先。',
+  'wei-cheng': '婚姻是一座围城，城外的人想进去，城里的人想出来。',
+  'yue-xia-xiao-jing': '月光如流水一般，静静地泻在这一片叶子和花上。',
+  'deng-xia-man-bi': '我们自古以来，就有埋头苦干的人，有拼命硬干的人。',
+  'zhao-hua-xi-shi': '我家的后面有一个很大的园，相传叫作百草园。',
+  'na-han': '希望是本无所谓有，无所谓无的。',
+  'luo-tuo-xiang-zi': '他没有什么模样，使他可爱的是脸上的精神。',
+  'gu-xiang': '其实地上本没有路，走的人多了，也便成了路。',
+  'xiao-ju-deng': '这盏小桔灯，实在照不了多远。',
+  'ji-xiao-du-zhe': '母亲，你是荷叶，我是红莲。',
+  'xiang-xing-san-ji': '我行过许多地方的桥，看过许多次数的云。',
+  'bai-yang-dian-ji-shi': '月亮升起来，院子里凉爽得很。',
+  'shou-jie': '明海出家已经四年了。',
+  'qi-wang': '棋呆子下棋的时候，眼里没有别人。',
+  'ping-fan-de-shi-jie': '生活不能等待别人来安排。',
+  'hu-lan-he-chuan': '祖父戴一个大草帽，我戴一个小草帽。',
+};
+/** 统一 20 册书籍目录：今日 / 书房 / 详情三处共用同一份数据。 */
+const CATALOG_BOOKS: readonly BookDetailItem[] = DEFAULT_VINYL_SHELF_BOOKS.map((book, index) => {
+  const totalPages = CATALOG_PAGE_COUNTS[index] ?? 210;
+  const notesCount = CATALOG_NOTE_COUNTS[index] ?? 3;
+  const percent = Math.round(book.progress * 100);
+  return {
+    bookId: book.bookId,
+    title: book.title,
+    author: book.author,
+    progress: book.progress,
+    caption: percent >= 100 ? '已读完' : `读了 ${Math.round(book.progress * totalPages)} 页`,
+    totalPages,
+    notesCount,
+    intro: book.intro,
+    excerpt: CATALOG_EXCERPTS[book.bookId] ?? CATALOG_EXCERPTS['shan-yue-ji'] ?? '',
+    hue: book.hue,
+    motif: book.motif,
+  };
+});
 
 /** 今日待办夹具：done 决定勾环初始状态。 */
 interface TodoFixture {
@@ -218,13 +258,13 @@ function ShelfGrid({
   books,
   onSelect,
 }: {
-  readonly books: readonly BookFixture[];
-  readonly onSelect: (book: BookFixture) => void;
+  readonly books: readonly BookDetailItem[];
+  readonly onSelect: (book: BookDetailItem) => void;
 }): React.JSX.Element {
   const { width } = useWindowDimensions();
   const shelf = resolveShelfLayout(width);
   const rows = useMemo(() => {
-    const chunks: BookFixture[][] = [];
+    const chunks: BookDetailItem[][] = [];
     for (let index = 0; index < books.length; index += shelf.columns) {
       chunks.push(books.slice(index, index + shelf.columns));
     }
@@ -244,8 +284,8 @@ function ShelfGrid({
         >
           {row.map((book) => (
             <ShelfItem
-              key={book.id}
-              bookId={book.id}
+              key={book.bookId}
+              bookId={book.bookId}
               title={book.title}
               coverWidth={shelf.coverWidth}
               progress={book.progress}
@@ -272,28 +312,6 @@ const DAILY_INSIGHT = {
     '读到这一句时，正逢夜里收灯。写书的人怕自己不是明珠，于是连打磨也不敢——这份迟疑，我竟也熟悉。',
 } as const;
 
-/** 书房的布局形变夹具：直接复用书架书目，避免两套数据漂移。 */
-const SHELF_MORPH_BOOKS: readonly ShelfMorphBook[] = BOOKS.map((book) => ({
-  bookId: book.id,
-  title: book.title,
-  progress: book.progress,
-  caption: book.caption,
-  hue: book.hue,
-  motif: book.motif,
-}));
-
-/** 阅读器纸色预览的节选：按书目给出家喻户晓的一句，缺省回落到首册金句。 */
-const READER_EXCERPTS: Readonly<Record<string, string>> = {
-  'shan-yue-ji': '我生怕自己并非明珠，故不敢刻苦琢磨；又半信自己是块美玉，故不肯与瓦砾为伍。',
-  'ren-jian-cao-mu': '如果你来访我，我不在，请和我门外的花坐一会儿。',
-  'bian-cheng': '这个人也许永远不回来了，也许明天回来！',
-  'bei-ying': '我与父亲不相见已二年余了，我最不能忘记的是他的背影。',
-  'ya-she-xiao-pin': '雅舍最宜月夜，地势较高，得月较先。',
-  'wei-cheng': '婚姻是一座围城，城外的人想进去，城里的人想出来。',
-  'yue-xia-xiao-jing': '月光如流水一般，静静地泻在这一片叶子和花上。',
-  'deng-xia-man-bi': '我们自古以来，就有埋头苦干的人，有拼命硬干的人。',
-};
-
 /** 亲友头像行：44dp 圆形海报色头像 + 衬线名字 + 无衬线副行。 */
 function FriendRow(): React.JSX.Element {
   return (
@@ -315,9 +333,11 @@ function FriendRow(): React.JSX.Element {
 
 /** 今日页：台呢标题 + 三列数字 + 每日书见卡 + 白纸书架与可勾选待办。 */
 function TodayTab({
+  books,
   onOpenBook,
 }: {
-  readonly onOpenBook: (book: BookFixture) => void;
+  readonly books: readonly BookDetailItem[];
+  readonly onOpenBook: (book: BookDetailItem) => void;
 }): React.JSX.Element {
   const [doneIds, setDoneIds] = useState<readonly string[]>(() =>
     TODOS.filter((todo) => todo.done).map((todo) => todo.id),
@@ -374,6 +394,7 @@ function TodayTab({
     <SplitScreen
       bottomGap={0}
       contentPadding="feed"
+      statusBarStyle={null}
       title={
         <FeltTitleBlock
           title="今日"
@@ -398,24 +419,18 @@ function TodayTab({
           bookId={DAILY_INSIGHT.bookId}
           insightBody={DAILY_INSIGHT.insightBody}
           onFavorite={handleFavoriteInsight}
+          trailingAction={
+            <HeartParticleSprayBurst
+              active={insightLiked}
+              label={insightLiked ? '取消喜欢这句' : '喜欢这句'}
+              onToggle={handleToggleInsightLike}
+            />
+          }
         />
-        {/* 红心收藏：静息零 Skia 画布，点击迸发 600ms 橙黄粒子后画布自动卸载 */}
-        <View style={styles.insightLikeRow}>
-          <View style={styles.insightLikeText}>
-            <SansText variant="meta" style={styles.insightLikeCaption}>
-              {insightLiked ? '这句已收进喜欢的句子' : '喜欢这一句，就点一颗心'}
-            </SansText>
-          </View>
-          <HeartParticleSprayBurst
-            active={insightLiked}
-            label={insightLiked ? '取消喜欢这句' : '喜欢这句'}
-            onToggle={handleToggleInsightLike}
-          />
-        </View>
         <Hairline style={styles.sectionDivider} />
         <SectionHead title="书架" count="四册" />
         <View style={styles.sectionGap}>
-          <ShelfGrid books={BOOKS.slice(0, 4)} onSelect={onOpenBook} />
+          <ShelfGrid books={books} onSelect={onOpenBook} />
         </View>
         <Hairline style={styles.sectionDivider} />
         <SectionHead title="今日待办" count={`${doneIds.length} / ${TODOS.length}`} />
@@ -428,6 +443,7 @@ function TodayTab({
                 title={todo.title}
                 meta={todo.meta}
                 done={done}
+                leadingWidth={28}
                 leading={
                   <CheckRing
                     checked={done}
@@ -446,98 +462,74 @@ function TodayTab({
   );
 }
 
-/** 书房页：SheetBar + 全量书架 + 单书详情（大封面 / InsetCover / FactTrio / 双操作）。 */
+/** 书房页：SheetBar + 3D 透视书架（二十册）+ 网格到列表形变（前八册），点选进详情覆盖层。 */
 function LibraryTab({
-  selectedBook,
-  onSelectBook,
+  books,
+  onOpenBook,
 }: {
-  readonly selectedBook: BookFixture;
-  readonly onSelectBook: (book: BookFixture) => void;
+  readonly books: readonly BookDetailItem[];
+  readonly onOpenBook: (book: BookDetailItem) => void;
 }): React.JSX.Element {
-  const selectedIndex = BOOKS.findIndex((book) => book.id === selectedBook.id);
-  const handleNext = useCallback(() => {
-    const next = BOOKS[(selectedIndex + 1) % BOOKS.length];
-    if (next !== undefined) {
-      onSelectBook(next);
-    }
-  }, [onSelectBook, selectedIndex]);
+  const [focusedId, setFocusedId] = useState<string>(() => books[0]?.bookId ?? '');
+  const focusedBook = books.find((b) => b.bookId === focusedId) ?? books[0];
 
-  /** 详单/海报架点选：按 bookId 找回夹具后交给统一选中回调。 */
-  const handleSelectMorphBook = useCallback(
-    (bookId: string) => {
-      const book = BOOKS.find((item) => item.id === bookId);
-      if (book !== undefined) {
-        onSelectBook(book);
-      }
-    },
-    [onSelectBook],
-  );
+  /** 3D 书架焦点跨册：只记录当前居中书目，供 SheetBar 的详情入口使用。 */
+  const handleVinylFocus = useCallback((book: VinylShelfBook) => {
+    setFocusedId(book.bookId);
+  }, []);
 
-  /** 3D 书架初始焦点：对齐当前单书预览在前 8 本夹具里的位置。 */
-  const shelfInitialIndex = Math.max(0, selectedIndex);
-
-  /** 3D 书架焦点跨册：命中前 8 本夹具时同步下方单书预览。 */
-  const handleVinylFocus = useCallback(
-    (book: VinylShelfBook) => {
-      const matched = BOOKS.find((item) => item.id === book.bookId);
-      if (matched !== undefined) {
-        onSelectBook(matched);
-      }
-    },
-    [onSelectBook],
-  );
-
-  /** 3D 书架点按：前 8 本打开详情，其余 12 本给出灵动胶囊反馈。 */
+  /** 3D 书架点按：按 bookId 找回目录书目后打开详情覆盖层。 */
   const handleVinylSelect = useCallback(
     (book: VinylShelfBook) => {
-      const matched = BOOKS.find((item) => item.id === book.bookId);
+      const matched = books.find((b) => b.bookId === book.bookId);
       if (matched !== undefined) {
-        onSelectBook(matched);
-        return;
+        onOpenBook(matched);
       }
-      showPillToast({
-        message: `已选中《${book.title}》，这本书的详情还在整理`,
-        kind: 'score',
-      });
     },
-    [onSelectBook],
+    [books, onOpenBook],
   );
 
-  /** 阅读器纸色切换回执：只播报局部纸色，不改全局主题。 */
-  const handlePaperThemeChange = useCallback((key: ReaderPaperKey) => {
-    const label = key === 'white' ? '纯白' : key === 'warm' ? '暖米' : '夜读';
-    showPillToast({
-      message: `阅读器纸色已切到${label}，只作用于这枚预览卡`,
-      kind: 'checkin',
-    });
-  }, []);
+  /** SheetBar 圆键：打开当前居中书目的详情覆盖层。 */
+  const handleOpenFocused = useCallback(() => {
+    if (focusedBook !== undefined) {
+      onOpenBook(focusedBook);
+    }
+  }, [focusedBook, onOpenBook]);
+
+  /** 详单架点选：按 bookId 找回目录书目后交给统一打开回调。 */
+  const handleSelectMorphBook = useCallback(
+    (bookId: string) => {
+      const matched = books.find((b) => b.bookId === bookId);
+      if (matched !== undefined) {
+        onOpenBook(matched);
+      }
+    },
+    [books, onOpenBook],
+  );
 
   return (
     <SheetLedScreen
       bottomGap={0}
       contentPadding="feed"
+      statusBarStyle={null}
       sheetBar={
         <SheetBar
           title="书房"
           trailing={
             <RoundKey
               icon={Compass}
-              accessibilityLabel="浏览分类"
-              onPress={handleNext}
+              accessibilityLabel="查看当前书目详情"
+              onPress={handleOpenFocused}
             />
           }
         />
       }
     >
       <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollBody}>
-        <SectionHead
-          title="透视巡礼 · 二十册"
-          count="二十册"
-          subtitle="横向拖动书架换册，轻点中心书封翻开；两侧书封可轻点居中。"
-        />
+        <SectionHead title="最近在读" count="二十册" />
         <View style={styles.shelfSectionGap}>
           <Vinyl3dPerspectiveShelf
-            initialIndex={shelfInitialIndex}
+            initialIndex={0}
             onFocusChange={handleVinylFocus}
             onSelectBook={handleVinylSelect}
           />
@@ -546,75 +538,9 @@ function LibraryTab({
         <SectionHead title="全部藏书" count="八册" />
         <View style={styles.sectionGap}>
           <GridToListLayoutMorph
-            books={SHELF_MORPH_BOOKS}
+            books={books.slice(0, 8)}
             onSelectBook={handleSelectMorphBook}
           />
-        </View>
-        <Hairline style={styles.sectionDivider} />
-        <SectionHead
-          title="单书预览"
-          action={<TextLink label="换一本" onPress={handleNext} />}
-        />
-        <View style={styles.detailRow}>
-          <PosterCover
-            bookId={selectedBook.id}
-            width={132}
-            title={selectedBook.title}
-            hue={selectedBook.hue}
-            motif={selectedBook.motif}
-            showCoverTitle
-          />
-          <View style={styles.detailBody}>
-            <SerifText variant="name" numberOfLines={1} style={styles.detailTitle}>
-              {selectedBook.title}
-            </SerifText>
-            <SansText variant="meta" numberOfLines={2} style={styles.detailMeta}>
-              {selectedBook.caption} · 共 210 页
-            </SansText>
-            <SansText variant="caption" style={styles.detailIntro}>
-              从上次停下的那一段接着读，读到今夜收灯。
-            </SansText>
-          </View>
-        </View>
-        <View style={styles.insetRow}>
-          <InsetCover
-            bookId={selectedBook.id}
-            width={76}
-            hue={selectedBook.hue}
-            motif={selectedBook.motif}
-            tiltDeg={-4}
-          />
-          <SansText variant="caption" style={styles.insetNote}>
-            白边与唯一投影只属于这一枚压在纸上的小书封。
-          </SansText>
-        </View>
-        <Hairline style={styles.sectionDivider} />
-        {/* PO-2 局部作用域：纸色只作用于这枚阅读器预览卡，外围仍是台呢 + 白纸 */}
-        <SectionHead
-          title="护眼纸色预览"
-          count="局部三档"
-          subtitle="纯白 / 暖米 / 夜读三档只改这一枚阅读卡；切换走双层交叉淡化，没有一帧露白。"
-        />
-        <View style={styles.sectionGap}>
-          <InkDropThemeFlip
-            eyebrow="读者文摘"
-            chapterTitle={selectedBook.title}
-            excerpt={READER_EXCERPTS[selectedBook.id] ?? DAILY_INSIGHT.quote}
-            source={`${selectedBook.title} · 节选`}
-            onThemeChange={handlePaperThemeChange}
-          />
-        </View>
-        <Hairline style={styles.sectionDivider} />
-        <FactTrio
-          items={[
-            { value: '210', label: '全书页数' },
-            { value: '62%', label: '当前进度' },
-            { value: '4', label: '我的笔记' },
-          ]}
-        />
-        <View style={styles.actionStack}>
-          <KeyCapsule label="继续阅读" onPress={handleNext} />
-          <QuietCapsule label="直接刷题" onPress={handleNext} />
         </View>
       </ScrollView>
     </SheetLedScreen>
@@ -691,6 +617,7 @@ function PracticeTab({
   return (
     <TableScreen
       bottomGap={0}
+      statusBarStyle={null}
       bar={
         <FeltBar
           left={
@@ -820,7 +747,7 @@ function LeaderboardRowItem({
 }): React.JSX.Element {
   return (
     <View style={styles.leaderboardRow}>
-      <Portrait name={row.name} hue={row.hue} size={38} />
+      <Portrait name={row.name} hue={row.hue} size={34} />
       <View style={styles.leaderboardBody}>
         <SerifText variant="name" numberOfLines={1} style={styles.leaderboardName}>
           {row.name}
@@ -841,63 +768,67 @@ function LeaderboardRowItem({
 }
 
 /**
- * 积分榜面板：顶部一枚大号滚轮总分（唯一 Canvas）+ 加分按钮，
- * 下方六行亲友榜每行用零 Skia 的行内数字。
+ * 积分榜面板：顶部一行大号滚轮总分（唯一 Canvas）+ 加分小键，
+ * 下方六行亲友榜每行用零 Skia 的行内数字；不再包 FreeCard，直接贴在纸面上。
  */
 function LeaderboardPanel({
   rows,
   likedNames,
   onAddScore,
   onLike,
+  active,
 }: {
   readonly rows: readonly LeaderboardRow[];
   readonly likedNames: readonly string[];
   readonly onAddScore: () => void;
   readonly onLike: (name: string, nextActive: boolean) => void;
+  readonly active: boolean;
 }): React.JSX.Element {
   const me = rows[0];
   return (
     <View>
-      <FreeCard style={styles.leaderboardHead}>
-        <SansText variant="eyebrow" style={styles.leaderboardEyebrow}>
-          MY WEEKLY SCORE
-        </SansText>
-        <View style={styles.leaderboardScoreRow}>
+      <View style={styles.summaryRow}>
+        <View style={styles.summaryLeft}>
+          <SansText variant="caption" style={styles.summaryCaption}>我的本周总分</SansText>
           <MotionBlurRollingCounter
             value={me?.score ?? 0}
             unitLabel="分"
-            fontSize={36}
+            fontSize={28}
+            active={active}
           />
         </View>
-        <View style={styles.leaderboardAction}>
-          <KeyCapsule label="记一次共读 +5 分" onPress={onAddScore} />
-        </View>
-      </FreeCard>
+        <KeyCapsule
+          size="small"
+          label="+5 分"
+          onPress={onAddScore}
+          accessibilityLabel="记一次共读加五分"
+        />
+      </View>
+      <Hairline style={styles.summaryDivider} />
       <View style={styles.leaderboardList}>
-        {rows.slice(1).map((row) => (
-          <LeaderboardRowItem
-            key={row.name}
-            row={row}
-            liked={likedNames.includes(row.name)}
-            onLike={(nextActive) => {
-              onLike(row.name, nextActive);
-            }}
-          />
+        {rows.slice(1).map((row, index) => (
+          <View key={row.name}>
+            {index === 0 ? null : <Hairline />}
+            <LeaderboardRowItem
+              row={row}
+              liked={likedNames.includes(row.name)}
+              onLike={(nextActive) => {
+                onLike(row.name, nextActive);
+              }}
+            />
+          </View>
         ))}
       </View>
     </View>
   );
 }
 
-/** 里程碑面板：一枚深森绿烫金折面徽章（唯一 Canvas）+ 外部中文标题。 */
-function MilestonePanel(): React.JSX.Element {
+/** 里程碑面板：一枚深森绿烫金折面徽章（唯一 Canvas），无外卡无附注。 */
+function MilestonePanel({ active }: { readonly active: boolean }): React.JSX.Element {
   return (
-    <FreeCard style={styles.milestoneCard}>
-      <ObsidianMilestoneBadge3D surface="paper" />
-      <SansText variant="caption" style={styles.milestoneNote}>
-        十二天里没有断过一次打卡，这枚徽章先在结算页预览。
-      </SansText>
-    </FreeCard>
+    <View style={styles.milestonePanel}>
+      <ObsidianMilestoneBadge3D size={116} surface="paper" active={active} />
+    </View>
   );
 }
 
@@ -930,8 +861,9 @@ function ProbeLinks(): React.JSX.Element {
   );
 }
 
-/** 书院常态：SplitScreen + 亲友 + 共读打卡日历 + 展台开关 + 探针收纳。 */
+/** 书院常态：SplitScreen + 亲友 + 共读打卡日历 + 调试与探针折叠收纳。 */
 function ClubTab({
+  active,
   clubUnread,
   onToggleUnread,
   threeKeyNav,
@@ -944,6 +876,7 @@ function ClubTab({
   bootValue,
   sqliteValue,
 }: {
+  readonly active: boolean;
   readonly clubUnread: boolean;
   readonly onToggleUnread: () => void;
   readonly threeKeyNav: boolean;
@@ -967,6 +900,8 @@ function ClubTab({
 
   // 积分榜：首位是「我」，其余是亲友夹具，分值可现场加分。
   const [myScore, setMyScore] = useState(128);
+  // 展台调试与探针默认折叠：书院首屏只留共读内容，调试行按需展开。
+  const [devToolsOpen, setDevToolsOpen] = useState(false);
   const [friendScores] = useState<readonly number[]>(() =>
     LEADERBOARD_ROWS.slice(1).map((row) => row.score),
   );
@@ -1002,6 +937,7 @@ function ClubTab({
     <SplitScreen
       bottomGap={0}
       contentPadding="feed"
+      statusBarStyle={null}
       title={
         <FeltTitleBlock
           title="书院"
@@ -1022,7 +958,7 @@ function ClubTab({
       <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollBody}>
         <SectionHead
           title="共读打卡日历"
-          subtitle="周历只看这一周，月历摊开整月；点按任意日期即可打卡。"
+          subtitle="点按任意日期即可打卡。"
         />
         <View style={styles.sectionGap}>
           <CalendarWeekMonthMorph onToggleDay={handleToggleDay} />
@@ -1031,7 +967,7 @@ function ClubTab({
         <SectionHead
           title="本周共读积分榜"
           count="六位亲友"
-          subtitle="顶部一枚大号滚轮数字只在加分时纵向滚动并带方向性模糊；下方每行数字是纯 RN 文本，列表里没有任何 Skia 画布。"
+          subtitle="加分后总分即时滚动。"
         />
         <View style={styles.sectionGap}>
           <LeaderboardPanel
@@ -1039,16 +975,17 @@ function ClubTab({
             likedNames={likedNames}
             onAddScore={handleAddScore}
             onLike={handleLike}
+            active={active}
           />
         </View>
         <Hairline style={styles.sectionDivider} />
         <SectionHead
           title="共读里程碑徽章"
           count="十二日"
-          subtitle="深森绿折面 + 烫金双环；横向或纵向轻拂会带动轻微视差与一道金属高光，点按也能扫一次。"
+          subtitle="十二日连读，一次未断。"
         />
         <View style={styles.sectionGap}>
-          <MilestonePanel />
+          <MilestonePanel active={active} />
         </View>
         <Hairline style={styles.sectionDivider} />
         <SectionHead title="亲友" count="四人在线" />
@@ -1078,70 +1015,86 @@ function ClubTab({
           />
         </View>
         <Hairline style={styles.sectionDivider} />
-        <SectionHead title="展台开关" subtitle="验证底栏未读点、安全区与全台呢姿态。" />
-        <View style={styles.rowGroup}>
-          <StateRow
-            title="书院未读圆点"
-            meta="关闭后底栏不再显示 indigo 圆点。"
-            leading={<GlyphTile icon={Bell} />}
-            onPress={onToggleUnread}
-            trailing={
-              <Chip label={clubUnread ? '已开' : '已关'} selected={clubUnread} />
-            }
-          />
-          <StateRow
-            title="模拟经典三键导航"
-            meta={`底部安全区 ${bottomInset}dp · 一键切换 48dp。`}
-            leading={<GlyphTile icon={Compass} />}
-            onPress={onToggleThreeKey}
-            trailing={<Chip label={threeKeyNav ? '三键 48dp' : '手势条'} selected={threeKeyNav} />}
-          />
-          <StateRow
-            title="全台呢欢迎态预览"
-            meta="切到 FullBaizeScreen：台呢铺满、无白纸。"
-            leading={<GlyphTile icon={Feather} />}
-            onPress={onOpenWelcome}
-            trailing={<Chip label="预览" />}
-          />
-          <StateRow
-            title="减弱动态效果（150ms 降级）"
-            meta="打开展台覆盖：十一处动效统一走 150ms 平稳降级。"
-            leading={<GlyphTile icon={Activity} />}
-            onPress={onToggleReducedMotion}
-            trailing={
-              <Chip
-                label={forceReducedMotion ? '已开' : '已关'}
-                selected={forceReducedMotion}
+        <SectionHead
+          title="展台调试与探针"
+          action={
+            <Chip
+              label={devToolsOpen ? '收起' : '展开'}
+              selected={devToolsOpen}
+              onPress={() => {
+                setDevToolsOpen((previous) => !previous);
+              }}
+            />
+          }
+        />
+        {devToolsOpen ? (
+          <>
+            <SectionHead title="展台开关" subtitle="验证底栏未读点、安全区与全台呢姿态。" />
+            <View style={styles.rowGroup}>
+              <StateRow
+                title="书院未读圆点"
+                meta="关闭后底栏不再显示 indigo 圆点。"
+                leading={<GlyphTile icon={Bell} />}
+                onPress={onToggleUnread}
+                trailing={
+                  <Chip label={clubUnread ? '已开' : '已关'} selected={clubUnread} />
+                }
               />
-            }
-          />
-          <StateRow
-            title="模拟亲友拍一拍提示"
-            meta="点一下就在顶部弹出深墨灵动胶囊。"
-            leading={<GlyphTile icon={HandHeart} />}
-            onPress={onPoke}
-            trailing={<Chip label="触发" />}
-          />
-        </View>
-        <Hairline style={styles.sectionDivider} />
-        <SectionHead title="M0-4 自检" subtitle="冷启动与 SQLite 读数沿用探针结果。" />
-        <View style={styles.rowGroup}>
-          <StateRow
-            title="冷启动耗时"
-            meta="模块顶层到首帧 onLayout"
-            leading={<GlyphTile icon={Clock} />}
-            trailing={<SansText variant="meta" style={styles.trailingMeta}>{bootValue}</SansText>}
-          />
-          <StateRow
-            title="SQLite WAL"
-            meta="PRAGMA journal_mode · 中文读回"
-            leading={<GlyphTile icon={Users} />}
-            trailing={<SansText variant="meta" style={styles.trailingMeta}>{sqliteValue}</SansText>}
-          />
-        </View>
-        <Hairline style={styles.sectionDivider} />
-        <SectionHead title="探针入口" subtitle="专项页保持原样，仅作为跳转入口。" />
-        <ProbeLinks />
+              <StateRow
+                title="模拟经典三键导航"
+                meta={`底部安全区 ${bottomInset}dp · 一键切换 48dp。`}
+                leading={<GlyphTile icon={Compass} />}
+                onPress={onToggleThreeKey}
+                trailing={<Chip label={threeKeyNav ? '三键 48dp' : '手势条'} selected={threeKeyNav} />}
+              />
+              <StateRow
+                title="全台呢欢迎态预览"
+                meta="切到 FullBaizeScreen：台呢铺满、无白纸。"
+                leading={<GlyphTile icon={Feather} />}
+                onPress={onOpenWelcome}
+                trailing={<Chip label="预览" />}
+              />
+              <StateRow
+                title="减弱动态效果（150ms 降级）"
+                meta="打开展台覆盖：十一处动效统一走 150ms 平稳降级。"
+                leading={<GlyphTile icon={Activity} />}
+                onPress={onToggleReducedMotion}
+                trailing={
+                  <Chip
+                    label={forceReducedMotion ? '已开' : '已关'}
+                    selected={forceReducedMotion}
+                  />
+                }
+              />
+              <StateRow
+                title="模拟亲友拍一拍提示"
+                meta="点一下就在顶部弹出深墨灵动胶囊。"
+                leading={<GlyphTile icon={HandHeart} />}
+                onPress={onPoke}
+                trailing={<Chip label="触发" />}
+              />
+            </View>
+            <Hairline style={styles.sectionDivider} />
+            <SectionHead title="M0-4 自检" subtitle="冷启动与 SQLite 读数沿用探针结果。" />
+            <View style={styles.rowGroup}>
+              <StateRow
+                title="冷启动耗时"
+                meta="模块顶层到首帧 onLayout"
+                leading={<GlyphTile icon={Clock} />}
+                trailing={<SansText variant="meta" style={styles.trailingMeta}>{bootValue}</SansText>}
+              />
+              <StateRow
+                title="SQLite WAL"
+                meta="PRAGMA journal_mode · 中文读回"
+                leading={<GlyphTile icon={Users} />}
+                trailing={<SansText variant="meta" style={styles.trailingMeta}>{sqliteValue}</SansText>}
+              />
+            </View>
+            <Hairline style={styles.sectionDivider} />
+            <SectionHead title="探针入口" subtitle="专项页保持原样，仅作为跳转入口。" />
+            <ProbeLinks />
+          </>
+        ) : null}
       </ScrollView>
     </SplitScreen>
   );
@@ -1158,7 +1111,7 @@ function ClubWelcome({
   const { width } = useWindowDimensions();
   const welcome = resolveResponsiveTypography(width).welcome;
   return (
-    <FullBaizeScreen bottomGap={0}>
+    <FullBaizeScreen bottomGap={0} statusBarStyle={null}>
       <View style={styles.welcomeBody}>
         <SansText variant="eyebrow" style={styles.welcomeEyebrow}>
           GLINT FOLIO
@@ -1198,66 +1151,86 @@ function ClubWelcome({
   );
 }
 
-/** 书架与详情夹具的首册：常量非空，读取时用显式兜底避免 undefined。 */
-const FIRST_BOOK: BookFixture = BOOKS[0] ?? {
-  id: 'shan-yue-ji',
-  title: '山月记',
-  caption: '读了 86 页',
-  progress: 0.62,
-  hue: 'orange',
-  motif: 'overlapping_discs',
-};
+/** keep-alive 页签容器：首次访问后常驻，隐藏时 display:none 且不参与无障碍与触摸。 */
+function TabPane({
+  active,
+  children,
+}: {
+  readonly active: boolean;
+  readonly children: ReactNode;
+}): React.JSX.Element {
+  return (
+    <View
+      style={{ flex: 1, display: active ? 'flex' : 'none' }}
+      pointerEvents={active ? 'auto' : 'none'}
+      accessibilityElementsHidden={!active}
+      importantForAccessibility={active ? 'auto' : 'no-hide-descendants'}
+    >
+      {children}
+    </View>
+  );
+}
 
-/** 五个可停留页签的渲染分派。 */
-function renderTab(
-  activeTab: BaizeTabSlotKey,
-  options: {
-    readonly selectedBook: BookFixture;
-    readonly clubUnread: boolean;
-    readonly threeKeyNav: boolean;
-    readonly bottomInset: number;
-    readonly bootValue: string;
-    readonly sqliteValue: string;
-    readonly onOpenBook: (book: BookFixture) => void;
-    readonly onBackToday: () => void;
-    readonly onToggleUnread: () => void;
-    readonly onToggleThreeKey: () => void;
-    readonly onOpenWelcome: () => void;
-    readonly forceReducedMotion: boolean;
-    readonly onToggleReducedMotion: () => void;
-    readonly onPoke: () => void;
-  },
-): React.JSX.Element {
-  switch (activeTab) {
-    case 'today':
-      return <TodayTab onOpenBook={options.onOpenBook} />;
-    case 'library':
-      return <LibraryTab selectedBook={options.selectedBook} onSelectBook={options.onOpenBook} />;
-    case 'practice':
-      return <PracticeTab onBack={options.onBackToday} />;
-    case 'club':
-      return (
-        <ClubTab
-          clubUnread={options.clubUnread}
-          onToggleUnread={options.onToggleUnread}
-          threeKeyNav={options.threeKeyNav}
-          onToggleThreeKey={options.onToggleThreeKey}
-          onOpenWelcome={options.onOpenWelcome}
-          forceReducedMotion={options.forceReducedMotion}
-          onToggleReducedMotion={options.onToggleReducedMotion}
-          onPoke={options.onPoke}
-          bottomInset={options.bottomInset}
-          bootValue={options.bootValue}
-          sqliteValue={options.sqliteValue}
-        />
-      );
-  }
+/** 书籍详情覆盖层：in-tree（非 Modal）180ms 淡入、关闭前 150ms 淡出。 */
+function BookDetailOverlay({
+  book,
+  onClose,
+  onStartReading,
+  onStartPractice,
+  onPaperThemeChange,
+}: {
+  readonly book: BookDetailItem;
+  readonly onClose: () => void;
+  readonly onStartReading: (book: BookDetailItem) => void;
+  readonly onStartPractice: (book: BookDetailItem) => void;
+  readonly onPaperThemeChange: (key: ReaderPaperKey) => void;
+}): React.JSX.Element {
+  const opacity = useSharedValue(0);
+  const closingRef = useRef(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    opacity.value = withTiming(1, { duration: 180 });
+    return () => {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+      }
+    };
+  }, [opacity]);
+  const close = useCallback(() => {
+    if (closingRef.current) {
+      return;
+    }
+    closingRef.current = true;
+    opacity.value = withTiming(0, { duration: 150 }, (finished) => {
+      'worklet';
+      if (finished) {
+        runOnJS(onClose)();
+      }
+    });
+    // 兜底定时器：动画被打断时保证 onClose 仍会触发。
+    timerRef.current = setTimeout(onClose, 200);
+  }, [onClose, opacity]);
+  return (
+    <Animated.View style={[StyleSheet.absoluteFill, styles.detailOverlay, { opacity }]}>
+      <BookDetailContent
+        book={book}
+        onBack={close}
+        onStartReading={onStartReading}
+        onStartPractice={onStartPractice}
+        onPaperThemeChange={onPaperThemeChange}
+      />
+    </Animated.View>
+  );
 }
 
 export default function ShowcaseScreen(): React.JSX.Element {
   const insets = useSafeAreaInsets();
   const [activeTab, setActiveTab] = useState<BaizeTabSlotKey>('today');
-  const [selectedBook, setSelectedBook] = useState<BookFixture>(FIRST_BOOK);
+  const [detailBook, setDetailBook] = useState<BookDetailItem | null>(null);
+  const [createSheetOpen, setCreateSheetOpen] = useState(false);
+  const [visitedTabs, setVisitedTabs] = useState<ReadonlySet<BaizeTabSlotKey>>(
+    () => new Set<BaizeTabSlotKey>(['today']),
+  );
   const [clubUnread, setClubUnread] = useState(true);
   const [threeKeyNav, setThreeKeyNav] = useState(false);
   const [clubWelcome, setClubWelcome] = useState(false);
@@ -1298,9 +1271,36 @@ export default function ShowcaseScreen(): React.JSX.Element {
   const bottomInset = threeKeyNav ? THREE_KEY_NAV_INSET : insets.bottom;
   const tabBarVariant = activeTab === 'club' && clubWelcome ? 'dark' : 'light';
 
-  const handleOpenBook = useCallback((book: BookFixture) => {
-    setSelectedBook(book);
-    setActiveTab('library');
+  const handleOpenBook = useCallback((book: BookDetailItem) => {
+    setDetailBook(book);
+  }, []);
+
+  const handleCloseDetail = useCallback(() => {
+    setDetailBook(null);
+  }, []);
+
+  const handleStartReading = useCallback((book: BookDetailItem) => {
+    showPillToast({
+      message: `正在试读《${book.title}》，可在下方调节纸色与字号`,
+      kind: 'checkin',
+    });
+  }, []);
+
+  const handleStartPractice = useCallback((book: BookDetailItem) => {
+    showPillToast({ message: `已切到刷题：${book.title}`, kind: 'score' });
+    setDetailBook(null);
+    setActiveTab('practice');
+    setVisitedTabs((previous) =>
+      previous.has('practice') ? previous : new Set([...previous, 'practice']),
+    );
+  }, []);
+
+  const handlePaperThemeChange = useCallback((key: ReaderPaperKey) => {
+    const label = key === 'white' ? '纯白' : key === 'warm' ? '暖米' : '夜读';
+    showPillToast({
+      message: `阅读器纸色已切到${label}，只作用于这枚试读卡`,
+      kind: 'checkin',
+    });
   }, []);
 
   const handleBackToday = useCallback(() => {
@@ -1315,6 +1315,9 @@ export default function ShowcaseScreen(): React.JSX.Element {
 
   const handleSelectTab = useCallback((tab: BaizeTabSlotKey) => {
     setActiveTab(tab);
+    setVisitedTabs((previous) =>
+      previous.has(tab) ? previous : new Set([...previous, tab]),
+    );
     if (tab !== 'club') {
       setClubWelcome(false);
     }
@@ -1368,32 +1371,84 @@ export default function ShowcaseScreen(): React.JSX.Element {
     });
   }, []);
 
-  const showClubWelcome = activeTab === 'club' && clubWelcome;
-  const tabContent = showClubWelcome ? (
-    <ClubWelcome onBack={handleBackToday} onLeave={handleCloseWelcome} />
-  ) : (
-    renderTab(activeTab, {
-      selectedBook,
-      clubUnread,
-      threeKeyNav,
-      bottomInset,
-      bootValue,
-      sqliteValue,
-      forceReducedMotion,
-      onOpenBook: handleOpenBook,
-      onBackToday: handleBackToday,
-      onToggleUnread: handleToggleUnread,
-      onToggleThreeKey: handleToggleThreeKey,
-      onOpenWelcome: handleOpenWelcome,
-      onToggleReducedMotion: handleToggleReducedMotion,
-      onPoke: handlePoke,
-    })
-  );
+  // 衬线字体预载：等首帧 onLayout 之后的空闲窗口再做，避免挤占冷启动。
+  useEffect(() => {
+    if (boot === null) {
+      return undefined;
+    }
+    const handle = InteractionManager.runAfterInteractions(() => {
+      void preloadSkiaSerifTypeface();
+    });
+    return () => {
+      handle.cancel();
+    };
+  }, [boot]);
+
+  // 系统返回：详情覆盖层打开时先关覆盖层（抽屉打开时返回交给抽屉自身处理）。
+  useEffect(() => {
+    if (detailBook === null || createSheetOpen) {
+      return undefined;
+    }
+    const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      setDetailBook(null);
+      return true;
+    });
+    return () => {
+      subscription.remove();
+    };
+  }, [createSheetOpen, detailBook]);
+
+  const clubActive = activeTab === 'club' && !clubWelcome && detailBook === null;
 
   return (
     <ReducedMotionOverrideProvider forceReducedMotion={forceReducedMotion}>
       <View style={styles.root} onLayout={handleLayout}>
-        <View style={styles.content}>{tabContent}</View>
+        {/* 状态栏单一来源：四个页签姿态全部传 statusBarStyle={null}，只有这里挂 StatusBar。 */}
+        <StatusBar style="light" />
+        <View style={styles.content}>
+          {visitedTabs.has('today') ? (
+            <TabPane active={activeTab === 'today'}>
+              <TodayTab
+                books={CATALOG_BOOKS.slice(0, 4)}
+                onOpenBook={handleOpenBook}
+              />
+            </TabPane>
+          ) : null}
+          {visitedTabs.has('library') ? (
+            <TabPane active={activeTab === 'library'}>
+              <LibraryTab books={CATALOG_BOOKS} onOpenBook={handleOpenBook} />
+            </TabPane>
+          ) : null}
+          {visitedTabs.has('practice') ? (
+            <TabPane active={activeTab === 'practice'}>
+              <PracticeTab onBack={handleBackToday} />
+            </TabPane>
+          ) : null}
+          {visitedTabs.has('club') ? (
+            <TabPane active={activeTab === 'club'}>
+              {/* ClubTab 在欢迎态也保持常驻挂载，欢迎页以 absoluteFill 覆盖层出现，保状态。 */}
+              <ClubTab
+                active={clubActive}
+                clubUnread={clubUnread}
+                onToggleUnread={handleToggleUnread}
+                threeKeyNav={threeKeyNav}
+                onToggleThreeKey={handleToggleThreeKey}
+                onOpenWelcome={handleOpenWelcome}
+                forceReducedMotion={forceReducedMotion}
+                onToggleReducedMotion={handleToggleReducedMotion}
+                onPoke={handlePoke}
+                bottomInset={bottomInset}
+                bootValue={bootValue}
+                sqliteValue={sqliteValue}
+              />
+              {clubWelcome ? (
+                <View style={StyleSheet.absoluteFill}>
+                  <ClubWelcome onBack={handleBackToday} onLeave={handleCloseWelcome} />
+                </View>
+              ) : null}
+            </TabPane>
+          ) : null}
+        </View>
         <BaizeTabBar
           activeTab={activeTab}
           onSelectTab={handleSelectTab}
@@ -1402,11 +1457,24 @@ export default function ShowcaseScreen(): React.JSX.Element {
           variant={tabBarVariant}
           bottomInsetOverride={threeKeyNav ? THREE_KEY_NAV_INSET : undefined}
         />
+        {/* 详情覆盖层盖住整页含底栏；抽屉仍在其上层。 */}
+        {detailBook === null ? null : (
+          <BookDetailOverlay
+            book={detailBook}
+            onClose={handleCloseDetail}
+            onStartReading={handleStartReading}
+            onStartPractice={handleStartPractice}
+            onPaperThemeChange={handlePaperThemeChange}
+          />
+        )}
         {/* 抽屉挂在底栏之后：打开时遮罩盖住整页含底栏，关闭时 box-none 不挡触摸。 */}
         <MultiDetentSpringSheet
           ref={sheetRef}
           onCheckinNote={handleCheckinNote}
           onImportItemPress={handleImportItemPress}
+          onSheetIndexChange={(index) => {
+            setCreateSheetOpen(index >= 0);
+          }}
         />
         {/* 灵动胶囊永远在最上层，不拦截下方点击。 */}
         <DynamicPillToast />
@@ -1422,6 +1490,9 @@ const styles = StyleSheet.create({
   },
   content: {
     flex: 1,
+  },
+  detailOverlay: {
+    backgroundColor: colors.baize,
   },
   scrollBody: {
     paddingBottom: 24,
@@ -1453,37 +1524,28 @@ const styles = StyleSheet.create({
     marginTop: 2,
     color: colors.ink3,
   },
-  insightLikeRow: {
+  summaryRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    columnGap: 8,
-    marginTop: 6,
+    justifyContent: 'space-between',
+    columnGap: 12,
+    paddingVertical: 6,
   },
-  insightLikeText: {
-    flex: 1,
-  },
-  insightLikeCaption: {
-    color: colors.ink3,
-  },
-  leaderboardHead: {
-    alignItems: 'flex-start',
-  },
-  leaderboardEyebrow: {
-    color: colors.ink3,
-  },
-  leaderboardScoreRow: {
-    marginTop: 8,
-  },
-  leaderboardAction: {
-    alignSelf: 'stretch',
-    marginTop: 14,
-  },
-  leaderboardList: {
-    marginTop: 10,
+  summaryLeft: {
+    flexShrink: 1,
     rowGap: 2,
   },
+  summaryCaption: {
+    color: colors.ink3,
+  },
+  summaryDivider: {
+    marginVertical: 8,
+  },
+  leaderboardList: {
+    rowGap: 0,
+  },
   leaderboardRow: {
-    minHeight: 56,
+    minHeight: 48,
     flexDirection: 'row',
     alignItems: 'center',
     columnGap: 12,
@@ -1498,46 +1560,9 @@ const styles = StyleSheet.create({
     marginTop: 2,
     color: colors.ink3,
   },
-  milestoneCard: {
+  milestonePanel: {
     alignItems: 'center',
-  },
-  milestoneNote: {
-    marginTop: 12,
-    textAlign: 'center',
-    color: colors.ink2,
-  },
-  detailRow: {
-    flexDirection: 'row',
-    columnGap: 16,
-    paddingTop: 14,
-  },
-  detailBody: {
-    flex: 1,
-  },
-  detailTitle: {
-    color: colors.ink,
-  },
-  detailMeta: {
-    marginTop: 3,
-    color: colors.ink2,
-  },
-  detailIntro: {
-    marginTop: 10,
-    color: colors.ink2,
-  },
-  insetRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    columnGap: 14,
-    marginTop: 18,
-  },
-  insetNote: {
-    flex: 1,
-    color: colors.ink2,
-  },
-  actionStack: {
-    marginTop: 22,
-    rowGap: 10,
+    paddingVertical: 4,
   },
   cardEyebrow: {
     color: colors.ink3,

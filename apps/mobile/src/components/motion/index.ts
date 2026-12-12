@@ -37,6 +37,8 @@ export type {
   PillToastPayload,
 } from './DynamicPillToast';
 
+export { preloadSkiaSerifTypeface, useCachedSkiaSerifFont } from './skiaSerifFont';
+
 export { MultiDetentSpringSheet } from './MultiDetentSpringSheet';
 export type {
   MultiDetentSpringSheetHandle,

@@ -56,7 +56,7 @@ export interface PosterCoverProps {
   readonly title?: string;
   readonly hue?: PosterHue;
   readonly motif?: PosterMotif;
-  /** 是否叠印书名；缺省按宽度自动判定（大于等于 112dp 才叠印）。 */
+  /** 是否叠印书名；缺省按宽度自动判定（大于等于 100dp 才叠印）。 */
   readonly showCoverTitle?: boolean;
   readonly style?: StyleProp<ViewStyle>;
   readonly accessibilityLabel?: string;
@@ -150,7 +150,7 @@ export const PosterCover = memo(function PosterCover({
   const trimmedTitle = useMemo(() => (title ?? '').trim(), [title]);
   const resolvedTitle = useMemo(() => clampCoverTitle(trimmedTitle), [trimmedTitle]);
   const hasTitle = resolvedTitle.length > 0;
-  const wantsTitle = showCoverTitle ?? width >= 112;
+  const wantsTitle = showCoverTitle ?? width >= 100;
   const useLarge = width >= 100 && wantsTitle && hasTitle;
   const variant = useLarge ? 'large' : 'narrow';
 
@@ -212,7 +212,7 @@ export const PosterCover = memo(function PosterCover({
       {useLarge ? (
         <SerifText
           numberOfLines={1}
-          ellipsizeMode="clip"
+          ellipsizeMode="tail"
           style={[
             styles.coverTitle,
             {

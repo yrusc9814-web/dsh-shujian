@@ -15,14 +15,18 @@
  * - 动态模糊只做纯纵向且逐列独立：每列自持 `colSigmaY`，由相邻帧位偏移差分
  *   直接赋值驱动（不每帧新建 timing），弹簧落定后必回 0，数字恢复锐利；
  * - 位数变化（如 99 → 100）时整列直接按新位数重建，不做滚动，保证不越界；
- * - 大号数字使用构建期思源宋体子集 `GlintSerifSC-Regular.ttf`（`useFont` 加载），
- *   未就绪或失败时回退系统无衬线 `matchFont`；每个数字按实测字宽在槽位内水平居中；
+ * - 大号数字使用构建期思源宋体子集 `GlintSerifSC-Regular.ttf`（模块级
+ *   typeface 单例缓存，见 `skiaSerifFont.ts`，避免每个实例重复读盘），
+ *   字体未就绪或失败时（`font === null`）回退纯 RN 文本分支；
+ * - `active` 门控：页签不可见（`active === false`）时走零 Canvas 的
+ *   RN 文本分支——不挂 Skia 滚轮、不挂 30 格 SkiaText、不挂 Blur FBO，
+ *   隐藏页签持有 0 个 Skia EGL surface，切回时零闪烁；
  * - 系统「移除动画」或展台「减弱动态」时降级：完全不挂载 Canvas 与模糊，
- *   改用 RN `<SerifText>` + `REDUCED_MOTION_DURATION_MS`（150ms）透明度过渡直接切换。
+ *   改用 RN `<SerifText>` + `REDUCED_MOTION_DURATION_MS`（150ms）透明度
+ *   过渡直接切换（仅在 active 时播放）。
  *
- * 工艺红线：数字字形优先取构建期衬线子集，回退 `matchFont({ fontFamily: 'sans-serif' })`
- * （白名单内）；颜色只取 `../../theme`，不硬编码 hex；不写 fontFamily 字面量
- * （除 `'sans-serif'`）；中文文案只用常见规范汉字。
+ * 工艺红线：数字字形优先取构建期衬线子集（模块级 typeface 缓存）；
+ * 颜色只取 `../../theme`，不硬编码 hex；中文文案只用常见规范汉字。
  */
 import { useEffect, useMemo, useRef } from 'react';
 import type { ReactElement } from 'react';
@@ -44,17 +48,15 @@ import {
   Group,
   Paint,
   Text as SkiaText,
-  matchFont,
-  useFont,
 } from '@shopify/react-native-skia';
 import type { SkFont } from '@shopify/react-native-skia';
 
-import GlintSerifSC from '../../../assets/fonts/GlintSerifSC-Regular.ttf';
 import { colors, SansText, SerifText } from '../../theme';
 import {
   REDUCED_MOTION_DURATION_MS,
   useEffectiveReducedMotion,
 } from './ReducedMotionContext';
+import { useCachedSkiaSerifFont } from './skiaSerifFont';
 
 /** 滚轮一列的 10 个 ASCII 数字（用于测量字宽与无障碍说明）。 */
 const DIGIT_TEXTS: readonly string[] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
@@ -84,10 +86,15 @@ const BLUR_VELOCITY_FACTOR = 9;
 export interface MotionBlurRollingCounterProps {
   /** 非负整数总分。 */
   readonly value: number;
-  /** 数字字号，默认 36。 */
+  /** 数字字号，默认 28。 */
   readonly fontSize?: number;
   /** 宿主底面：纸面 paper（默认）或台呢 felt。 */
   readonly surface?: 'paper' | 'felt';
+  /**
+   * 页签可见性门控，默认 true。页签可见时才挂 Skia 滚轮；
+   * tab 隐藏时走零 Canvas 的 RN 文本分支（不占 Skia surface）。
+   */
+  readonly active?: boolean;
   /** 单位标签（如「分」），由外部 RN SansText 渲染，绝不进 Skia。 */
   readonly unitLabel?: string;
   readonly style?: StyleProp<ViewStyle>;
@@ -265,30 +272,27 @@ function RollingDigits({
  */
 export function MotionBlurRollingCounter({
   value,
-  fontSize = 36,
+  fontSize = 28,
   surface = 'paper',
   unitLabel,
+  active = true,
   style,
 }: MotionBlurRollingCounterProps): ReactElement {
   const reduceMotion = useEffectiveReducedMotion();
 
-  // 数字字形来源：优先构建期思源宋体子集（与「白泽 Folio」大数字同一衬线规范），
-  // 字体尚未加载完成 / 加载失败时回退系统无衬线（白名单内）。
-  const serifFont = useFont(GlintSerifSC, fontSize);
-  const fallbackFont = useMemo(
-    () =>
-      matchFont({
-        fontFamily: 'sans-serif',
-        fontSize,
-        fontStyle: 'normal',
-        fontWeight: 'normal',
-      }),
-    [fontSize],
-  );
-  const font = serifFont ?? fallbackFont;
+  // 数字字形来源：模块级 typeface 单例缓存（skiaSerifFont.ts），按字号派生
+  // SkFont；字体尚未加载完成 / 加载失败时为 null，回退纯 RN 文本分支。
+  const font = useCachedSkiaSerifFont(fontSize);
 
-  // 字形宽度取 0..9 的最大测量宽，作为每个数字位的统一槽位宽。
+  // 降级 / 隐藏分支：减弱动态、页签隐藏或字体未就绪时，零 Canvas、
+  // 零 30 格 SkiaText、零 Blur FBO，改用 RN 文本直接渲染。
+  const fallbackMode = reduceMotion || !active || font === null;
+
+  // 字形宽度取 0..9 的最大测量宽，作为每个数字位的统一槽位宽；font 为 null 时取 0。
   const glyphWidth = useMemo(() => {
+    if (font === null) {
+      return 0;
+    }
     let maxWidth = 0;
     for (const text of DIGIT_TEXTS) {
       maxWidth = Math.max(maxWidth, font.measureText(text).width);
@@ -296,9 +300,13 @@ export function MotionBlurRollingCounter({
     return maxWidth;
   }, [font]);
 
-  // 槽位内水平居中：窄数字（如 `'1'`）按实测字宽补齐左偏移，避免整体偏左。
+  // 槽位内水平居中：窄数字（如 `'1'`）按实测字宽补齐左偏移，避免整体偏左；
+  // font 为 null 时返回全 0 数组（此时不渲染滚轮）。
   const digitXOffsets = useMemo(
-    () => DIGIT_TEXTS.map((text) => (glyphWidth - font.measureText(text).width) / 2),
+    () =>
+      font === null
+        ? DIGIT_TEXTS.map(() => 0)
+        : DIGIT_TEXTS.map((text) => (glyphWidth - font.measureText(text).width) / 2),
     [font, glyphWidth],
   );
 
@@ -307,12 +315,12 @@ export function MotionBlurRollingCounter({
   const unitColor = surface === 'felt' ? colors.onBaize2 : colors.ink2;
   // 降级路径：150ms 透明度过渡直接切换目标数字文本，不挂 Canvas、无模糊。
   // 起始透明度取 0.55 而非 0：同帧连续赋值时避免出现一帧"数字消失"；
-  // 首次挂载与初次进入降级态只对齐到 1，不播放淡入。
+  // 首次挂载不播淡入；仅「减弱动态且页签可见」时播放，其余情况（含
+  // active 切换、active=false、normal）直接把透明度置 1，切 tab 零闪烁。
   const fade = useSharedValue(1);
   const isFirstFadeRef = useRef(true);
   useEffect(() => {
-    if (!reduceMotion) {
-      // 退出降级：把透明度复位，避免下次进入降级时从旧值跳变。
+    if (!(reduceMotion && active)) {
       fade.value = 1;
       return;
     }
@@ -323,10 +331,10 @@ export function MotionBlurRollingCounter({
     }
     fade.value = 0.55;
     fade.value = withTiming(1, { duration: REDUCED_MOTION_DURATION_MS });
-  }, [fade, reduceMotion, value]);
+  }, [active, fade, reduceMotion, value]);
 
   const fallbackStyle = useAnimatedStyle(() => ({
-    opacity: reduceMotion ? fade.value : 1,
+    opacity: fallbackMode ? fade.value : 1,
   }));
 
   return (
@@ -335,7 +343,7 @@ export function MotionBlurRollingCounter({
       accessibilityRole="text"
       accessibilityLabel={`${digitText}${unitLabel ?? ''}`}
     >
-      {reduceMotion ? (
+      {fallbackMode ? (
         <Animated.View style={[styles.row, fallbackStyle]}>
           <SerifText
             style={{
@@ -352,7 +360,7 @@ export function MotionBlurRollingCounter({
             </SansText>
           )}
         </Animated.View>
-      ) : (
+      ) : font !== null ? (
         <View style={styles.row}>
           {/* 位数变化时 key 变化 → 整列重建为新位数，不做滚动、不越界 */}
           <RollingDigits
@@ -370,7 +378,7 @@ export function MotionBlurRollingCounter({
             </SansText>
           )}
         </View>
-      )}
+      ) : null}
     </View>
   );
 }

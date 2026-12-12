@@ -20,14 +20,23 @@ import { FolioSheet } from './Surfaces';
 export interface FullBaizeScreenProps {
   readonly children: ReactNode;
   readonly bottomGap?: number;
+  /**
+   * 状态栏样式：默认 'light'；传 null 时完全不渲染 StatusBar，
+   * 供多页签 keep-alive 宿主在根部统一管理。
+   */
+  readonly statusBarStyle?: 'light' | 'dark' | null;
 }
 
 /** 全台呢页：内容不自行滚动，由调用方决定滚动容器。 */
-export function FullBaizeScreen({ children, bottomGap }: FullBaizeScreenProps): ReactElement {
+export function FullBaizeScreen({
+  children,
+  bottomGap,
+  statusBarStyle = 'light',
+}: FullBaizeScreenProps): ReactElement {
   const insets = useSafeAreaInsets();
   return (
     <BaizeGround>
-      <StatusBar style="light" />
+      {statusBarStyle === null ? null : <StatusBar style={statusBarStyle} />}
       <View
         style={{
           flex: 1,
@@ -47,6 +56,11 @@ export interface SheetLedScreenProps {
   readonly sheetBar?: ReactNode;
   readonly bottomGap?: number;
   readonly contentPadding?: 'default' | 'feed';
+  /**
+   * 状态栏样式：默认 'light'；传 null 时完全不渲染 StatusBar，
+   * 供多页签 keep-alive 宿主在根部统一管理。
+   */
+  readonly statusBarStyle?: 'light' | 'dark' | null;
 }
 
 /** 台呢窄带 + 白纸（FolioSheet）页：children 自己负责滚动。 */
@@ -55,11 +69,12 @@ export function SheetLedScreen({
   sheetBar,
   bottomGap,
   contentPadding,
+  statusBarStyle = 'light',
 }: SheetLedScreenProps): ReactElement {
   const insets = useSafeAreaInsets();
   return (
     <BaizeGround>
-      <StatusBar style="light" />
+      {statusBarStyle === null ? null : <StatusBar style={statusBarStyle} />}
       <View style={{ flex: 1, paddingTop: insets.top + 6 }}>
         <View
           style={{
@@ -87,6 +102,11 @@ export interface SplitScreenProps {
   readonly figures?: ReactNode;
   readonly bottomGap?: number;
   readonly contentPadding?: 'default' | 'feed';
+  /**
+   * 状态栏样式：默认 'light'；传 null 时完全不渲染 StatusBar，
+   * 供多页签 keep-alive 宿主在根部统一管理。
+   */
+  readonly statusBarStyle?: 'light' | 'dark' | null;
 }
 
 /** 上台呢标题、下白纸内容的分屏姿态。 */
@@ -96,15 +116,16 @@ export function SplitScreen({
   figures,
   bottomGap,
   contentPadding,
+  statusBarStyle = 'light',
 }: SplitScreenProps): ReactElement {
   const insets = useSafeAreaInsets();
   return (
     <BaizeGround>
-      <StatusBar style="light" />
+      {statusBarStyle === null ? null : <StatusBar style={statusBarStyle} />}
       <View style={{ flex: 1, paddingTop: insets.top + 10 }}>
         {title}
-        {figures === undefined ? null : <View style={{ marginTop: 24 }}>{figures}</View>}
-        <View style={{ flex: 1, marginTop: 26 }}>
+        {figures === undefined ? null : <View style={{ marginTop: 14 }}>{figures}</View>}
+        <View style={{ flex: 1, marginTop: 16 }}>
           <FolioSheet style={{ flex: 1 }} padding={contentPadding} flushBottom>
             <View style={{ flex: 1, paddingBottom: bottomGap ?? insets.bottom }}>{children}</View>
           </FolioSheet>
@@ -120,6 +141,11 @@ export interface TableScreenProps {
   readonly bar?: ReactNode;
   readonly bottomPanel?: ReactNode;
   readonly bottomGap?: number;
+  /**
+   * 状态栏样式：默认 'light'；传 null 时完全不渲染 StatusBar，
+   * 供多页签 keep-alive 宿主在根部统一管理。
+   */
+  readonly statusBarStyle?: 'light' | 'dark' | null;
 }
 
 /** 桌面姿态：顶 bar + 中部 ScrollView + 可选固定底部白面板。 */
@@ -128,19 +154,20 @@ export function TableScreen({
   bar,
   bottomPanel,
   bottomGap,
+  statusBarStyle = 'light',
 }: TableScreenProps): ReactElement {
   const insets = useSafeAreaInsets();
   const hasBottomPanel = bottomPanel !== undefined && bottomPanel !== null;
   return (
     <BaizeGround>
-      <StatusBar style="light" />
+      {statusBarStyle === null ? null : <StatusBar style={statusBarStyle} />}
       <View style={{ flex: 1, paddingTop: insets.top + 6 }}>
         {bar === undefined ? null : bar}
         <ScrollView
           style={{ flex: 1 }}
           contentContainerStyle={{
-            paddingTop: 16,
-            paddingBottom: hasBottomPanel ? 18 : 18 + (bottomGap ?? insets.bottom),
+            paddingTop: 12,
+            paddingBottom: hasBottomPanel ? 12 : 16 + (bottomGap ?? insets.bottom),
           }}
           showsVerticalScrollIndicator={false}
         >
@@ -153,8 +180,8 @@ export function TableScreen({
               borderTopLeftRadius: radii.sheet,
               borderTopRightRadius: radii.sheet,
               paddingHorizontal: 20,
-              paddingTop: 18,
-              paddingBottom: 18 + (bottomGap ?? insets.bottom),
+              paddingTop: 12,
+              paddingBottom: 12 + (bottomGap ?? insets.bottom),
             }}
           >
             {bottomPanel}

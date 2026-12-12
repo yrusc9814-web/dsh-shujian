@@ -66,11 +66,11 @@ const SHEET_FEED_PADDING = 20;
 /** 海报架每行 4 本。 */
 const GRID_COLUMNS = 4;
 /** 海报架行间距。 */
-const GRID_ROW_GAP = 18;
+const GRID_ROW_GAP = 16;
 /** 详单行间距。 */
 const LIST_ROW_GAP = 14;
 /** 详单小书封宽度。 */
-const LIST_COVER_WIDTH = 52;
+const LIST_COVER_WIDTH = 40;
 /** 顶行 Chip 与内容之间的呼吸间距（dp）。 */
 const CONTENT_TOP_GAP = 16;
 /** 板上热区：32dp 的 Chip 视觉高度补到 48。 */
@@ -109,6 +109,8 @@ export function GridToListLayoutMorph({
   const reduceMotion = useEffectiveReducedMotion();
   const { width } = useWindowDimensions();
   const [mode, setMode] = useState<ShelfMorphMode>(initialMode);
+  // 是否发生过真正的模式切换：首次挂载不注册任何未使用的 layout transition。
+  const [hasSwitched, setHasSwitched] = useState(false);
 
   const shelf = resolveShelfLayout(width);
   const rows = useMemo(() => chunkBooks(books), [books]);
@@ -149,6 +151,7 @@ export function GridToListLayoutMorph({
       if (next === mode) {
         return;
       }
+      setHasSwitched(true);
       setMode(next);
       onModeChange?.(next);
     },
@@ -159,13 +162,15 @@ export function GridToListLayoutMorph({
   const modeCaption = isGrid ? '四列海报' : '通栏详单';
 
   /**
-   * 每个条目统一外包的布局动画壳：只保留 layout 弹簧重排。
+   * 每个条目统一外包的布局动画壳：只在发生过真正的模式切换后
+   * （`hasSwitched`）注册 layout 弹簧重排；初始挂载传 undefined，
+   * 不注册任何未使用的 Reanimated layout transition。
    *
    * 绝不挂 `exiting`：被卸载的旧分支子视图一旦进入退场，就会在屏幕上多驻留
    * 上百毫秒，与新模式布局重叠成残影。单容器淡入已经把切换处理干净。
    */
   const itemMotionProps = {
-    layout: springLayout,
+    layout: hasSwitched ? springLayout : undefined,
   } as const;
 
   return (
@@ -334,7 +339,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     columnGap: 14,
-    minHeight: 88,
+    minHeight: 66,
     // 上下各 7，合 14 的行间距（Hairline 居中分隔）。
     paddingVertical: LIST_ROW_GAP / 2,
   },
@@ -353,6 +358,6 @@ const styles = StyleSheet.create({
     color: colors.ink2,
   },
   listProgress: {
-    marginTop: 8,
+    marginTop: 6,
   },
 });
