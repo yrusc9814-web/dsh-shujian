@@ -212,7 +212,7 @@ export function DynamicPillToast({
             columnGap: 10,
             paddingLeft: 16,
             paddingRight: 16,
-            paddingVertical: 12,
+            paddingVertical: 10,
             borderRadius: radii.full,
             backgroundColor: colors.key,
             maxWidth: '92%',
@@ -223,8 +223,8 @@ export function DynamicPillToast({
             numberOfLines={2}
             style={{
               flexShrink: 1,
-              fontSize: 14,
-              lineHeight: 19,
+              fontSize: 13,
+              lineHeight: 18,
               fontWeight: '500',
               color: colors.sheet,
             }}
@@ -232,7 +232,7 @@ export function DynamicPillToast({
             {payload.message}
           </SansText>
           {payload.points === undefined ? null : (
-            <SerifText style={{ fontSize: 15, lineHeight: 20, color: colors.onBaize2 }}>
+            <SerifText style={{ fontSize: 14, lineHeight: 18, color: colors.onBaize2 }}>
               {payload.points}
             </SerifText>
           )}

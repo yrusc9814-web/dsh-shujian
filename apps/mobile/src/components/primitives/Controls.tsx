@@ -16,7 +16,7 @@ import type { PosterHue } from '@glint/core';
 import { colors, layout, radii } from '../../theme';
 import { SansText, SerifText } from '../../theme';
 
-const HIT_SLOP_7 = { top: 7, bottom: 7, left: 7, right: 7 } as const;
+const HIT_SLOP_8 = { top: 8, bottom: 8, left: 8, right: 8 } as const;
 const HIT_SLOP_12 = { top: 12, bottom: 12, left: 12, right: 12 } as const;
 const HIT_SLOP_TEXT_LINK = { top: 15, bottom: 15, left: 12, right: 12 } as const;
 
@@ -78,12 +78,12 @@ export function KeyCapsule({
         pressedStyle(0.85)(state),
         style,
       ]}
-      hitSlop={big ? undefined : HIT_SLOP_7}
+      hitSlop={big ? undefined : HIT_SLOP_8}
     >
       <SansText
         style={{
-          fontSize: big ? 17 : 14,
-          lineHeight: big ? 21 : 18,
+          fontSize: big ? 15 : 13,
+          lineHeight: big ? 19 : 17,
           fontWeight: '600',
           color: felt ? colors.ink : colors.sheet,
         }}
@@ -145,12 +145,12 @@ export function QuietCapsule({
         pressedStyle(0.85)(state),
         style,
       ]}
-      hitSlop={big ? undefined : HIT_SLOP_7}
+      hitSlop={big ? undefined : HIT_SLOP_8}
     >
       <SansText
         style={{
-          fontSize: big ? 17 : 14,
-          lineHeight: big ? 21 : 18,
+          fontSize: big ? 15 : 13,
+          lineHeight: big ? 19 : 17,
           fontWeight: felt ? '500' : '600',
           color: felt ? colors.baizeChipText : colors.ink,
         }}
@@ -170,7 +170,7 @@ export interface TextLinkProps {
   readonly accessibilityLabel?: string;
 }
 
-/** 文字链接：paper 用 link 色 14/500，felt 用 onBaize2 15/500；热区补到 48。 */
+/** 文字链接：paper 用 link 色 13/500，felt 用 onBaize2 13.5/500；热区补到 48。 */
 export function TextLink({
   label,
   onPress,
@@ -192,7 +192,7 @@ export function TextLink({
         variant={felt ? undefined : 'link'}
         style={[
           felt
-            ? { fontSize: 15, lineHeight: 19, fontWeight: '500', color: colors.onBaize2 }
+            ? { fontSize: 13.5, lineHeight: 18, fontWeight: '500', color: colors.onBaize2 }
             : { color: colors.link },
           style,
         ]}
@@ -262,7 +262,7 @@ export interface ChipProps {
   readonly style?: StyleProp<ViewStyle>;
 }
 
-/** 34dp 高胶囊 Chip：选中态按 surface 反转配色；热区 hitSlop 7 补到 48。 */
+/** 32dp 高胶囊 Chip：选中态按 surface 反转配色；热区 hitSlop 8 补到 48。 */
 export function Chip({
   label,
   onPress,
@@ -286,7 +286,7 @@ export function Chip({
       ? colors.ink
       : colors.ink2;
   const content = (
-    <SansText style={{ fontSize: 14, lineHeight: 18, fontWeight: '500', color: textColor }}>
+    <SansText style={{ fontSize: 13, lineHeight: 17, fontWeight: '500', color: textColor }}>
       {label}
     </SansText>
   );
@@ -295,10 +295,10 @@ export function Chip({
       <View
         style={[
           {
-            height: 34,
+            height: layout.smallCapsuleHeight,
             borderRadius: radii.full,
             backgroundColor,
-            paddingHorizontal: 15,
+            paddingHorizontal: 14,
             alignItems: 'center',
             justifyContent: 'center',
             minWidth: 48,
@@ -318,13 +318,13 @@ export function Chip({
       onPress={onPress}
       accessibilityRole="button"
       accessibilityState={{ selected }}
-      hitSlop={HIT_SLOP_7}
+      hitSlop={HIT_SLOP_8}
       style={(state) => [
         {
-          height: 34,
+          height: layout.smallCapsuleHeight,
           borderRadius: radii.full,
           backgroundColor,
-          paddingHorizontal: 15,
+          paddingHorizontal: 14,
           alignItems: 'center',
           justifyContent: 'center',
           minWidth: 48,

@@ -320,7 +320,7 @@ export const MultiDetentSpringSheet = forwardRef<
                   borderRadius: radii.input,
                   backgroundColor: colors.wash,
                   paddingHorizontal: 14,
-                  fontSize: 15,
+                  fontSize: 14,
                   color: colors.ink,
                   marginTop: 10,
                 }}

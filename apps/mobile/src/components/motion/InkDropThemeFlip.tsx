@@ -7,10 +7,10 @@
  * - 切换时序（零白闪、零 Skia 截图、零位图快照）：先 setDepartingTheme
  *   把旧主题快照入 state，再 setThemeKey 切底层，同批渲染后离场层（同一份
  *   排版用旧主题重渲染 + absoluteFill + pointerEvents none）以 200ms
- *   Easing.out(Easing.quad) 淡出，动画完成回调经 generation 序号比对防陈旧，
- *   确认后才卸载离场层；
+ *   Easing.out(Easing.quad) 淡出，动画完成回调经代数号比对防陈旧，
+ *   确认后才卸载离场层，另有 duration+80ms 定时器兜底强制卸载；
  * - 连续快速点击：先 cancelAnimation(departingOpacity)，以当前可见主题为新的
- *   departing 层重开一轮，generation 递增使上一轮回调失效；
+ *   departing 层重开一轮，代数号递增使上一轮回调失效；
  * - 三枚切换胶囊：外层 Pressable 高 48 满足最小热区，内层胶囊 34 高；选中态
  *   用宿主墨色描边，无障碍 role=button + accessibilityState.selected +
  *   明确的「切换到某纸色」标签；
@@ -96,7 +96,7 @@ const THEME_OPTIONS: readonly { readonly key: ReaderPaperKey; readonly label: st
 /** 交叉淡化常态时长（毫秒），对齐 reader-probe 的 CROSSFADE_FALLBACK_MS。 */
 const CROSSFADE_MS = 200;
 /** 胶囊可视高度；外层 Pressable 48 满足最小热区。 */
-const PILL_VISUAL_HEIGHT = 34;
+const PILL_VISUAL_HEIGHT = 32;
 /** 选中描边宽度。 */
 const PILL_SELECTED_BORDER_WIDTH = 1.2;
 /** 字号按钮外层热区边长（>= 48dp）。 */
@@ -226,6 +226,7 @@ function PaperReaderBody({
         {eyebrow}
       </SansText>
       <SerifText
+        maxFontSizeMultiplier={0}
         style={[
           styles.chapterTitle,
           {
@@ -238,6 +239,7 @@ function PaperReaderBody({
         {chapterTitle}
       </SerifText>
       <SerifText
+        maxFontSizeMultiplier={0}
         style={[
           styles.excerpt,
           {
@@ -280,10 +282,11 @@ export function InkDropThemeFlip({
   const theme: ReaderPaperTheme = readerPaperThemes[themeKey];
 
   const departingOpacity = useSharedValue(0);
-  // 防陈旧回调：每轮切换递增的代数号。动画完成回调运行在 UI 线程 worklet，
-  // SharedValue 引用共享、读到的是最新值；启动时把当前代数按值捕获进回调，
-  // 两相比较即可判定本轮是否已被新一轮切换取代。
-  const generation = useSharedValue(0);
+  // 防陈旧回调：每轮切换递增的代数号。JS 线程同步递增、按值捕获进回调，
+  // 收尾时与最新代数号比对，不一致即说明本轮已被新一轮切换取代，直接丢弃。
+  const generationRef = useRef(0);
+  // 离场层卸载兜底计时器：动画回调意外丢失时也保证离场层最终被卸载。
+  const clearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // 卸载后再收到动画完成回调时不再 setState（React 19 虽静默，但避免无效更新）。
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -291,14 +294,23 @@ export function InkDropThemeFlip({
     return () => {
       mountedRef.current = false;
       cancelAnimation(departingOpacity);
+      if (clearTimerRef.current !== null) {
+        clearTimeout(clearTimerRef.current);
+        clearTimerRef.current = null;
+      }
     };
   }, [departingOpacity]);
 
-  /** 动画完成后的收尾：仅在仍挂载时卸载离场层。 */
-  const clearDeparting = useCallback(() => {
-    if (mountedRef.current) {
-      setDepartingTheme(null);
+  /** 收尾卸载离场层：仅在仍挂载且代数号仍是本轮时执行。 */
+  const clearDepartingForGen = useCallback((gen: number) => {
+    if (!mountedRef.current || gen !== generationRef.current) {
+      return;
     }
+    if (clearTimerRef.current !== null) {
+      clearTimeout(clearTimerRef.current);
+      clearTimerRef.current = null;
+    }
+    setDepartingTheme(null);
   }, []);
 
   /** 切换到指定纸色：先快照旧主题，再切底层，最后启动离场层淡出。 */
@@ -307,32 +319,45 @@ export function InkDropThemeFlip({
       if (nextKey === themeKey) {
         return;
       }
+      generationRef.current += 1;
+      const myGeneration = generationRef.current;
+      if (clearTimerRef.current !== null) {
+        clearTimeout(clearTimerRef.current);
+        clearTimerRef.current = null;
+      }
       cancelAnimation(departingOpacity);
-      generation.value += 1;
-      const myGeneration = generation.value;
+      departingOpacity.value = 1;
       // setDepartingTheme 与 setThemeKey 同批提交：提交后首帧就是
       // 「新纸底 + 旧内容快照叠满」，不存在白底帧。
       setDepartingTheme(theme);
       setThemeKey(nextKey);
-      departingOpacity.value = 1;
-      departingOpacity.value = withTiming(
-        0,
-        {
-          duration: reduceMotion ? REDUCED_MOTION_DURATION_MS : CROSSFADE_MS,
-          easing: Easing.out(Easing.quad),
-        },
-        (finished) => {
-          'worklet';
-          // 非正常结束（被 cancelAnimation 打断）或已被新一轮切换取代：不卸载。
-          if (!finished || myGeneration !== generation.value) {
-            return;
-          }
-          runOnJS(clearDeparting)();
-        },
-      );
+      const duration = reduceMotion ? REDUCED_MOTION_DURATION_MS : CROSSFADE_MS;
+      clearTimerRef.current = setTimeout(() => {
+        clearDepartingForGen(myGeneration);
+      }, duration + 80);
+      requestAnimationFrame(() => {
+        if (!mountedRef.current || myGeneration !== generationRef.current) {
+          return;
+        }
+        departingOpacity.value = withTiming(
+          0,
+          {
+            duration,
+            easing: Easing.out(Easing.quad),
+          },
+          (finished) => {
+            'worklet';
+            // 非正常结束（被 cancelAnimation 打断）或已被新一轮切换取代：不卸载。
+            if (!finished) {
+              return;
+            }
+            runOnJS(clearDepartingForGen)(myGeneration);
+          },
+        );
+      });
       onThemeChange?.(nextKey);
     },
-    [clearDeparting, departingOpacity, generation, onThemeChange, reduceMotion, theme, themeKey],
+    [clearDepartingForGen, departingOpacity, onThemeChange, reduceMotion, theme, themeKey],
   );
 
   const departingStyle = useAnimatedStyle(() => ({ opacity: departingOpacity.value }));
@@ -365,18 +390,6 @@ export function InkDropThemeFlip({
   const canDecrease = fontSize > READER_FONT_SIZE_MIN;
   const canIncrease = fontSize < READER_FONT_SIZE_MAX;
   const isDefaultFontSize = fontSize === READER_FONT_SIZE_DEFAULT;
-
-  // 卡片底色随纸色切换；纯白卡片在纯白宿主纸上补一道细边，边界才看得清。
-  const cardThemeStyle = useMemo(
-    () =>
-      themeKey === 'white'
-        ? [
-            styles.cardWhiteEdge,
-            { backgroundColor: theme.paper, borderColor: colors.hairline },
-          ]
-        : { backgroundColor: theme.paper },
-    [theme.paper, themeKey],
-  );
 
   const pillRow = useMemo(
     () => (
@@ -456,7 +469,7 @@ export function InkDropThemeFlip({
     <View style={style}>
       {pillRow}
       <View style={styles.fontRowSlot}>{fontSizeRow}</View>
-      <View style={[styles.card, cardThemeStyle]}>
+      <View collapsable={false} style={[styles.card, { backgroundColor: theme.paper }]}>
         <PaperReaderBody
           theme={theme}
           eyebrow={eyebrow}
@@ -481,6 +494,11 @@ export function InkDropThemeFlip({
             />
           </Animated.View>
         )}
+        {/* 静态描边层：borderWidth 跨渲染恒定，颜色随纸色，绝无动态 borderWidth */}
+        <View
+          pointerEvents="none"
+          style={[styles.cardEdgeOverlay, { borderColor: theme.hairline }]}
+        />
       </View>
     </View>
   );
@@ -559,8 +577,8 @@ const styles = StyleSheet.create({
     columnGap: 2,
   },
   fontValueNumber: {
-    fontSize: 20,
-    lineHeight: 24,
+    fontSize: 16,
+    lineHeight: 20,
     color: colors.ink,
     textAlign: 'center',
   },
@@ -574,7 +592,13 @@ const styles = StyleSheet.create({
     borderRadius: radii.card,
     overflow: 'hidden',
   },
-  cardWhiteEdge: {
+  cardEdgeOverlay: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    borderRadius: radii.card,
     borderWidth: StyleSheet.hairlineWidth,
   },
   departingFill: {

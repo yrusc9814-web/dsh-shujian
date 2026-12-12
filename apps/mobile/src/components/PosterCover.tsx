@@ -28,18 +28,18 @@ const COVER_TITLE_ELLIPSIS = '…';
 /** 大封面标题的最小字号（dp）。 */
 const COVER_TITLE_MIN_FONT_SIZE = 10;
 /** 大封面标题的字号上界（dp），防止超宽封面把标题撑得过大。 */
-const COVER_TITLE_MAX_FONT_SIZE = 17;
+const COVER_TITLE_MAX_FONT_SIZE = 15;
 /** 标题字号相对封面宽度的比例。 */
-const COVER_TITLE_FONT_RATIO = 0.105;
+const COVER_TITLE_FONT_RATIO = 0.098;
 /** 标题行高相对字号的比例。 */
-const COVER_TITLE_LINE_HEIGHT_RATIO = 1.15;
+const COVER_TITLE_LINE_HEIGHT_RATIO = 1.18;
 /**
  * 标题距封面底边的基础留白比例。
  *
  * 内框底线距底 `width * 0.05`（viewBox y = 136/141），图案底界距底 `width * 0.25`
  * （y = 116/141）；标题必须落在两者之间的留白带里，绝不能压在框线上。
  */
-const COVER_TITLE_BOTTOM_RATIO = 0.085;
+const COVER_TITLE_BOTTOM_RATIO = 0.09;
 /** 留白带中线的比例：`width * 0.15` 再减去半个行高，恰好让文字居中且不贴线。 */
 const COVER_TITLE_BAND_RATIO = 0.15;
 /** 极窄封面的圆角（dp）：小于等于该宽度时不再按比例放大。 */
@@ -56,7 +56,7 @@ export interface PosterCoverProps {
   readonly title?: string;
   readonly hue?: PosterHue;
   readonly motif?: PosterMotif;
-  /** 是否叠印书名；缺省按宽度自动判定（大于等于 120dp 才叠印）。 */
+  /** 是否叠印书名；缺省按宽度自动判定（大于等于 112dp 才叠印）。 */
   readonly showCoverTitle?: boolean;
   readonly style?: StyleProp<ViewStyle>;
   readonly accessibilityLabel?: string;
@@ -150,7 +150,7 @@ export const PosterCover = memo(function PosterCover({
   const trimmedTitle = useMemo(() => (title ?? '').trim(), [title]);
   const resolvedTitle = useMemo(() => clampCoverTitle(trimmedTitle), [trimmedTitle]);
   const hasTitle = resolvedTitle.length > 0;
-  const wantsTitle = showCoverTitle ?? width >= 120;
+  const wantsTitle = showCoverTitle ?? width >= 112;
   const useLarge = width >= 100 && wantsTitle && hasTitle;
   const variant = useLarge ? 'large' : 'narrow';
 
@@ -172,7 +172,7 @@ export const PosterCover = memo(function PosterCover({
   // 上下留白匀称，绝不压住 116/141 处图案或 136/141 处内框线。
   const titleBottom = Math.max(
     width * COVER_TITLE_BOTTOM_RATIO,
-    width * COVER_TITLE_BAND_RATIO - lineHeight / 2,
+    Math.round(width * COVER_TITLE_BAND_RATIO - lineHeight / 2),
   );
 
   return (
@@ -275,6 +275,7 @@ const styles = StyleSheet.create({
   coverTitle: {
     position: 'absolute',
     textAlign: 'center',
+    includeFontPadding: false,
   },
   insetFrame: {
     alignSelf: 'flex-start',

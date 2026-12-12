@@ -74,8 +74,8 @@ const ROW_FADE_OFFSET = 10;
 const WEEKDAY_LABELS: readonly string[] = ['一', '二', '三', '四', '五', '六', '日'];
 /** 默认已打卡日期。 */
 const DEFAULT_CHECKED_DAYS: readonly number[] = [1, 2, 3, 4, 5, 8, 9, 10, 11];
-/** 板外热区：34dp 的 Chip 视觉高度补到 48。 */
-const HIT_SLOP_7 = { top: 7, bottom: 7, left: 7, right: 7 } as const;
+/** 板外热区：32dp 的 Chip 视觉高度补到 48。 */
+const HIT_SLOP_8 = { top: 8, bottom: 8, left: 8, right: 8 } as const;
 
 /** CalendarRow 的 props：共享值、是否今天所在行、是否降级与是否可交互。 */
 interface CalendarRowProps {
@@ -210,7 +210,7 @@ export function CalendarWeekMonthMorph({
           onPress={toggleMode}
           accessibilityRole="button"
           accessibilityLabel={toggleLabel}
-          hitSlop={HIT_SLOP_7}
+          hitSlop={HIT_SLOP_8}
           style={({ pressed }) => (pressed ? styles.pressed : null)}
         >
           <Chip label={modeLabel} selected />
@@ -362,8 +362,8 @@ const styles = StyleSheet.create({
     borderColor: colors.ink,
   },
   cellNumber: {
-    fontSize: 17,
-    lineHeight: 22,
+    fontSize: 15,
+    lineHeight: 20,
   },
   checkedNumber: {
     color: colors.sheet,

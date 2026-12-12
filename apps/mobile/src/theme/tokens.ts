@@ -202,13 +202,13 @@ export const layout = {
   /** Tab Bar 本体高度（不含底部安全区）。 */
   tabBarHeight: 58,
   /** 纸上的大实心键（Key Capsule）高度。 */
-  keyCapsuleHeight: 54,
+  keyCapsuleHeight: 48,
   /** 台呢上的大实心键高度（比纸上高 2dp）。 */
-  keyCapsuleFeltHeight: 56,
+  keyCapsuleFeltHeight: 50,
   /** 小键 / chip 的高度。 */
-  smallCapsuleHeight: 34,
+  smallCapsuleHeight: 32,
   /** 输入框高度。 */
-  inputHeight: 50,
+  inputHeight: 48,
   /** 书封纵横比（1 : 1.41）。 */
   coverAspectRatio: 1.41,
   /** Inset Cover 的纯白外边宽度（DESIGN.md §6「Laid on top」）。 */
@@ -241,21 +241,21 @@ export const insetCoverShadow = {
  */
 export const typography = {
   // ---- Serif：命名（屏幕、章节、人名、数字）----
-  sectionHead: { fontRole: 'serif', fontSize: 23, lineHeight: 28 },
-  factFigure: { fontRole: 'serif', fontSize: 22, lineHeight: 27 },
-  name: { fontRole: 'serif', fontSize: 19.5, lineHeight: 25 },
-  shelfTitle: { fontRole: 'serif', fontSize: 14.5, lineHeight: 19 },
+  sectionHead: { fontRole: 'serif', fontSize: 19, lineHeight: 24 },
+  factFigure: { fontRole: 'serif', fontSize: 19, lineHeight: 24 },
+  name: { fontRole: 'serif', fontSize: 16, lineHeight: 21 },
+  shelfTitle: { fontRole: 'serif', fontSize: 13, lineHeight: 17 },
 
   // ---- Sans：描述（说明、署名、动作、链接、元信息）----
-  barTitle: { fontRole: 'sans', fontSize: 17, lineHeight: 21, fontWeight: '600' },
-  body: { fontRole: 'sans', fontSize: 15, lineHeight: 22, fontWeight: '400' },
-  byline: { fontRole: 'sans', fontSize: 15, lineHeight: 20 },
-  action: { fontRole: 'sans', fontSize: 14, lineHeight: 18 },
-  link: { fontRole: 'sans', fontSize: 14, lineHeight: 18, fontWeight: '500' },
-  meta: { fontRole: 'sans', fontSize: 13.5, lineHeight: 18, fontWeight: '400' },
-  caption: { fontRole: 'sans', fontSize: 11.5, lineHeight: 15 },
-  eyebrow: { fontRole: 'sans', fontSize: 11.5, lineHeight: 14, fontWeight: '600', letterSpacing: 1.1 },
-  tabLabel: { fontRole: 'sans', fontSize: 10.5, lineHeight: 13 },
+  barTitle: { fontRole: 'sans', fontSize: 15.5, lineHeight: 20, fontWeight: '600' },
+  body: { fontRole: 'sans', fontSize: 13.5, lineHeight: 20, fontWeight: '400' },
+  byline: { fontRole: 'sans', fontSize: 13.5, lineHeight: 18 },
+  action: { fontRole: 'sans', fontSize: 13, lineHeight: 17 },
+  link: { fontRole: 'sans', fontSize: 13, lineHeight: 17, fontWeight: '500' },
+  meta: { fontRole: 'sans', fontSize: 12, lineHeight: 17, fontWeight: '400' },
+  caption: { fontRole: 'sans', fontSize: 11, lineHeight: 15 },
+  eyebrow: { fontRole: 'sans', fontSize: 10.5, lineHeight: 13, fontWeight: '600', letterSpacing: 1.0 },
+  tabLabel: { fontRole: 'sans', fontSize: 10, lineHeight: 13 },
 } as const;
 
 /** 响应式字阶档位：`> 402` 为 wide，`375..402` 为 regular，`< 375` 为 narrow。 */
@@ -312,34 +312,34 @@ interface ResponsiveTypeSteps {
 /**
  * 硬规格字阶表（DESIGN.md 第 8 节 + 真机 360dp 档）。
  *
- * - wide（> 402，430–440 基准）：52/55 · 42/46 · 50/50 · 35/38 · 31/35
- * - regular（375..402，390–402 基准）：46/49 · 38/42 · 44/44 · 32/35 · 28/32
- * - narrow（< 375，主力测试机 360dp）：42/45 · 34/38 · 40/40 · 28/32 · 25/29
+ * - wide（> 402，430–440 基准）：42/46 · 34/38 · 40/42 · 28/32 · 24/28
+ * - regular（375..402，390–402 基准）：38/42 · 31/35 · 36/38 · 25/29 · 22/26
+ * - narrow（< 375，主力测试机 360dp）：34/38 · 28/32 · 32/34 · 22/26 · 20/24
  *
  * 注：DESIGN.md §8 里 375pt 的中间值（44/36/42/30/26）已被 regular 档吸收——
- * 375 落在 regular 区间内，采用 46/38/44/32/28，偏大一档，待真机微调时只改本表。
+ * 375 落在 regular 区间内，采用 38/31/36/25/22，偏大一档，待真机微调时只改本表。
  */
 const RESPONSIVE_TYPE_STEPS: Readonly<Record<TypeTier, ResponsiveTypeSteps>> = {
   wide: {
-    welcome: { fontSize: 52, lineHeight: 55 },
-    screenTitle: { fontSize: 42, lineHeight: 46 },
-    feltFigure: { fontSize: 50, lineHeight: 50 },
-    cardTitle: { fontSize: 35, lineHeight: 38 },
-    headline: { fontSize: 31, lineHeight: 35 },
+    welcome: { fontSize: 42, lineHeight: 46 },
+    screenTitle: { fontSize: 34, lineHeight: 38 },
+    feltFigure: { fontSize: 40, lineHeight: 42 },
+    cardTitle: { fontSize: 28, lineHeight: 32 },
+    headline: { fontSize: 24, lineHeight: 28 },
   },
   regular: {
-    welcome: { fontSize: 46, lineHeight: 49 },
-    screenTitle: { fontSize: 38, lineHeight: 42 },
-    feltFigure: { fontSize: 44, lineHeight: 44 },
-    cardTitle: { fontSize: 32, lineHeight: 35 },
-    headline: { fontSize: 28, lineHeight: 32 },
+    welcome: { fontSize: 38, lineHeight: 42 },
+    screenTitle: { fontSize: 31, lineHeight: 35 },
+    feltFigure: { fontSize: 36, lineHeight: 38 },
+    cardTitle: { fontSize: 25, lineHeight: 29 },
+    headline: { fontSize: 22, lineHeight: 26 },
   },
   narrow: {
-    welcome: { fontSize: 42, lineHeight: 45 },
-    screenTitle: { fontSize: 34, lineHeight: 38 },
-    feltFigure: { fontSize: 40, lineHeight: 40 },
-    cardTitle: { fontSize: 28, lineHeight: 32 },
-    headline: { fontSize: 25, lineHeight: 29 },
+    welcome: { fontSize: 34, lineHeight: 38 },
+    screenTitle: { fontSize: 28, lineHeight: 32 },
+    feltFigure: { fontSize: 32, lineHeight: 34 },
+    cardTitle: { fontSize: 22, lineHeight: 26 },
+    headline: { fontSize: 20, lineHeight: 24 },
   },
 };
 

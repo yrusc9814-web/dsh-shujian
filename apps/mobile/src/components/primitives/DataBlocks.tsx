@@ -41,7 +41,7 @@ export function FigureTrio({ items }: FigureTrioProps): ReactElement {
               <View
                 style={{
                   width: 1,
-                  height: 70,
+                  height: 54,
                   backgroundColor: colors.baizeHairline,
                 }}
               />
@@ -73,7 +73,7 @@ export function FigureTrio({ items }: FigureTrioProps): ReactElement {
               </View>
               <SansText
                 numberOfLines={1}
-                style={{ marginTop: 3, fontSize: 13, lineHeight: 17, color: colors.onBaize2 }}
+                style={{ marginTop: 3, fontSize: 12, lineHeight: 16, color: colors.onBaize2 }}
               >
                 {item.label}
               </SansText>
@@ -108,7 +108,7 @@ export function FactTrio({ items }: FactTrioProps): ReactElement {
           </SerifText>
           <SansText
             numberOfLines={1}
-            style={{ marginTop: 3, fontSize: 12.5, lineHeight: 17, color: colors.ink2 }}
+            style={{ marginTop: 3, fontSize: 11.5, lineHeight: 16, color: colors.ink2 }}
           >
             {item.label}
           </SansText>

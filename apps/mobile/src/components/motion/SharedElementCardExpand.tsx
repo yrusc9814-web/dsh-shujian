@@ -506,9 +506,9 @@ const styles = StyleSheet.create({
   card: {
     flexDirection: 'row',
     columnGap: 14,
-    // 常态卡自然高度已超过 96dp，远超 48dp 最小热区。
-    minHeight: 96,
-    padding: 16,
+    // 常态卡自然高度已超过 86dp，远超 48dp 最小热区。
+    minHeight: 86,
+    padding: 14,
     borderRadius: radii.card,
     backgroundColor: colors.sheet,
   },
@@ -524,8 +524,8 @@ const styles = StyleSheet.create({
   },
   quote: {
     marginTop: 4,
-    fontSize: 19.5,
-    lineHeight: 25,
+    fontSize: 16,
+    lineHeight: 22,
     color: colors.ink,
   },
   source: {
@@ -562,8 +562,8 @@ const styles = StyleSheet.create({
   },
   expandedQuote: {
     marginTop: 10,
-    fontSize: 26,
-    lineHeight: 34,
+    fontSize: 21,
+    lineHeight: 29,
     color: colors.ink,
   },
   expandedHairline: {

@@ -73,8 +73,8 @@ const LIST_ROW_GAP = 14;
 const LIST_COVER_WIDTH = 52;
 /** 顶行 Chip 与内容之间的呼吸间距（dp）。 */
 const CONTENT_TOP_GAP = 16;
-/** 板上热区：34dp 的 Chip 视觉高度补到 48。 */
-const HIT_SLOP_7 = { top: 7, bottom: 7, left: 7, right: 7 } as const;
+/** 板上热区：32dp 的 Chip 视觉高度补到 48。 */
+const HIT_SLOP_8 = { top: 8, bottom: 8, left: 8, right: 8 } as const;
 
 /** 按 4 本切行，空数组返回空行表。 */
 function chunkBooks(books: readonly ShelfMorphBook[]): readonly (readonly ShelfMorphBook[])[] {
@@ -297,7 +297,7 @@ function ChipButton({ label, selected, onPress }: ChipButtonProps): ReactElement
       accessibilityRole="button"
       accessibilityLabel={selected ? label : `切换为${label}`}
       accessibilityState={{ selected }}
-      hitSlop={HIT_SLOP_7}
+      hitSlop={HIT_SLOP_8}
       style={({ pressed }) => (pressed ? styles.pressed : null)}
     >
       <Chip label={label} selected={selected} />

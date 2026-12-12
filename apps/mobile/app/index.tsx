@@ -535,7 +535,7 @@ function LibraryTab({
           count="二十册"
           subtitle="横向拖动书架换册，轻点中心书封翻开；两侧书封可轻点居中。"
         />
-        <View style={styles.sectionGap}>
+        <View style={styles.shelfSectionGap}>
           <Vinyl3dPerspectiveShelf
             initialIndex={shelfInitialIndex}
             onFocusChange={handleVinylFocus}
@@ -866,7 +866,7 @@ function LeaderboardPanel({
           <MotionBlurRollingCounter
             value={me?.score ?? 0}
             unitLabel="分"
-            fontSize={44}
+            fontSize={36}
           />
         </View>
         <View style={styles.leaderboardAction}>
@@ -1427,10 +1427,13 @@ const styles = StyleSheet.create({
     paddingBottom: 24,
   },
   sectionGap: {
-    paddingTop: 14,
+    paddingTop: 10,
+  },
+  shelfSectionGap: {
+    paddingTop: 6,
   },
   sectionDivider: {
-    marginVertical: 20,
+    marginVertical: 14,
   },
   rowGroup: {
     paddingTop: 4,
@@ -1549,8 +1552,8 @@ const styles = StyleSheet.create({
   cardPrompt: {
     marginTop: 8,
     marginBottom: 16,
-    fontSize: 28,
-    lineHeight: 34,
+    fontSize: 20,
+    lineHeight: 27,
     color: colors.ink,
   },
   cardDivider: {
@@ -1564,7 +1567,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     columnGap: 12,
-    minHeight: 54,
+    minHeight: 48,
     paddingHorizontal: 14,
     borderRadius: radii.well,
     borderWidth: 1.5,
@@ -1578,8 +1581,8 @@ const styles = StyleSheet.create({
   },
   optionLabel: {
     flex: 1,
-    fontSize: 15,
-    lineHeight: 21,
+    fontSize: 14,
+    lineHeight: 20,
     color: colors.ink2,
   },
   optionLabelCorrect: {

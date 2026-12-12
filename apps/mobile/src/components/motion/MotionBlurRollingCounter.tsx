@@ -84,7 +84,7 @@ const BLUR_VELOCITY_FACTOR = 9;
 export interface MotionBlurRollingCounterProps {
   /** 非负整数总分。 */
   readonly value: number;
-  /** 数字字号，默认 44。 */
+  /** 数字字号，默认 36。 */
   readonly fontSize?: number;
   /** 宿主底面：纸面 paper（默认）或台呢 felt。 */
   readonly surface?: 'paper' | 'felt';
@@ -265,7 +265,7 @@ function RollingDigits({
  */
 export function MotionBlurRollingCounter({
   value,
-  fontSize = 44,
+  fontSize = 36,
   surface = 'paper',
   unitLabel,
   style,
@@ -385,8 +385,8 @@ const styles = StyleSheet.create({
     columnGap: 6,
   },
   unitBase: {
-    fontSize: 15,
-    lineHeight: 20,
+    fontSize: 13.5,
+    lineHeight: 18,
   },
   scoreHost: {
     minWidth: 40,
@@ -402,7 +402,7 @@ const styles = StyleSheet.create({
 export interface AnimatedLeaderboardScoreTextProps {
   /** 非负整数分值。 */
   readonly value: number;
-  /** 字号，默认 17。 */
+  /** 字号，默认 15.5。 */
   readonly fontSize?: number;
   /** 宿主底面：纸面 paper（默认）或台呢 felt。 */
   readonly surface?: 'paper' | 'felt';
@@ -426,7 +426,7 @@ const LEADERBOARD_DURATION_MS = 180;
  */
 export function AnimatedLeaderboardScoreText({
   value,
-  fontSize = 17,
+  fontSize = 15.5,
   surface = 'paper',
   style,
 }: AnimatedLeaderboardScoreTextProps): ReactElement {

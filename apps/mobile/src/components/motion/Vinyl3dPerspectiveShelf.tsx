@@ -20,7 +20,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactElement } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 import type { StyleProp, ViewStyle } from 'react-native';
-import { BookOpen, ChevronLeft, ChevronRight } from 'lucide-react-native';
+import { ChevronLeft, ChevronRight } from 'lucide-react-native';
 import Animated, {
   Easing,
   runOnJS,
@@ -36,7 +36,7 @@ import type { PosterHue, PosterMotif } from '@glint/core';
 
 import { colors, SansText, SerifText, spacing } from '../../theme';
 import { PosterCover } from '../PosterCover';
-import { Hairline, RoundKey } from '../primitives';
+import { RoundKey } from '../primitives';
 import { REDUCED_MOTION_DURATION_MS, useEffectiveReducedMotion } from './ReducedMotionContext';
 
 /** 书架上一本书的数据。 */
@@ -255,8 +255,8 @@ export interface Vinyl3dPerspectiveShelfProps {
 const COVER_WIDTH = 116;
 /** 书封高度（dp）。 */
 const COVER_HEIGHT = COVER_WIDTH * 1.41;
-/** 舞台高度：书封高度加上下各 28 的呼吸位，约 220。 */
-const STAGE_HEIGHT = COVER_HEIGHT + 56;
+/** 舞台高度：书封高度加上下各 8 的呼吸位，约 172。 */
+const STAGE_HEIGHT = COVER_HEIGHT + 16;
 /** 书封在舞台内的顶部偏移（垂直居中）。 */
 const STAGE_TOP = (STAGE_HEIGHT - COVER_HEIGHT) / 2;
 /** 相邻书封的横向步距（dp）。 */
@@ -359,7 +359,7 @@ const ShelfBookPoster = memo(function ShelfBookPoster({
           title={book.title}
           hue={book.hue}
           motif={book.motif}
-          showCoverTitle={false}
+          showCoverTitle
         />
       </Pressable>
     </Animated.View>
@@ -562,6 +562,7 @@ export function Vinyl3dPerspectiveShelf({
         <View style={styles.controlsRow}>
           <RoundKey
             icon={ChevronLeft}
+            size={36}
             onPress={goPrev}
             accessibilityLabel="上一册"
             surface={surface}
@@ -570,25 +571,24 @@ export function Vinyl3dPerspectiveShelf({
             <SansText variant="caption" style={{ color: captionColor }}>
               {positionLabel}
             </SansText>
+            <Pressable
+              onPress={handleOpenBook}
+              hitSlop={{ top: 10, bottom: 10, left: 8, right: 8 }}
+              accessibilityRole="button"
+              accessibilityLabel="翻看这本书"
+            >
+              <SansText variant="link" style={{ color: felt ? colors.onBaize2 : colors.link }}>
+                翻看
+              </SansText>
+            </Pressable>
           </View>
           <RoundKey
             icon={ChevronRight}
+            size={36}
             onPress={goNext}
             accessibilityLabel="下一册"
             surface={surface}
           />
-        </View>
-        <Hairline surface={surface} style={styles.infoHairline} />
-        <View style={styles.openRow}>
-          <RoundKey
-            icon={BookOpen}
-            onPress={handleOpenBook}
-            accessibilityLabel="翻看这本书"
-            surface={surface}
-          />
-          <SansText variant="caption" style={{ color: captionColor }}>
-            翻看这本书
-          </SansText>
         </View>
       </View>
     </View>
@@ -617,7 +617,7 @@ const styles = StyleSheet.create({
   },
   info: {
     alignItems: 'center',
-    marginTop: spacing.s8,
+    marginTop: spacing.s4,
     rowGap: spacing.s2,
   },
   controlsRow: {
@@ -625,20 +625,13 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     alignSelf: 'stretch',
-    marginTop: spacing.s8,
+    marginTop: spacing.s6,
   },
   controlsMeta: {
     flex: 1,
-    alignItems: 'center',
-  },
-  infoHairline: {
-    alignSelf: 'stretch',
-    marginTop: spacing.s12,
-  },
-  openRow: {
     flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'center',
     columnGap: spacing.s8,
-    marginTop: spacing.s6,
   },
 });

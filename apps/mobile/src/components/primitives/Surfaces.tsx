@@ -46,9 +46,9 @@ export function FolioSheet({
           backgroundColor: colors.sheet,
           borderTopLeftRadius: flushTop ? 0 : radii.sheet,
           borderTopRightRadius: flushTop ? 0 : radii.sheet,
-          paddingTop: 24,
+          paddingTop: 18,
           paddingHorizontal: padding === 'feed' ? 20 : 24,
-          paddingBottom: flushBottom ? 0 : 24,
+          paddingBottom: flushBottom ? 0 : 20,
         },
         style,
       ]}
@@ -106,14 +106,14 @@ export interface DateTileProps {
   readonly style?: StyleProp<ViewStyle>;
 }
 
-/** 日期瓷砖：50×54 暖米圆角块，上周几、下日期。 */
+/** 日期瓷砖：46×50 暖米圆角块，上周几、下日期。 */
 export function DateTile({ weekday, day, style }: DateTileProps): ReactElement {
   return (
     <View
       style={[
         {
-          width: 50,
-          height: 54,
+          width: 46,
+          height: 50,
           backgroundColor: colors.wash,
           borderRadius: radii.well,
           alignItems: 'center',
@@ -123,11 +123,11 @@ export function DateTile({ weekday, day, style }: DateTileProps): ReactElement {
       ]}
     >
       <SansText
-        style={{ fontSize: 10, lineHeight: 14, fontWeight: '600', color: colors.ink2, letterSpacing: 0.8 }}
+        style={{ fontSize: 9.5, lineHeight: 13, fontWeight: '600', color: colors.ink2, letterSpacing: 0.8 }}
       >
         {weekday}
       </SansText>
-      <SerifText style={{ fontSize: 23, lineHeight: 27, color: colors.ink }}>{day}</SerifText>
+      <SerifText style={{ fontSize: 19, lineHeight: 23, color: colors.ink }}>{day}</SerifText>
     </View>
   );
 }
@@ -252,7 +252,7 @@ export function FeltTitleBlock({ title, subtitle, trailing }: FeltTitleBlockProp
             {title}
           </SerifText>
           {subtitle === undefined ? null : (
-            <SansText style={{ marginTop: 4, fontSize: 15, lineHeight: 20, color: colors.onBaize2 }}>
+            <SansText style={{ marginTop: 4, fontSize: 13, lineHeight: 18, color: colors.onBaize2 }}>
               {subtitle}
             </SansText>
           )}
@@ -278,13 +278,13 @@ export function FeltBar({ left, label, right }: FeltBarProps): ReactElement {
         flexDirection: 'row',
         alignItems: 'center',
         justifyContent: 'space-between',
-        minHeight: 56,
+        minHeight: 52,
         paddingHorizontal: 16,
       }}
     >
       <View style={{ minWidth: 44, alignItems: 'flex-start' }}>{left === undefined ? null : left}</View>
       {label === undefined ? null : (
-        <SansText style={{ fontSize: 15, lineHeight: 19, fontWeight: '500', color: colors.onBaize2 }}>
+        <SansText style={{ fontSize: 13.5, lineHeight: 18, fontWeight: '500', color: colors.onBaize2 }}>
           {label}
         </SansText>
       )}
@@ -309,7 +309,7 @@ export function SheetBar({ title, mark, trailing, style }: SheetBarProps): React
     <View style={[{ paddingBottom: 0 }, style]}>
       <View
         style={{
-          height: 60,
+          height: 54,
           flexDirection: 'row',
           alignItems: 'center',
           paddingHorizontal: 20,
@@ -320,8 +320,8 @@ export function SheetBar({ title, mark, trailing, style }: SheetBarProps): React
           numberOfLines={1}
           style={{
             flexShrink: 1,
-            fontSize: 17,
-            lineHeight: 21,
+            fontSize: 15.5,
+            lineHeight: 20,
             fontWeight: '600',
             color: colors.ink,
           }}

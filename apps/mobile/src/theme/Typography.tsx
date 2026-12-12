@@ -141,13 +141,14 @@ export interface SerifTextProps extends Omit<TextProps, 'style'> {
  * 样式叠加顺序：角色 → 调用方 style → `SERIF_LOCK`。锁定项永远最后生效。
  */
 export const SerifText = forwardRef<Text, SerifTextProps>(function SerifText(
-  { style, variant, ...rest },
+  { style, variant, maxFontSizeMultiplier, ...rest },
   ref,
 ) {
   return (
     <Text
       {...rest}
       ref={ref}
+      maxFontSizeMultiplier={maxFontSizeMultiplier ?? 1.1}
       style={[variant === undefined ? null : serifVariantStyles[variant], style, SERIF_LOCK]}
     />
   );
@@ -164,10 +165,15 @@ export interface SansTextProps extends TextProps {
  * 样式叠加顺序：角色 → 调用方 style，因此调用方可以正常覆盖字号 / 颜色 / 字重。
  */
 export const SansText = forwardRef<Text, SansTextProps>(function SansText(
-  { style, variant, ...rest },
+  { style, variant, maxFontSizeMultiplier, ...rest },
   ref,
 ) {
   return (
-    <Text {...rest} ref={ref} style={[variant === undefined ? null : sansVariantStyles[variant], style]} />
+    <Text
+      {...rest}
+      ref={ref}
+      maxFontSizeMultiplier={maxFontSizeMultiplier ?? 1.1}
+      style={[variant === undefined ? null : sansVariantStyles[variant], style]}
+    />
   );
 });
