@@ -22,9 +22,9 @@ import BottomSheet, {
   BottomSheetTextInput,
   type BottomSheetBackdropProps,
 } from '@gorhom/bottom-sheet';
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactElement } from 'react';
-import { Pressable, StyleSheet, View } from 'react-native';
+import { Keyboard, Pressable, StyleSheet, View } from 'react-native';
 import { ArrowUp, Sparkles } from 'lucide-react-native';
 
 import { getErrorCopy } from '@glint/core';
@@ -101,6 +101,28 @@ export function AiCompanionSheet({
 }: AiCompanionSheetProps): ReactElement {
   const [question, setQuestion] = useState('');
   const [saving, setSaving] = useState(false);
+  /** 软键盘高度：仅在 Android 上由系统给出（iOS 不触发，恒为 0）。 */
+  const [keyboardHeight, setKeyboardHeight] = useState(0);
+  const sheetRef = useRef<BottomSheet>(null);
+
+  useEffect(() => {
+    const show = Keyboard.addListener('keyboardDidShow', (event) => {
+      const height = Math.max(0, Math.round(event.endCoordinates.height));
+      setKeyboardHeight(height);
+      // 键盘弹起时抬到最高吸附点，正文与固定输入行都让在键盘上方。
+      if (height > 0) {
+        sheetRef.current?.snapToIndex(1);
+      }
+    });
+    const hide = Keyboard.addListener('keyboardDidHide', () => {
+      setKeyboardHeight(0);
+      sheetRef.current?.snapToIndex(0);
+    });
+    return () => {
+      show.remove();
+      hide.remove();
+    };
+  }, []);
 
   const wellBackground = theme.key === 'night' ? 'rgba(234,228,215,0.08)' : colors.wash;
   const primaryText = theme.paper;
@@ -155,14 +177,14 @@ export function AiCompanionSheet({
 
   return (
     <BottomSheet
+      ref={sheetRef}
       index={0}
       snapPoints={[...SNAP_POINTS]}
       enableDynamicSizing={false}
       enablePanDownToClose
       enableOverDrag={false}
-      // 与新建抽屉（MultiDetentSpringSheet）同一套已在真机验证过的参数：
-      // extend 把抽屉抬到最高吸附点，adjustPan 由系统平移；
-      // 360×800 dp 上输入框与「发送提问」不会被输入法遮挡。
+      // extend：键盘弹起时把抽屉抬到最高吸附点，再由下方 dock 的 paddingBottom
+      // 精确垫出键盘高度，保证输入行与「发送提问」完整露在输入法上方。
       keyboardBehavior="extend"
       keyboardBlurBehavior="restore"
       android_keyboardInputMode="adjustPan"
@@ -171,14 +193,17 @@ export function AiCompanionSheet({
       handleIndicatorStyle={{ backgroundColor: theme.ink2, width: 40 }}
       onClose={onClose}
     >
-      <BottomSheetScrollView
-        keyboardShouldPersistTaps="handled"
-        showsVerticalScrollIndicator={false}
-        contentContainerStyle={[
-          styles.content,
-          { paddingBottom: Math.max(16, insetsBottom) + 16 },
-        ]}
-      >
+      {/*
+        结构：可滚动正文 + 固定输入行（仅已配置 Key 时出现）。
+        extend + dock 自垫键盘高度 = 360×800 dp 上输入行永不被输入法遮挡。
+      */}
+      <View style={styles.sheetBody}>
+        <BottomSheetScrollView
+          keyboardShouldPersistTaps="handled"
+          showsVerticalScrollIndicator={false}
+          style={styles.scroll}
+          contentContainerStyle={[styles.content, { paddingBottom: 16 }]}
+        >
         {/* 眉题 + 选中段落引文 */}
         <View style={styles.eyebrowRow}>
           <SansText style={[styles.eyebrow, { color: theme.ink2 }]}>
@@ -223,69 +248,30 @@ export function AiCompanionSheet({
           </View>
         ) : null}
 
-        {/* 已配置 Key：快捷提问 + 自定义输入 */}
+        {/* 已配置 Key：快捷提问（输入行固定在抽屉底部，见下方 docked 区） */}
         {hasApiKey === true ? (
-          <>
-            <View style={styles.quickRow}>
-              {COMPANION_QUICK_QUESTIONS.map((item) => (
-                <Pressable
-                  key={item}
-                  onPress={() => {
-                    submit(item);
-                  }}
-                  disabled={asking}
-                  accessibilityRole="button"
-                  accessibilityLabel={item}
-                  accessibilityState={{ disabled: asking }}
-                  style={({ pressed }) => [
-                    styles.quickKey,
-                    { borderColor: theme.hairline },
-                    asking ? styles.disabled : null,
-                    pressed ? styles.pressed : null,
-                  ]}
-                >
-                  <SansText style={[styles.quickLabel, { color: theme.ink2 }]}>{item}</SansText>
-                </Pressable>
-              ))}
-            </View>
-
-            <View style={styles.inputRow}>
-              <BottomSheetTextInput
-                value={question}
-                onChangeText={setQuestion}
-                placeholder="换个问法，问问这一段"
-                placeholderTextColor={theme.ink2}
-                accessibilityLabel="向 AI 伴读提问"
-                maxFontSizeMultiplier={1}
-                multiline
-                style={[
-                  styles.input,
-                  {
-                    backgroundColor: wellBackground,
-                    borderColor: theme.hairline,
-                    color: theme.ink,
-                  },
-                ]}
-              />
+          <View style={styles.quickRow}>
+            {COMPANION_QUICK_QUESTIONS.map((item) => (
               <Pressable
+                key={item}
                 onPress={() => {
-                  submit(question);
+                  submit(item);
                 }}
-                disabled={sendDisabled}
+                disabled={asking}
                 accessibilityRole="button"
-                accessibilityLabel="发送提问"
-                accessibilityState={{ disabled: sendDisabled }}
+                accessibilityLabel={item}
+                accessibilityState={{ disabled: asking }}
                 style={({ pressed }) => [
-                  styles.sendKey,
-                  { backgroundColor: theme.ink },
-                  sendDisabled ? styles.disabled : null,
+                  styles.quickKey,
+                  { borderColor: theme.hairline },
+                  asking ? styles.disabled : null,
                   pressed ? styles.pressed : null,
                 ]}
               >
-                <ArrowUp size={18} strokeWidth={2} color={primaryText} />
+                <SansText style={[styles.quickLabel, { color: theme.ink2 }]}>{item}</SansText>
               </Pressable>
-            </View>
-          </>
+            ))}
+          </View>
         ) : null}
 
         {/* 请求中：安静加载 + 收起取消 */}
@@ -396,11 +382,75 @@ export function AiCompanionSheet({
           </View>
         ) : null}
       </BottomSheetScrollView>
+
+        {/* 固定输入行：只在已配置 Key 时出现，永远贴在抽屉底部。
+            键盘弹起时由 `keyboardHeight` 精确垫高，输入行与发送键完整露在输入法上方。 */}
+        {hasApiKey === true ? (
+          <View
+            style={[
+              styles.dock,
+              {
+                borderTopColor: theme.hairline,
+                backgroundColor: theme.paper,
+                paddingBottom: Math.max(12, insetsBottom, keyboardHeight + 8),
+              },
+            ]}
+          >
+            <View style={styles.inputRow}>
+              <BottomSheetTextInput
+                value={question}
+                onChangeText={setQuestion}
+                placeholder="换个问法，问问这一段"
+                placeholderTextColor={theme.ink2}
+                accessibilityLabel="向 AI 伴读提问"
+                maxFontSizeMultiplier={1}
+                multiline
+                style={[
+                  styles.input,
+                  {
+                    backgroundColor: wellBackground,
+                    borderColor: theme.hairline,
+                    color: theme.ink,
+                  },
+                ]}
+              />
+              <Pressable
+                onPress={() => {
+                  submit(question);
+                }}
+                disabled={sendDisabled}
+                accessibilityRole="button"
+                accessibilityLabel="发送提问"
+                accessibilityState={{ disabled: sendDisabled }}
+                style={({ pressed }) => [
+                  styles.sendKey,
+                  { backgroundColor: theme.ink },
+                  sendDisabled ? styles.disabled : null,
+                  pressed ? styles.pressed : null,
+                ]}
+              >
+                <ArrowUp size={18} strokeWidth={2} color={primaryText} />
+              </Pressable>
+            </View>
+          </View>
+        ) : null}
+      </View>
     </BottomSheet>
   );
 }
 
 const styles = StyleSheet.create({
+  sheetBody: {
+    flex: 1,
+  },
+  scroll: {
+    flex: 1,
+  },
+  dock: {
+    borderTopWidth: 1,
+    paddingHorizontal: 22,
+    paddingTop: 10,
+  },
   content: {
     paddingHorizontal: 22,
     paddingTop: 6,
