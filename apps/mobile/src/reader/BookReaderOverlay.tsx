@@ -723,11 +723,15 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
      */
     const openCompanion = useCallback(
       (target: CompanionTarget) => {
+        const existing = anchoredByParagraph.get(target.paragraphIndex) ?? null;
+        // 该段若已有 AI 伴读批注，收藏键直接显示「已收藏到本章想法」（幂等）。
+        const alreadySaved =
+          existing?.notes.some((note) => note.source === 'ai_companion') ?? false;
         setParagraphTarget(null);
         setCompanionTarget(target);
         setCompanionOutcome(null);
         setCompanionQuestion('');
-        setCompanionSaved(false);
+        setCompanionSaved(alreadySaved);
         setCompanionHasApiKey(null);
         setCompanionAsking(false);
         setConfirmReset(false);
@@ -752,7 +756,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
             }
           });
       },
-      [onPanelChange],
+      [anchoredByParagraph, onPanelChange],
     );
 
     /** 发起一次伴读提问（取消上一次在飞请求，保证结果永远来自最新一问）。 */
