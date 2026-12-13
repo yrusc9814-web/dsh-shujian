@@ -146,6 +146,13 @@ export interface TableScreenProps {
    * 供多页签 keep-alive 宿主在根部统一管理。
    */
   readonly statusBarStyle?: 'light' | 'dark' | null;
+  /**
+   * 滚动区内的点击是否穿透到子元素。
+   *
+   * 默认 `'never'`（保持既有页面行为）。带内联输入框的页面应传 `'handled'`：
+   * 否则键盘弹起时第一次点按钮只会收起键盘，按钮收不到那一次点击。
+   */
+  readonly keyboardShouldPersistTaps?: 'always' | 'never' | 'handled';
 }
 
 /** 桌面姿态：顶 bar + 中部 ScrollView + 可选固定底部白面板。 */
@@ -155,6 +162,7 @@ export function TableScreen({
   bottomPanel,
   bottomGap,
   statusBarStyle = 'light',
+  keyboardShouldPersistTaps = 'never',
 }: TableScreenProps): ReactElement {
   const insets = useSafeAreaInsets();
   const hasBottomPanel = bottomPanel !== undefined && bottomPanel !== null;
@@ -169,6 +177,7 @@ export function TableScreen({
             paddingTop: 12,
             paddingBottom: hasBottomPanel ? 12 : 16 + (bottomGap ?? insets.bottom),
           }}
+          keyboardShouldPersistTaps={keyboardShouldPersistTaps}
           showsVerticalScrollIndicator={false}
         >
           {children}

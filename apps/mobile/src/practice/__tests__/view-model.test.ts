@@ -20,8 +20,11 @@ import type { CardProgressStatus } from '@glint/core';
 
 import type {
   PracticeCardItem,
+  PracticeMode,
   PracticeQuestionItem,
   PracticeQuestionSource,
+  PracticeReviewQueueItem,
+  PracticeReviewQueueSummary,
   PracticeSessionAnswer,
   PracticeSessionSnapshot,
   PracticeSessionSummary,
@@ -30,17 +33,28 @@ import { practiceAnswerKey } from '../types';
 import {
   answersForSession,
   firstSentence,
+  practiceModeLabel,
+  questionTypeLabel,
   quizEyebrowLabel,
   quizPrimaryLabel,
   resolveDeckActions,
   resolveOptionVisual,
   resolveQuizPrimaryAction,
+  resolveSubjectiveVerdict,
+  reviewDueActionLabel,
+  reviewQueueSummaryLabel,
+  reviewScheduleLabel,
+  rubricLines,
   scopeChipLabel,
   sourceFor,
+  SUBJECTIVE_SELF_RATE_LABELS,
+  subjectiveAnswerHeadline,
+  subjectiveScoreLabel,
   summaryDetail,
   summaryHeadline,
   toKnowledgeDeckCard,
   type PracticePrimaryAction,
+  type SubjectiveVerdictTone,
 } from '../view-model';
 
 /** 构造一张最小可用的知识卡。 */
@@ -81,6 +95,50 @@ function makeAnswer(isCorrect: boolean): PracticeSessionAnswer {
     clientEventId: 'evt-1',
     answeredAtMs: 1000,
     isNewMistake: !isCorrect,
+    userAnswerText: null,
+    aiScore: null,
+    aiFeedback: null,
+    selfRatedMastered: null,
+  };
+}
+
+/** 构造一条主观题作答记录（VAN-245）。 */
+function makeSubjectiveAnswer(
+  overrides: Partial<PracticeSessionAnswer> = {},
+): PracticeSessionAnswer {
+  return {
+    selectedOptionIndex: null,
+    selectedBoolean: null,
+    isCorrect: false,
+    clientEventId: 'evt-s-1',
+    answeredAtMs: 2000,
+    isNewMistake: false,
+    userAnswerText: '我的作答原文',
+    aiScore: null,
+    aiFeedback: null,
+    selfRatedMastered: null,
+    ...overrides,
+  };
+}
+
+/** 构造一条复习队列项（VAN-245）。 */
+function makeReviewItem(
+  overrides: Partial<PracticeReviewQueueItem> = {},
+): PracticeReviewQueueItem {
+  return {
+    bookId: 'book-1',
+    bookTitle: '呼兰河传',
+    questionId: 'q1',
+    questionType: 'single_choice',
+    prompt: '题目原文',
+    stage: 1,
+    status: 'active',
+    isDue: false,
+    nextReviewDate: '2026-12-15',
+    wrongCount: 1,
+    stale: false,
+    intervalDays: 4,
+    ...overrides,
   };
 }
 
@@ -491,5 +549,196 @@ describe('作用域 Chip scopeChipLabel', () => {
 
   it('正常书名加书名号', () => {
     expect(scopeChipLabel('呼兰河传')).toBe('《呼兰河传》');
+  });
+});
+
+describe('复习进度标签 reviewScheduleLabel', () => {
+  it('mastered → 已掌握', () => {
+    expect(reviewScheduleLabel(makeReviewItem({ status: 'mastered' }))).toBe('已掌握');
+  });
+
+  it('paused → 已暂停复习', () => {
+    expect(reviewScheduleLabel(makeReviewItem({ status: 'paused' }))).toBe('已暂停复习');
+  });
+
+  it('isDue → 今日到期 + 第 N 阶', () => {
+    expect(reviewScheduleLabel(makeReviewItem({ isDue: true }))).toBe(
+      '今日到期 · 第 2 阶（4 天）',
+    );
+    expect(reviewScheduleLabel(makeReviewItem({ isDue: true, stage: 3, intervalDays: 16 }))).toBe(
+      '今日到期 · 第 4 阶（16 天）',
+    );
+  });
+
+  it('stage 0..4：stage 0 → 第 1 阶', () => {
+    for (const stage of [0, 1, 2, 3, 4] as const) {
+      expect(reviewScheduleLabel(makeReviewItem({ stage }))).toBe(
+        `下次复习 2026-12-15 · 第 ${stage + 1} 阶（4 天）`,
+      );
+    }
+  });
+
+  it('nextReviewDate 为 null：只输出阶段', () => {
+    expect(reviewScheduleLabel(makeReviewItem({ nextReviewDate: null }))).toBe('第 2 阶（4 天）');
+  });
+
+  it('有日期：下次复习 + 日期 + 阶段', () => {
+    expect(reviewScheduleLabel(makeReviewItem())).toBe('下次复习 2026-12-15 · 第 2 阶（4 天）');
+  });
+});
+
+describe('复习队列汇总 reviewQueueSummaryLabel', () => {
+  function makeSummary(
+    overrides: Partial<PracticeReviewQueueSummary> = {},
+  ): PracticeReviewQueueSummary {
+    return {
+      dueCount: 0,
+      scheduledCount: 0,
+      pausedCount: 0,
+      masteredCount: 0,
+      ...overrides,
+    };
+  }
+
+  it('全 0 → 空字符串', () => {
+    expect(reviewQueueSummaryLabel(makeSummary())).toBe('');
+  });
+
+  it('只有 masteredCount → 空字符串（mastered 不展示）', () => {
+    expect(reviewQueueSummaryLabel(makeSummary({ masteredCount: 6 }))).toBe('');
+  });
+
+  it('混排：只输出 >0 的段，用「 · 」连接', () => {
+    expect(
+      reviewQueueSummaryLabel(
+        makeSummary({ dueCount: 3, scheduledCount: 5, pausedCount: 1, masteredCount: 9 }),
+      ),
+    ).toBe('待复习 3 道 · 排期中 5 道 · 已暂停 1 道');
+  });
+
+  it('只到期 / 只排期 / 只暂停', () => {
+    expect(reviewQueueSummaryLabel(makeSummary({ dueCount: 2 }))).toBe('待复习 2 道');
+    expect(reviewQueueSummaryLabel(makeSummary({ scheduledCount: 7 }))).toBe('排期中 7 道');
+    expect(reviewQueueSummaryLabel(makeSummary({ pausedCount: 4 }))).toBe('已暂停 4 道');
+  });
+});
+
+describe('到期专练按钮 reviewDueActionLabel', () => {
+  it('dueCount 0 / 负数 / 非整数 → 空字符串', () => {
+    expect(reviewDueActionLabel(0)).toBe('');
+    expect(reviewDueActionLabel(-3)).toBe('');
+    expect(reviewDueActionLabel(1.5)).toBe('');
+  });
+
+  it('dueCount 1 / 12 → 立即复习到期错题（N）', () => {
+    expect(reviewDueActionLabel(1)).toBe('立即复习到期错题（1）');
+    expect(reviewDueActionLabel(12)).toBe('立即复习到期错题（12）');
+  });
+});
+
+describe('主观题文案', () => {
+  it('subjectiveScoreLabel：0 / 10 分 与 10 / 10 分', () => {
+    expect(subjectiveScoreLabel(0)).toBe('0 / 10 分');
+    expect(subjectiveScoreLabel(10)).toBe('10 / 10 分');
+    expect(subjectiveScoreLabel(8)).toBe('8 / 10 分');
+  });
+
+  it('resolveSubjectiveVerdict：AI ≥7 分通过', () => {
+    expect(resolveSubjectiveVerdict({ aiScore: 7, selfRatedMastered: null, isCorrect: false })).toBe(
+      'passed',
+    );
+    expect(resolveSubjectiveVerdict({ aiScore: 6, selfRatedMastered: null, isCorrect: false })).toBe(
+      'needs_work',
+    );
+  });
+
+  it('resolveSubjectiveVerdict：自评已掌握通过，自评需复习不通过', () => {
+    expect(
+      resolveSubjectiveVerdict({ aiScore: null, selfRatedMastered: true, isCorrect: false }),
+    ).toBe('passed');
+    expect(
+      resolveSubjectiveVerdict({ aiScore: null, selfRatedMastered: false, isCorrect: false }),
+    ).toBe('needs_work');
+  });
+
+  it('resolveSubjectiveVerdict：客观判对通过', () => {
+    expect(resolveSubjectiveVerdict({ aiScore: null, selfRatedMastered: null, isCorrect: true })).toBe(
+      'passed',
+    );
+    expect(resolveSubjectiveVerdict({ aiScore: null, selfRatedMastered: null, isCorrect: false })).toBe(
+      'needs_work',
+    );
+  });
+
+  it('resolveSubjectiveVerdict：返回值只可能是两种基调', () => {
+    const tones: readonly SubjectiveVerdictTone[] = ['passed', 'needs_work'];
+    expect(tones).toContain(resolveSubjectiveVerdict({ aiScore: 3, selfRatedMastered: false, isCorrect: false }));
+  });
+
+  it('subjectiveAnswerHeadline：AI 已判分 → 分数回执优先', () => {
+    expect(
+      subjectiveAnswerHeadline(
+        makeSubjectiveAnswer({ aiScore: 8, selfRatedMastered: true }),
+      ),
+    ).toBe('AI 给了 8 / 10 分');
+  });
+
+  it('subjectiveAnswerHeadline：自评已掌握 / 需复习', () => {
+    expect(subjectiveAnswerHeadline(makeSubjectiveAnswer({ selfRatedMastered: true }))).toBe(
+      '已标记为已掌握',
+    );
+    expect(subjectiveAnswerHeadline(makeSubjectiveAnswer({ selfRatedMastered: false }))).toBe(
+      '已标记为需复习',
+    );
+  });
+
+  it('subjectiveAnswerHeadline：AI 与自评皆缺 → 中性回执', () => {
+    expect(subjectiveAnswerHeadline(makeSubjectiveAnswer())).toBe('已记录这题的作答');
+  });
+
+  it('SUBJECTIVE_SELF_RATE_LABELS：两枚动作键文案', () => {
+    expect(SUBJECTIVE_SELF_RATE_LABELS).toEqual({ mastered: '已掌握', needsReview: '需复习' });
+  });
+
+  it('rubricLines：空数组 → 空数组', () => {
+    expect(rubricLines([])).toEqual([]);
+  });
+
+  it('rubricLines：逐条编号并 trim，过滤空白条目', () => {
+    expect(rubricLines(['点出比喻', '  结合原文  ', '   ', '联系作者生平'])).toEqual([
+      '1. 点出比喻',
+      '2. 结合原文',
+      '3. 联系作者生平',
+    ]);
+  });
+});
+
+describe('模式与题型标签（VAN-245）', () => {
+  it('practiceModeLabel：deck / quiz 固定文案', () => {
+    expect(practiceModeLabel('deck' satisfies PracticeMode, 0)).toBe('知识卡组');
+    expect(practiceModeLabel('quiz' satisfies PracticeMode, 0)).toBe('随堂问答');
+  });
+
+  it('practiceModeLabel：review 无到期无角标，有到期带角标', () => {
+    expect(practiceModeLabel('review' satisfies PracticeMode, 0)).toBe('错题复习');
+    expect(practiceModeLabel('review' satisfies PracticeMode, 6)).toBe('错题复习 · 6');
+  });
+
+  it('questionTypeLabel：三种题型中文标签', () => {
+    expect(questionTypeLabel('subjective')).toBe('简答题');
+    expect(questionTypeLabel('true_false')).toBe('判断题');
+    expect(questionTypeLabel('single_choice')).toBe('单选题');
+  });
+});
+
+describe('主按钮 disabled 文案按题型区分（VAN-245）', () => {
+  it('disabled + subjective → 写下你的回答后提交', () => {
+    expect(quizPrimaryLabel('disabled', 'subjective')).toBe('写下你的回答后提交');
+  });
+
+  it('disabled 不传第二参 → 旧文案请先选择一个选项', () => {
+    expect(quizPrimaryLabel('disabled')).toBe('请先选择一个选项');
+    expect(quizPrimaryLabel('disabled', 'single_choice')).toBe('请先选择一个选项');
+    expect(quizPrimaryLabel('disabled', 'true_false')).toBe('请先选择一个选项');
   });
 });

@@ -1,15 +1,21 @@
 /**
- * 训练场持久化服务层（VAN-244）。
+ * 训练场持久化服务层（VAN-244 / VAN-245）。
  *
- * 三块能力，全部只面向 `SqliteDriver`，`expo-sqlite` 与 Node `node:sqlite` 同构：
+ * 能力全景，全部只面向 `SqliteDriver`，`expo-sqlite` 与 Node `node:sqlite` 同构：
  * 1. 知识卡组读取 + 单调进度推进（`unseen < viewed < understood`）：
  *    只有状态严格提升时才在单笔事务内同时 upsert `card_progress` 并入队
  *    `card_progress` 事件；重复翻面 / 重复点击绝不降级、绝不重复发事件。
  * 2. 5 题微练组卷（到期错题 → 未练新题 → 其余温习）+ 断点续练会话：
  *    会话快照存 `app_meta.practice_active_session`，与每题作答同事务落盘，
- *    强杀重启后题序、游标、已答记录 100% 原样恢复。
+ *    强杀重启后题序、游标、已答记录、未提交草稿 100% 原样恢复。
  * 3. 客观 / 判断题本地即时判分：单笔 `executeAtomicSyncWrite` 内完成
  *    「入队 quiz_attempt → 插入 quiz_attempts → 更新会话快照」三件事。
+ * 4. 主观简答题双轨判分（`VAN-245`）：AI 判分（分数 0..10，>= 7 记正确）
+ *    与自评（已掌握 / 需复习）共用同一落库路径；作答原文、AI 分数与点评、
+ *    自评结果全部写进 `quiz_attempts` 与会话快照。
+ * 5. 主观题草稿（`savePracticeDraft`）：只写快照、零同步事件。
+ * 6. 确定性错题复习队列（`listReviewQueue`）+ 暂停 / 恢复（`setReviewControl`）：
+ *    排序只依赖本地重放状态与 `localDate`，暂停 / 恢复一律追加事件，绝不改历史行。
  *
  * 跨书隔离铁律：`@glint/core` 的 SRS 重放以字符串 `questionId` 为键，不同书包
  * 可能存在同名题号。本文件在重放时一律使用 `` `${book_id}\u0000${question_id}` ``
@@ -22,6 +28,7 @@ import {
   getDueReviewItems,
   mergeCardProgress,
   replayReviewItems,
+  reviewIntervalForStage,
   type CardProgressStatus,
   type QuizAttemptReplayPayload,
   type ReviewItemState,
@@ -39,6 +46,10 @@ import {
   type PracticeQuestionItem,
   type PracticeQuestionKey,
   type PracticeQuestionSource,
+  type PracticeQuestionType,
+  type PracticeReviewQueue,
+  type PracticeReviewQueueItem,
+  type PracticeReviewQueueSummary,
   type PracticeSession,
   type PracticeSessionAnswer,
   type PracticeSessionSnapshot,
@@ -108,6 +119,8 @@ interface QuestionRow {
   readonly options_json: string | null;
   readonly correct_option_index: number | null;
   readonly correct_boolean: number | null;
+  readonly rubric_json: string | null;
+  readonly reference_answer: string;
   readonly explanation: string;
   readonly evidence_quote: string;
   readonly chapter_index: number | null;
@@ -172,9 +185,30 @@ function isCardProgressStatus(value: string | null): value is CardProgressStatus
   return value === 'unseen' || value === 'viewed' || value === 'understood';
 }
 
-/** 客观 / 判断题（本单可练题型）。 */
-function isObjectiveQuestionType(value: string): value is 'single_choice' | 'true_false' {
-  return value === 'single_choice' || value === 'true_false';
+/** 训练场可练题型（单选 / 判断 / 主观简答）。 */
+function isPracticeQuestionType(value: string): value is PracticeQuestionType {
+  return value === 'single_choice' || value === 'true_false' || value === 'subjective';
+}
+
+/**
+ * 拆 SRS 复合键 `bookId\u0000questionId`（按首个分隔符拆，两段都非空才认）。
+ *
+ * 与 `types.ts` 的答案键编码同源；题 id 内若混入分隔符，拆出的第二段仍
+ * 保留剩余内容（正常 id 不含分隔符，这里只是不因脏数据抛错）。
+ */
+function parseCompositeKey(
+  key: string,
+): { readonly bookId: string; readonly questionId: string } | null {
+  const separatorIndex = key.indexOf(COMPOSITE_SEPARATOR);
+  if (separatorIndex <= 0) {
+    return null;
+  }
+  const bookId = key.slice(0, separatorIndex);
+  const questionId = key.slice(separatorIndex + COMPOSITE_SEPARATOR.length);
+  if (bookId.length === 0 || questionId.length === 0) {
+    return null;
+  }
+  return { bookId, questionId };
 }
 
 /** 解析 JSON 字符串数组；脏值一律回空数组。 */
@@ -202,6 +236,45 @@ function parseStringArray(raw: string | null): string[] {
 /** 解析选项数组（只保留非空字符串）。 */
 function parseOptions(raw: string | null): string[] {
   return parseStringArray(raw);
+}
+
+/** 评分细则全空时的最终兜底文案（保证主观题永远有 1 条可展示的细则）。 */
+const FALLBACK_RUBRIC_ITEM = '对照原书引文讲清楚自己的理解';
+
+/**
+ * 归一化主观题评分细则：trim → 去空 → 按出现顺序去重（Set 保序）。
+ *
+ * 为什么需要兜底链：题包可能不写 `rubric_json`（可 NULL），甚至参考答案为空；
+ * 上游 AI 评分 schema 要求至少 1 条非空细则，这里提前补齐，避免把空数组
+ * 交给下游。纯函数、无副作用，便于单测与 UI 复用。
+ */
+export function normalizeRubric(
+  raw: string | null,
+  referenceAnswer: string,
+  prompt: string,
+): string[] {
+  const seen = new Set<string>();
+  const rubric: string[] = [];
+  for (const entry of parseStringArray(raw)) {
+    const trimmed = entry.trim();
+    if (trimmed.length === 0 || seen.has(trimmed)) {
+      continue;
+    }
+    seen.add(trimmed);
+    rubric.push(trimmed);
+  }
+  if (rubric.length > 0) {
+    return rubric;
+  }
+  const fallbackReference = referenceAnswer.trim();
+  if (fallbackReference.length > 0) {
+    return [fallbackReference];
+  }
+  const fallbackPrompt = prompt.trim();
+  if (fallbackPrompt.length > 0) {
+    return [fallbackPrompt];
+  }
+  return [FALLBACK_RUBRIC_ITEM];
 }
 
 /** 读取活跃章节窗口：bookId → (chapterIndex → paragraphCount)。 */
@@ -293,7 +366,7 @@ export interface PracticeScopeBook {
   readonly questionCount: number;
 }
 
-/** 列出有知识卡或客观题的活跃书目（按最近更新倒序）。 */
+/** 列出有知识卡或可练题的活跃书目（按最近更新倒序）。 */
 export async function listPracticeScopeBooks(
   driver: SqliteDriver,
 ): Promise<PracticeScopeBook[]> {
@@ -309,7 +382,7 @@ export async function listPracticeScopeBooks(
               WHERE kc.book_id = b.id AND kc.archived = 0) AS card_count,
             (SELECT COUNT(*) FROM questions q
               WHERE q.book_id = b.id AND q.archived = 0
-                AND q.type IN ('single_choice', 'true_false')
+                AND q.type IN ('single_choice', 'true_false', 'subjective')
                 AND q.alignment_status != 'unmatched') AS question_count
        FROM books b
       WHERE b.archived = 0
@@ -328,10 +401,10 @@ export async function listPracticeScopeBooks(
 }
 
 /**
- * 读取训练场知识卡组（真实 SQLite，含进度与关联客观题）。
+ * 读取训练场知识卡组（真实 SQLite，含进度与关联可练题）。
  *
  * 查询条件：活跃书 + 活跃卡；按「书最近更新 DESC → 卡 sort_order ASC」排序。
- * 关联题只计入当前仍可练的客观 / 判断题（活跃、未失配），保持卡内声明顺序。
+ * 关联题只计入当前仍可练的题（活跃、未失配、三种题型），保持卡内声明顺序。
  */
 export async function listPracticeCards(
   driver: SqliteDriver,
@@ -363,7 +436,7 @@ export async function listPracticeCards(
     `SELECT q.book_id, q.id FROM questions q
        JOIN books b ON b.id = q.book_id AND b.archived = 0
       WHERE q.archived = 0
-        AND q.type IN ('single_choice', 'true_false')
+        AND q.type IN ('single_choice', 'true_false', 'subjective')
         AND q.alignment_status != 'unmatched'${
           scoped ? ' AND q.book_id = ?' : ''
         }`,
@@ -688,7 +761,7 @@ interface PoolQuestion {
   readonly row: QuestionRow;
 }
 
-/** 读取可练题池（活跃书 / 活跃题 / 客观判断题 / 未失配）。 */
+/** 读取可练题池（活跃书 / 活跃题 / 三种可练题型 / 未失配）。 */
 async function readPracticePool(
   executor: SqliteTransactionExecutor,
   scopeBookId: string | null,
@@ -697,7 +770,8 @@ async function readPracticePool(
   const params: readonly string[] = scoped ? [scopeBookId] : [];
   const rows = await executor.getAll<QuestionRow>(
     `SELECT q.book_id, b.title AS book_title, q.id, q.sort_order, q.type, q.prompt,
-            q.options_json, q.correct_option_index, q.correct_boolean, q.explanation,
+            q.options_json, q.correct_option_index, q.correct_boolean, q.rubric_json,
+            q.reference_answer, q.explanation,
             q.evidence_quote, q.chapter_index, q.evidence_chapter_index,
             q.evidence_paragraph_index, q.aligned_chapter_index, q.aligned_paragraph_index,
             q.stale, b.kind AS book_kind, b.updated_at_ms AS book_updated_at_ms,
@@ -705,14 +779,14 @@ async function readPracticePool(
        FROM questions q
        JOIN books b ON b.id = q.book_id AND b.archived = 0
       WHERE q.archived = 0
-        AND q.type IN ('single_choice', 'true_false')
+        AND q.type IN ('single_choice', 'true_false', 'subjective')
         AND q.alignment_status != 'unmatched'${scoped ? ' AND q.book_id = ?' : ''}
       ORDER BY b.updated_at_ms DESC, q.sort_order ASC, q.book_id ASC, q.id ASC`,
     params,
   );
   const pool: PoolQuestion[] = [];
   for (const row of rows) {
-    if (!isObjectiveQuestionType(row.type)) {
+    if (!isPracticeQuestionType(row.type)) {
       continue;
     }
     if (!isComposableId(row.book_id) || !isComposableId(row.id)) {
@@ -739,7 +813,8 @@ interface ComposeResult {
  * 该题数据是否足以本地判分（与 `toPracticeQuestionItem` 的校验口径一致）。
  *
  * 组卷阶段就过滤掉不可判分的题：否则会把「必然判分失败」的题写进会话快照，
- * 用户点进去只会看到一个永远无法提交的题。
+ * 用户点进去只会看到一个永远无法提交的题。主观题只要求题干 / 参考答案 /
+ * 原书引文三者非空（评分细则允许为空，读取时会走兜底链）。
  */
 function isGradeableRow(row: QuestionRow): boolean {
   if (row.type === 'single_choice') {
@@ -753,6 +828,13 @@ function isGradeableRow(row: QuestionRow): boolean {
       correctOptionIndex < options.length
     );
   }
+  if (row.type === 'subjective') {
+    return (
+      row.prompt.trim().length > 0 &&
+      row.reference_answer.trim().length > 0 &&
+      row.evidence_quote.trim().length > 0
+    );
+  }
   return row.type === 'true_false' && (row.correct_boolean === 0 || row.correct_boolean === 1);
 }
 
@@ -762,6 +844,10 @@ function isGradeableRow(row: QuestionRow): boolean {
  * 2. 今日及之前到期的活跃错题（按到期日升序）；
  * 3. 从未作答过的新题（按 sort_order）；
  * 4. 其余非暂停活跃错题 / 已练题温习补齐。
+ *
+ * `dueOnly === true`（错题复习队列专用）：只取「到期错题 ∩ 当前可练题池」，
+ * 来源全部为 `due`，按到期日 + 复合键升序；绝不补新题 / 温习题，
+ * 交集为空即返回空组卷（调用方据此返回 null，UI 展示「今日已复习完」）。
  */
 async function composePracticeSession(
   executor: SqliteTransactionExecutor,
@@ -770,6 +856,7 @@ async function composePracticeSession(
     readonly localDate: string;
     readonly seedQuestions: readonly PracticeQuestionKey[];
     readonly limit: number;
+    readonly dueOnly: boolean;
   },
 ): Promise<ComposeResult> {
   const pool = await readPracticePool(executor, input.scopeBookId);
@@ -788,6 +875,19 @@ async function composePracticeSession(
   }
   const history = await readAttemptHistory(executor);
   const dueItems = getDueReviewItems([...history.states.values()], input.localDate);
+  if (input.dueOnly === true) {
+    // 只取「到期错题 ∩ 当前可练题池」全量交集：不补新题、不补温习、不截断
+    // （复习队列模式下应把今天到期的题一次排完）。
+    const duePicked: { item: PoolQuestion; source: PracticeQuestionSource }[] = [];
+    for (const item of dueItems) {
+      const entry = byComposite.get(item.questionId);
+      if (entry === undefined) {
+        continue;
+      }
+      duePicked.push({ item: entry, source: 'due' });
+    }
+    return { picked: duePicked };
+  }
   const dueKeys: string[] = [];
   const extraActiveKeys: { readonly key: string; readonly date: string }[] = [];
   // 用户显式暂停的题：既不当到期错题，也不当温习补位。
@@ -983,6 +1083,73 @@ function parseSessionSnapshot(raw: string | null): PracticeSessionSnapshot | nul
     const clientEventId = value.clientEventId;
     const answeredAtMs = value.answeredAtMs;
     const isNewMistake = value.isNewMistake;
+    const userAnswerText = value.userAnswerText;
+    const aiScore = value.aiScore;
+    const aiFeedback = value.aiFeedback;
+    const selfRatedMastered = value.selfRatedMastered;
+    if (
+      typeof isCorrect !== 'boolean' ||
+      typeof clientEventId !== 'string' ||
+      clientEventId.trim().length === 0 ||
+      typeof answeredAtMs !== 'number' ||
+      !Number.isFinite(answeredAtMs)
+    ) {
+      return null;
+    }
+    // 主观题作答判别（三态精确区分，绝不误伤客观题）：
+    // - 旧 VAN-244 客观快照：三个新字段全部缺失（undefined）→ 客观口径；
+    // - VAN-245 客观快照：三个新字段显式为 null → 客观口径；
+    // - 主观快照：`userAnswerText` 是字符串、`aiScore` 是数字或 `selfRatedMastered`
+    //   是布尔，任一成立即主观口径（即便文本恰好被写成空白串也不回退成客观题，
+    //   否则「两个选择字段同为 null」会让整份会话作废，用户无故丢掉整轮进度）。
+    const isSubjectiveAnswer =
+      typeof userAnswerText === 'string' ||
+      typeof aiScore === 'number' ||
+      typeof selfRatedMastered === 'boolean';
+    const subjectiveText =
+      typeof userAnswerText === 'string' ? userAnswerText.trim() : '';
+    if (isSubjectiveAnswer) {
+      if (subjectiveText.length === 0) {
+        // 文本为空的「主观作答」不能算已答：跳过该条（该题回到未作答状态），
+        // 但绝不因此作废整轮快照。
+        continue;
+      }
+      // 新字段缺失按 null 归一化（旧快照 / 手写快照都能通过）。
+      const scoreOk =
+        aiScore === null ||
+        aiScore === undefined ||
+        (typeof aiScore === 'number' && Number.isInteger(aiScore) && aiScore >= 0 && aiScore <= 10);
+      const selfRatingOk =
+        selfRatedMastered === null ||
+        selfRatedMastered === undefined ||
+        typeof selfRatedMastered === 'boolean';
+      const hasGrade = typeof aiScore === 'number' || typeof selfRatedMastered === 'boolean';
+      if (
+        !scoreOk ||
+        !selfRatingOk ||
+        !hasGrade ||
+        selectedOptionIndex !== null ||
+        selectedBoolean !== null
+      ) {
+        return null;
+      }
+      parsedAnswers[key] = {
+        selectedOptionIndex: null,
+        selectedBoolean: null,
+        isCorrect,
+        clientEventId,
+        answeredAtMs,
+        isNewMistake: isNewMistake === true,
+        userAnswerText: subjectiveText,
+        aiScore: typeof aiScore === 'number' ? aiScore : null,
+        aiFeedback:
+          typeof aiFeedback === 'string' && aiFeedback.trim().length > 0
+            ? aiFeedback.trim()
+            : null,
+        selfRatedMastered: typeof selfRatedMastered === 'boolean' ? selfRatedMastered : null,
+      };
+      continue;
+    }
     const optionOk =
       selectedOptionIndex === null ||
       (typeof selectedOptionIndex === 'number' &&
@@ -992,15 +1159,13 @@ function parseSessionSnapshot(raw: string | null): PracticeSessionSnapshot | nul
     // 脏快照一律拒绝：恰好一个作答字段有值（选项与真值不可同时 / 同时缺席）。
     const exactlyOneSelection =
       (selectedOptionIndex === null) !== (selectedBoolean === null);
+    // 客观题不得带主观作答原文；缺失视为 null（旧快照兼容）。
+    const textOk = userAnswerText === undefined || userAnswerText === null;
     if (
       !optionOk ||
       !booleanOk ||
       !exactlyOneSelection ||
-      typeof isCorrect !== 'boolean' ||
-      typeof clientEventId !== 'string' ||
-      clientEventId.trim().length === 0 ||
-      typeof answeredAtMs !== 'number' ||
-      !Number.isFinite(answeredAtMs)
+      !textOk
     ) {
       return null;
     }
@@ -1012,6 +1177,10 @@ function parseSessionSnapshot(raw: string | null): PracticeSessionSnapshot | nul
       answeredAtMs,
       // 兼容早期快照：缺字段按 false 处理。
       isNewMistake: isNewMistake === true,
+      userAnswerText: null,
+      aiScore: null,
+      aiFeedback: null,
+      selfRatedMastered: null,
     };
   }
   const parsedSources: Record<string, PracticeQuestionSource> = {};
@@ -1026,6 +1195,28 @@ function parseSessionSnapshot(raw: string | null): PracticeSessionSnapshot | nul
       parsedSources[key] = 'new';
     }
   }
+  // 草稿是贴心加固：形状 / 键 / 值类型非法时只把 `draftTexts` 整体丢弃为 {}，
+  // 值 trim 后为空只丢该条 —— 绝不因此废掉整轮会话。
+  const parsedDrafts: Record<string, string> = {};
+  const rawDrafts = parsed.draftTexts;
+  if (isRecord(rawDrafts)) {
+    let draftsValid = true;
+    for (const [key, value] of Object.entries(rawDrafts)) {
+      if (!seen.has(key) || typeof value !== 'string') {
+        draftsValid = false;
+        break;
+      }
+    }
+    if (draftsValid) {
+      for (const [key, value] of Object.entries(rawDrafts)) {
+        const trimmed = typeof value === 'string' ? value.trim() : '';
+        if (trimmed.length === 0) {
+          continue;
+        }
+        parsedDrafts[key] = trimmed;
+      }
+    }
+  }
   return {
     sessionId,
     scopeBookId: scopeBookId as string | null,
@@ -1034,6 +1225,7 @@ function parseSessionSnapshot(raw: string | null): PracticeSessionSnapshot | nul
     completed,
     answers: parsedAnswers,
     sources: parsedSources,
+    draftTexts: parsedDrafts,
     updatedAtMs,
   };
 }
@@ -1066,11 +1258,13 @@ function toPracticeQuestionItem(
   source: PracticeQuestionSource,
   chapterWindows: ReadonlyMap<string, ReadonlyMap<number, number>>,
 ): PracticeQuestionItem | null {
-  if (!isObjectiveQuestionType(row.type)) {
+  if (!isPracticeQuestionType(row.type)) {
     return null;
   }
   let options: string[];
   let correctOptionIndex: number | null;
+  let referenceAnswer = '';
+  let rubric: string[] = [];
   if (row.type === 'single_choice') {
     options = parseOptions(row.options_json);
     correctOptionIndex = row.correct_option_index;
@@ -1083,12 +1277,18 @@ function toPracticeQuestionItem(
     ) {
       return null;
     }
-  } else {
+  } else if (row.type === 'true_false') {
     options = [...TRUE_FALSE_OPTIONS];
     if (row.correct_boolean !== 0 && row.correct_boolean !== 1) {
       return null;
     }
     correctOptionIndex = row.correct_boolean === 1 ? 0 : 1;
+  } else {
+    // 主观题：无选项、无正确项；参考答案与评分细则供作答页展示与 AI 评分使用。
+    options = [];
+    correctOptionIndex = null;
+    referenceAnswer = row.reference_answer.trim();
+    rubric = normalizeRubric(row.rubric_json, row.reference_answer, row.prompt);
   }
   const evidence = resolveEvidenceAnchor({
     bookId: row.book_id,
@@ -1111,13 +1311,15 @@ function toPracticeQuestionItem(
     correctOptionIndex,
     explanation: row.explanation,
     evidenceQuote: row.evidence_quote,
+    referenceAnswer,
+    rubric,
     source,
     stale: row.stale === 1,
     evidence,
   };
 }
 
-/** 按作用域键读取全部仍有效的活跃客观题（丢失任何一题即视为会话失效）。 */
+/** 按作用域键读取全部仍有效的活跃可练题（丢失任何一题即视为会话失效）。 */
 async function readSessionQuestions(
   executor: SqliteTransactionExecutor,
   items: readonly PracticeQuestionKey[],
@@ -1126,7 +1328,8 @@ async function readSessionQuestions(
   for (const key of items) {
     const row = await executor.getFirst<QuestionRow>(
       `SELECT q.book_id, b.title AS book_title, q.id, q.sort_order, q.type, q.prompt,
-              q.options_json, q.correct_option_index, q.correct_boolean, q.explanation,
+              q.options_json, q.correct_option_index, q.correct_boolean, q.rubric_json,
+              q.reference_answer, q.explanation,
               q.evidence_quote, q.chapter_index, q.evidence_chapter_index,
               q.evidence_paragraph_index, q.aligned_chapter_index, q.aligned_paragraph_index,
               q.stale, b.kind AS book_kind, b.updated_at_ms AS book_updated_at_ms,
@@ -1134,7 +1337,7 @@ async function readSessionQuestions(
          FROM questions q
          JOIN books b ON b.id = q.book_id AND b.archived = 0
         WHERE q.book_id = ? AND q.id = ? AND q.archived = 0
-          AND q.type IN ('single_choice', 'true_false')
+          AND q.type IN ('single_choice', 'true_false', 'subjective')
           AND q.alignment_status != 'unmatched'`,
       [key.bookId, key.questionId],
     );
@@ -1178,6 +1381,8 @@ export interface LoadOrStartPracticeOptions {
   readonly forceNew?: boolean;
   /** 知识卡「练关联题」直达：优先排入这些题。 */
   readonly seedQuestions?: readonly PracticeQuestionKey[];
+  /** true = 错题复习队列专用：只取到期错题，跳过会话恢复且不补新题。 */
+  readonly dueOnly?: boolean;
   readonly limit?: number;
   readonly nowMs?: number;
 }
@@ -1185,9 +1390,10 @@ export interface LoadOrStartPracticeOptions {
 /**
  * 恢复或新开一轮微练。
  *
- * - `forceNew` 或传入 `seedQuestions` 时一律新开；
+ * - `forceNew`、传入 `seedQuestions` 或 `dueOnly` 时一律新开；
  * - 否则若存在未完成会话、作用域一致且所有题仍有效，100% 原样恢复
- *   （`sessionId` / 题序 / `currentIndex` / `answers`）；
+ *   （`sessionId` / 题序 / `currentIndex` / `answers` / `draftTexts`）；
+ * - `dueOnly` 只取到期错题交集，交集为空返回 null（UI 展示「今日已复习完」）；
  * - 题池为空返回 null（UI 展示清晰空状态），不覆盖既有会话。
  */
 export async function loadOrStartPracticeSession(
@@ -1206,10 +1412,11 @@ export async function loadOrStartPracticeSession(
   const normalizedScope =
     scopeBookId !== null && scopeBookId.length > 0 ? scopeBookId : null;
   const seeds = options.seedQuestions ?? [];
+  const dueOnly = options.dueOnly === true;
   const limit = options.limit ?? DEFAULT_PRACTICE_LIMIT;
   const nowMs = options.nowMs ?? Date.now();
 
-  if (options.forceNew !== true && seeds.length === 0) {
+  if (!dueOnly && options.forceNew !== true && seeds.length === 0) {
     const existing = await loadPracticeSessionSnapshot(driver);
     if (
       existing !== null &&
@@ -1232,6 +1439,7 @@ export async function loadOrStartPracticeSession(
     localDate: options.localDate,
     seedQuestions: seeds,
     limit,
+    dueOnly,
   });
   if (composed.picked.length === 0) {
     return null;
@@ -1383,7 +1591,7 @@ export function gradeObjectiveAnswer(
       isCorrect: value === expected,
     };
   }
-  throw new Error(`本单只支持客观 / 判断题判分，收到题型 ${question.type}`);
+  throw new Error(`该入口只判客观 / 判断题，收到题型 ${question.type}`);
 }
 
 /**
@@ -1477,6 +1685,10 @@ export async function submitObjectiveAttempt(
         clientEventId: event.clientEventId,
         answeredAtMs: nowMs,
         isNewMistake,
+        userAnswerText: null,
+        aiScore: null,
+        aiFeedback: null,
+        selfRatedMastered: null,
       };
       const next: PracticeSessionSnapshot = {
         ...snapshot,
@@ -1485,6 +1697,555 @@ export async function submitObjectiveAttempt(
       };
       await writePracticeSessionSnapshot(tx, next, nowMs);
       return { answer, alreadyAnswered: false, snapshot: next, question };
+    },
+    input.nowMs === undefined ? {} : { nowMs: input.nowMs },
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* 主观题草稿（不产生同步事件）                                         */
+/* ------------------------------------------------------------------ */
+
+/** `savePracticeDraft` 入参。 */
+export interface SavePracticeDraftInput {
+  readonly sessionId: string;
+  readonly bookId: string;
+  readonly questionId: string;
+  /** trim 后为空 = 清除该题草稿。 */
+  readonly text: string;
+  readonly nowMs?: number;
+}
+
+/**
+ * 保存主观题草稿（单笔事务，只写 `app_meta` 会话快照）。
+ *
+ * 为什么单独一个入口：草稿是「用户还在打字」的高频写，绝不能顺手产生
+ * 同步事件或写 `quiz_attempts`；因此这里**不**走 `executeAtomicSyncWrite`，
+ * 只做快照 upsert，幂等且零事件。
+ *
+ * 语义：
+ * - 会话 id 不符 / 题不属于当前会话 → throw（拒绝把草稿写进别的会话）；
+ * - 该题已作答 → 原样返回快照（已判分的题不再接受草稿，避免覆盖判分记录）；
+ * - `text.trim()` 为空 → 删除该键；否则写入 trim 后文本；
+ * - 始终显式写 `draftTexts`（空表写 `{}`），避免 `...snapshot` 残留旧草稿。
+ */
+export async function savePracticeDraft(
+  driver: SqliteDriver,
+  input: SavePracticeDraftInput,
+): Promise<PracticeSessionSnapshot> {
+  const answerKey = practiceAnswerKey(input.bookId, input.questionId);
+  const nowMs = input.nowMs ?? Date.now();
+  return driver.withTransaction(async (tx) => {
+    const raw = await readAppMeta(tx, APP_META_KEYS.practiceActiveSession);
+    const snapshot = parseSessionSnapshot(raw);
+    if (snapshot === null) {
+      throw new Error('savePracticeDraft：没有进行中的微练会话');
+    }
+    if (snapshot.sessionId !== input.sessionId) {
+      throw new Error('savePracticeDraft：会话已切换，拒绝写入旧会话的草稿');
+    }
+    if (
+      !snapshot.items.some(
+        (item) => practiceAnswerKey(item.bookId, item.questionId) === answerKey,
+      )
+    ) {
+      throw new Error('savePracticeDraft：该题不属于当前会话');
+    }
+    if (snapshot.answers[answerKey] !== undefined) {
+      // 已作答的题不接受草稿：判分记录是事实，不能被后续输入覆盖。
+      return snapshot;
+    }
+    const drafts: Record<string, string> = { ...(snapshot.draftTexts ?? {}) };
+    const trimmed = input.text.trim();
+    if (trimmed.length === 0) {
+      delete drafts[answerKey];
+    } else {
+      drafts[answerKey] = trimmed;
+    }
+    const next: PracticeSessionSnapshot = {
+      ...snapshot,
+      // 显式覆盖为最新草稿表（可为空对象）：否则 `...snapshot` 里的旧草稿会残留。
+      draftTexts: drafts,
+      updatedAtMs: nowMs,
+    };
+    await writePracticeSessionSnapshot(tx, next, nowMs);
+    return next;
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* 主观题判分提交（AI / 自评双轨）                                      */
+/* ------------------------------------------------------------------ */
+
+/** `submitSubjectiveAttempt` 入参。 */
+export interface SubmitSubjectiveAttemptInput {
+  readonly sessionId: string;
+  readonly bookId: string;
+  readonly questionId: string;
+  readonly userAnswerText: string;
+  readonly localDate: string;
+  readonly nowMs?: number;
+  readonly grade:
+    | {
+        readonly mode: 'ai';
+        /** 0..10 整数，非整数 / 越界必须 throw（不落库）。 */
+        readonly aiScore: number;
+        readonly feedback: string;
+        readonly strengths?: readonly string[];
+        readonly gaps?: readonly string[];
+      }
+    | {
+        readonly mode: 'self';
+        readonly selfRatedMastered: boolean;
+      };
+}
+
+/**
+ * 把 AI 简评拼成一段可落库的干净文本。
+ *
+ * 段落顺序固定：`feedback` → `亮点：` + 每条 `· ` 一行 → `待补足：` + 每条 `· ` 一行；
+ * 只保留 trim 后非空条目，整段再 trim；全空返回空串（写库时转 NULL）。
+ * 纯函数：同一输入永远得到同一输出，便于快照回放与单测。
+ */
+export function formatSubjectiveFeedback(
+  feedback: string,
+  strengths?: readonly string[],
+  gaps?: readonly string[],
+): string {
+  const lines: string[] = [];
+  const main = feedback.trim();
+  if (main.length > 0) {
+    lines.push(main);
+  }
+  const appendList = (label: string, entries?: readonly string[]): void => {
+    const bullets: string[] = [];
+    for (const entry of entries ?? []) {
+      const trimmed = entry.trim();
+      if (trimmed.length > 0) {
+        bullets.push(`· ${trimmed}`);
+      }
+    }
+    if (bullets.length > 0) {
+      lines.push(label, ...bullets);
+    }
+  };
+  appendList('亮点：', strengths);
+  appendList('待补足：', gaps);
+  return lines.join('\n').trim();
+}
+
+/**
+ * 提交一道主观简答题（AI 判分 / 自评双轨），单笔事务原子落库。
+ *
+ * 幂等：同一会话内该题已有作答记录时直接返回既有判分结果，
+ * 绝不重复入队 `quiz_attempt`、绝不重复插入 `quiz_attempts`。
+ * AI 分必须是 0..10 整数，否则在写库前 throw（事务未开始即拒绝）。
+ */
+export async function submitSubjectiveAttempt(
+  driver: SqliteDriver,
+  input: SubmitSubjectiveAttemptInput,
+): Promise<PracticeSubmitResult> {
+  if (!isIsoCalendarDate(input.localDate)) {
+    throw new Error(
+      `submitSubjectiveAttempt：localDate 非法 ${JSON.stringify(input.localDate)}`,
+    );
+  }
+  const userAnswerText = input.userAnswerText.trim();
+  if (userAnswerText.length === 0) {
+    throw new Error('submitSubjectiveAttempt：作答原文不能为空');
+  }
+  const grade = input.grade;
+  let aiScore: number | null = null;
+  let aiFeedback: string | null = null;
+  let selfRatedMastered: boolean | null = null;
+  let isCorrect: boolean;
+  if (grade.mode === 'ai') {
+    if (!Number.isInteger(grade.aiScore) || grade.aiScore < 0 || grade.aiScore > 10) {
+      throw new Error(
+        `submitSubjectiveAttempt：AI 分数必须是 0..10 的整数，收到 ${String(grade.aiScore)}`,
+      );
+    }
+    aiScore = grade.aiScore;
+    const formatted = formatSubjectiveFeedback(grade.feedback, grade.strengths, grade.gaps);
+    aiFeedback = formatted.length > 0 ? formatted : null;
+    // AI 判分口径：>= 7 记正确；selfRatedMastered 固定 false（未自评）。
+    isCorrect = grade.aiScore >= 7;
+    selfRatedMastered = false;
+  } else {
+    if (typeof grade.selfRatedMastered !== 'boolean') {
+      throw new Error('submitSubjectiveAttempt：自评必须给出 selfRatedMastered 布尔值');
+    }
+    isCorrect = grade.selfRatedMastered;
+    selfRatedMastered = grade.selfRatedMastered;
+  }
+
+  const answerKey = practiceAnswerKey(input.bookId, input.questionId);
+  return executeAtomicSyncWrite(
+    driver,
+    async ({ tx, enqueueSyncEvent, nowMs }) => {
+      const raw = await readAppMeta(tx, APP_META_KEYS.practiceActiveSession);
+      const snapshot = parseSessionSnapshot(raw);
+      if (snapshot === null) {
+        throw new Error('submitSubjectiveAttempt：没有进行中的微练会话');
+      }
+      if (snapshot.sessionId !== input.sessionId) {
+        throw new Error('submitSubjectiveAttempt：会话已切换，拒绝写入旧会话的作答');
+      }
+      if (
+        !snapshot.items.some(
+          (item) => practiceAnswerKey(item.bookId, item.questionId) === answerKey,
+        )
+      ) {
+        throw new Error('submitSubjectiveAttempt：该题不属于当前会话');
+      }
+      const rows = await readSessionQuestions(tx, [input]);
+      const row = rows.get(answerKey);
+      if (row === undefined) {
+        throw new Error('submitSubjectiveAttempt：题目已失效，无法提交');
+      }
+      if (row.type !== 'subjective') {
+        throw new Error(`submitSubjectiveAttempt：只接受主观题，收到题型 ${row.type}`);
+      }
+      const chapterWindows = await readChapterWindows(tx);
+      const source = snapshot.sources[answerKey] ?? 'new';
+      const question = toPracticeQuestionItem(row, source, chapterWindows);
+      if (question === null) {
+        throw new Error('submitSubjectiveAttempt：题目数据不完整，无法判分');
+      }
+      const existing = snapshot.answers[answerKey];
+      if (existing !== undefined) {
+        return { answer: existing, alreadyAnswered: true, snapshot, question };
+      }
+      const history = await readSingleAttemptHistory(tx, input.bookId, input.questionId);
+      const isNewMistake = !isCorrect && !history.wrongBefore;
+      const { event, localSeq } = await enqueueSyncEvent({
+        type: 'quiz_attempt',
+        localDate: input.localDate,
+        payload: {
+          bookId: input.bookId,
+          questionId: input.questionId,
+          questionType: 'subjective',
+          status: 'graded',
+          isCorrect,
+          aiScore,
+          selfRatedMastered: selfRatedMastered === true,
+        },
+      });
+      await tx.run(
+        `INSERT INTO quiz_attempts (
+           client_event_id, local_seq, server_seq, book_id, question_id, question_type,
+           status, is_correct, selected_option_index, selected_boolean, user_answer_text,
+           ai_score, ai_feedback, self_rated_mastered, answered_local_date, scoring_date,
+           historical, created_at_ms
+         ) VALUES (?, ?, NULL, ?, ?, 'subjective', 'graded', ?, NULL, NULL, ?, ?, ?, ?, ?, NULL, 0, ?)`,
+        [
+          event.clientEventId,
+          localSeq,
+          input.bookId,
+          input.questionId,
+          isCorrect ? 1 : 0,
+          userAnswerText,
+          aiScore,
+          aiFeedback,
+          selfRatedMastered === true ? 1 : 0,
+          input.localDate,
+          nowMs,
+        ],
+      );
+      const answer: PracticeSessionAnswer = {
+        selectedOptionIndex: null,
+        selectedBoolean: null,
+        isCorrect,
+        clientEventId: event.clientEventId,
+        answeredAtMs: nowMs,
+        isNewMistake,
+        userAnswerText,
+        aiScore,
+        aiFeedback,
+        selfRatedMastered,
+      };
+      // 判分落盘即清掉该题草稿：草稿只服务于「未提交」状态。
+      const drafts: Record<string, string> = { ...(snapshot.draftTexts ?? {}) };
+      delete drafts[answerKey];
+      const next: PracticeSessionSnapshot = {
+        ...snapshot,
+        answers: { ...snapshot.answers, [answerKey]: answer },
+        // 显式覆盖（而非条件展开）：否则空草稿时旧 `draftTexts` 会残留。
+        draftTexts: drafts,
+        updatedAtMs: nowMs,
+      };
+      await writePracticeSessionSnapshot(tx, next, nowMs);
+      return { answer, alreadyAnswered: false, snapshot: next, question };
+    },
+    input.nowMs === undefined ? {} : { nowMs: input.nowMs },
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* 错题复习队列（确定性排序 + 暂停 / 恢复）                             */
+/* ------------------------------------------------------------------ */
+
+/** `listReviewQueue` 选项。 */
+export interface ListReviewQueueOptions {
+  readonly asOfLocalDate: string;
+  /** null / 省略 = 全部藏书；否则只看这一本。 */
+  readonly scopeBookId?: string | null;
+  /** true = 额外返回 mastered 项（排在最后）。 */
+  readonly includeMastered?: boolean;
+}
+
+/** 复习队列查询行（只取渲染与排序所需列；主观题参考文本一并取出备用）。 */
+interface ReviewQueueRow {
+  readonly book_id: string;
+  readonly id: string;
+  readonly type: string;
+  readonly prompt: string;
+  readonly rubric_json: string | null;
+  readonly reference_answer: string;
+  readonly stale: number;
+  readonly book_title: string;
+}
+
+/** 码点字典序（不使用依赖 locale 的本地化比较）。 */
+function compareCodePoints(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/** 队列项排序键：到期日（NULL 最后）→ 书名 → 题号 → 书号。 */
+function compareReviewQueueItems(
+  a: PracticeReviewQueueItem,
+  b: PracticeReviewQueueItem,
+): number {
+  const dateA = a.nextReviewDate;
+  const dateB = b.nextReviewDate;
+  if (dateA !== dateB) {
+    if (dateA === null) {
+      return 1;
+    }
+    if (dateB === null) {
+      return -1;
+    }
+    return compareCodePoints(dateA, dateB);
+  }
+  const byTitle = compareCodePoints(a.bookTitle, b.bookTitle);
+  if (byTitle !== 0) {
+    return byTitle;
+  }
+  const byQuestion = compareCodePoints(a.questionId, b.questionId);
+  if (byQuestion !== 0) {
+    return byQuestion;
+  }
+  return compareCodePoints(a.bookId, b.bookId);
+}
+
+/**
+ * 读取错题复习队列（确定性排序，只含当前仍可练的题）。
+ *
+ * 数据来源：`quiz_attempts` + `review_controls` 的本地重放状态，与活跃题表
+ * 求交集。题已归档 / 书已归档 / 题包失配的状态一律跳过（不给死入口）。
+ *
+ * 排序：到期 active（到期日 ASC → 书名 → 题号）→ 未到期 active（同序，
+ * NULL 最后）→ paused → mastered（仅 includeMastered 时出现在末尾）。
+ * 汇总里的 `masteredCount` 始终是真实 mastered 数，不受 includeMastered 影响。
+ */
+export async function listReviewQueue(
+  driver: SqliteDriver,
+  options: ListReviewQueueOptions,
+): Promise<PracticeReviewQueue> {
+  if (!isIsoCalendarDate(options.asOfLocalDate)) {
+    throw new Error(
+      `listReviewQueue：asOfLocalDate 非法 ${JSON.stringify(options.asOfLocalDate)}`,
+    );
+  }
+  const scopeBookId =
+    options.scopeBookId === null || options.scopeBookId === undefined
+      ? null
+      : options.scopeBookId.trim();
+  const normalizedScope =
+    scopeBookId !== null && scopeBookId.length > 0 ? scopeBookId : null;
+  const includeMastered = options.includeMastered === true;
+
+  const history = await readAttemptHistory(driver);
+  const params: readonly string[] = normalizedScope !== null ? [normalizedScope] : [];
+  const rows = await driver.getAll<ReviewQueueRow>(
+    `SELECT q.book_id, q.id, q.type, q.prompt, q.rubric_json, q.reference_answer,
+            q.stale, b.title AS book_title
+       FROM questions q
+       JOIN books b ON b.id = q.book_id AND b.archived = 0
+      WHERE q.archived = 0
+        AND q.alignment_status != 'unmatched'
+        AND q.type IN ('single_choice', 'true_false', 'subjective')${
+          normalizedScope !== null ? ' AND q.book_id = ?' : ''
+        }
+      ORDER BY q.book_id ASC, q.id ASC`,
+    params,
+  );
+  // 题行索引：复合键 → 行；只有仍在活跃题表里的状态才进队列（不给死入口）。
+  const rowByKey = new Map<string, ReviewQueueRow>();
+  for (const row of rows) {
+    if (!isPracticeQuestionType(row.type)) {
+      continue;
+    }
+    rowByKey.set(compositeKey(row.book_id, row.id), row);
+  }
+
+  const dueItems: PracticeReviewQueueItem[] = [];
+  const scheduledItems: PracticeReviewQueueItem[] = [];
+  const pausedItems: PracticeReviewQueueItem[] = [];
+  const masteredItems: PracticeReviewQueueItem[] = [];
+  let masteredCount = 0;
+
+  for (const state of history.states.values()) {
+    const parsed = parseCompositeKey(state.questionId);
+    if (parsed === null) {
+      continue;
+    }
+    if (normalizedScope !== null && parsed.bookId !== normalizedScope) {
+      continue;
+    }
+    const row = rowByKey.get(state.questionId);
+    if (row === undefined) {
+      continue;
+    }
+    const questionType = row.type;
+    if (!isPracticeQuestionType(questionType)) {
+      continue;
+    }
+    const isDue =
+      state.status === 'active' &&
+      state.nextReviewDate !== null &&
+      state.nextReviewDate <= options.asOfLocalDate;
+    const item: PracticeReviewQueueItem = {
+      bookId: parsed.bookId,
+      bookTitle: row.book_title,
+      questionId: parsed.questionId,
+      questionType,
+      prompt: row.prompt,
+      stage: state.stage,
+      status: state.status,
+      isDue,
+      nextReviewDate: state.nextReviewDate,
+      wrongCount: state.wrongCount,
+      stale: row.stale === 1,
+      intervalDays: reviewIntervalForStage(state.stage),
+    };
+    if (state.status === 'mastered') {
+      masteredCount += 1;
+      if (includeMastered) {
+        masteredItems.push(item);
+      }
+      continue;
+    }
+    if (state.status === 'paused') {
+      pausedItems.push(item);
+      continue;
+    }
+    if (isDue) {
+      dueItems.push(item);
+    } else {
+      scheduledItems.push(item);
+    }
+  }
+
+  dueItems.sort(compareReviewQueueItems);
+  scheduledItems.sort(compareReviewQueueItems);
+  pausedItems.sort(compareReviewQueueItems);
+  masteredItems.sort(compareReviewQueueItems);
+
+  const items: PracticeReviewQueueItem[] = [
+    ...dueItems,
+    ...scheduledItems,
+    ...pausedItems,
+    ...masteredItems,
+  ];
+  const summary: PracticeReviewQueueSummary = {
+    dueCount: dueItems.length,
+    scheduledCount: scheduledItems.length,
+    pausedCount: pausedItems.length,
+    masteredCount,
+  };
+  return { asOfLocalDate: options.asOfLocalDate, items, summary };
+}
+
+/* ------------------------------------------------------------------ */
+/* 复习控制（暂停 / 恢复，追加事件绝不改历史行）                        */
+/* ------------------------------------------------------------------ */
+
+/** `setReviewControl` 入参。 */
+export interface SetReviewControlInput {
+  readonly bookId: string;
+  readonly questionId: string;
+  readonly action: 'pause' | 'resume';
+  readonly localDate: string;
+  readonly nowMs?: number;
+}
+
+/** `setReviewControl` 结果。 */
+export interface SetReviewControlResult {
+  readonly updated: boolean;
+  readonly state: ReviewItemState | null;
+  readonly clientEventId: string | null;
+}
+
+/**
+ * 暂停 / 恢复某题的复习计划（追加事件，绝不改历史行）。
+ *
+ * 幂等语义：
+ * - 状态不存在或已 mastered → 不写库、不发事件，返回 `updated:false`；
+ * - 已是目标状态（paused 再 pause / active 再 resume）→ 同样幂等返回；
+ * - 只有「状态确实变化」才在单笔事务内入队 `review_control` 并追加一行，
+ *   事务内二次确认，避免并发调用重复写入。
+ */
+export async function setReviewControl(
+  driver: SqliteDriver,
+  input: SetReviewControlInput,
+): Promise<SetReviewControlResult> {
+  const bookId = input.bookId.trim();
+  const questionId = input.questionId.trim();
+  if (bookId.length === 0 || questionId.length === 0) {
+    throw new Error('setReviewControl：bookId / questionId 不能为空');
+  }
+  if (input.action !== 'pause' && input.action !== 'resume') {
+    throw new Error(`setReviewControl：action 非法 ${JSON.stringify(input.action)}`);
+  }
+  if (!isIsoCalendarDate(input.localDate)) {
+    throw new Error(`setReviewControl：localDate 非法 ${JSON.stringify(input.localDate)}`);
+  }
+  const key = compositeKey(bookId, questionId);
+  const targetStatus = input.action === 'pause' ? 'paused' : 'active';
+
+  const history = await readAttemptHistory(driver);
+  const current = history.states.get(key) ?? null;
+  if (current === null || current.status === 'mastered' || current.status === targetStatus) {
+    return { updated: false, state: current, clientEventId: null };
+  }
+
+  return executeAtomicSyncWrite(
+    driver,
+    async ({ tx, enqueueSyncEvent, nowMs }) => {
+      // 事务内二次确认：并发调用可能已经把状态改到目标值。
+      const latestHistory = await readAttemptHistory(tx);
+      const latest = latestHistory.states.get(key) ?? null;
+      if (latest === null || latest.status === 'mastered' || latest.status === targetStatus) {
+        return { updated: false, state: latest, clientEventId: null };
+      }
+      const { event, localSeq } = await enqueueSyncEvent({
+        type: 'review_control',
+        localDate: input.localDate,
+        payload: { bookId, questionId, action: input.action },
+      });
+      await tx.run(
+        `INSERT INTO review_controls (
+           client_event_id, local_seq, server_seq, book_id, question_id, action,
+           local_date, historical, created_at_ms
+         ) VALUES (?, ?, NULL, ?, ?, ?, ?, 0, ?)`,
+        [event.clientEventId, localSeq, bookId, questionId, input.action, input.localDate, nowMs],
+      );
+      return {
+        updated: true,
+        state: { ...latest, status: targetStatus },
+        clientEventId: event.clientEventId,
+      };
     },
     input.nowMs === undefined ? {} : { nowMs: input.nowMs },
   );

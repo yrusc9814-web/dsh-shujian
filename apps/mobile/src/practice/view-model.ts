@@ -15,8 +15,11 @@ import type { LibraryBookKind } from '../db/library-store';
 import { practiceAnswerKey } from './types';
 import type {
   PracticeCardItem,
+  PracticeMode,
   PracticeQuestionItem,
   PracticeQuestionSource,
+  PracticeReviewQueueItem,
+  PracticeReviewQueueSummary,
   PracticeSessionAnswer,
   PracticeSessionSnapshot,
   PracticeSessionSummary,
@@ -142,8 +145,8 @@ export function toKnowledgeDeckCard(card: PracticeCardItem): KnowledgeDeckCardVi
   };
 }
 
-/** 题型标签（VAN-245 预留 subjective → 简答题）。 */
-function questionTypeLabel(type: PracticeQuestionItem['type']): string {
+/** 题型中文标签（VAN-245 起 export 供 UI 复习列表复用）。 */
+export function questionTypeLabel(type: PracticeQuestionItem['type']): string {
   if (type === 'true_false') {
     return '判断题';
   }
@@ -237,8 +240,11 @@ export function resolveQuizPrimaryAction(input: {
   return input.summaryVisible ? 'summary' : 'finish';
 }
 
-/** 主按钮中文文案。 */
-export function quizPrimaryLabel(action: PracticePrimaryAction): string {
+/** 主按钮中文文案；disabled 时按题型区分提示（主观题无选项可选）。 */
+export function quizPrimaryLabel(
+  action: PracticePrimaryAction,
+  questionType?: PracticeQuestionItem['type'],
+): string {
   if (action === 'next') {
     return '下一题';
   }
@@ -247,6 +253,9 @@ export function quizPrimaryLabel(action: PracticePrimaryAction): string {
   }
   if (action === 'summary') {
     return '再来一组 5 题';
+  }
+  if (questionType === 'subjective') {
+    return '写下你的回答后提交';
   }
   return '请先选择一个选项';
 }
@@ -334,4 +343,131 @@ export function scopeChipLabel(bookTitle: string | null): string {
     return '全部藏书';
   }
   return `《${bookTitle}》`;
+}
+
+/* ------------------------------------------------------------------ */
+/* 错题复习队列 / 主观简答文案（VAN-245）                                 */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 复习进度标签。
+ * 优先级：mastered → paused → isDue → 无日期（第 N 阶）→ 有日期（下次复习 + 第 N 阶）。
+ */
+export function reviewScheduleLabel(
+  item: Pick<
+    PracticeReviewQueueItem,
+    'status' | 'isDue' | 'nextReviewDate' | 'intervalDays' | 'stage'
+  >,
+): string {
+  if (item.status === 'mastered') {
+    return '已掌握';
+  }
+  if (item.status === 'paused') {
+    return '已暂停复习';
+  }
+  if (item.isDue) {
+    return `今日到期 · 第 ${item.stage + 1} 阶（${item.intervalDays} 天）`;
+  }
+  const stageText = `第 ${item.stage + 1} 阶（${item.intervalDays} 天）`;
+  if (item.nextReviewDate === null) {
+    return stageText;
+  }
+  return `下次复习 ${item.nextReviewDate} · ${stageText}`;
+}
+
+/**
+ * 复习队列汇总：「待复习 N 道 · 排期中 M 道 · 已暂停 K 道」。
+ * 只输出 >0 的段（masteredCount 不展示），全 0 返回空字符串。
+ */
+export function reviewQueueSummaryLabel(summary: PracticeReviewQueueSummary): string {
+  const segments: string[] = [];
+  if (summary.dueCount > 0) {
+    segments.push(`待复习 ${summary.dueCount} 道`);
+  }
+  if (summary.scheduledCount > 0) {
+    segments.push(`排期中 ${summary.scheduledCount} 道`);
+  }
+  if (summary.pausedCount > 0) {
+    segments.push(`已暂停 ${summary.pausedCount} 道`);
+  }
+  return segments.join(' · ');
+}
+
+/**
+ * 到期专练主按钮：「立即复习到期错题（N）」。
+ * N<=0 或非整数时返回空字符串（UI 隐藏按钮）。
+ */
+export function reviewDueActionLabel(dueCount: number): string {
+  if (!Number.isInteger(dueCount) || dueCount <= 0) {
+    return '';
+  }
+  return `立即复习到期错题（${dueCount}）`;
+}
+
+/** 主观题分数：「8 / 10 分」。 */
+export function subjectiveScoreLabel(score: number): string {
+  return `${score} / 10 分`;
+}
+
+/** 主观题判定基调：AI 分数 / 自评 / 客观判分任一通过即通过。 */
+export type SubjectiveVerdictTone = 'passed' | 'needs_work';
+
+/** 主观题判定：AI ≥7 分、自评已掌握或客观判对均视为通过。 */
+export function resolveSubjectiveVerdict(input: {
+  readonly aiScore: number | null;
+  readonly selfRatedMastered: boolean | null;
+  readonly isCorrect: boolean;
+}): SubjectiveVerdictTone {
+  const passed =
+    (input.aiScore !== null && input.aiScore >= 7) ||
+    input.selfRatedMastered === true ||
+    input.isCorrect;
+  return passed ? 'passed' : 'needs_work';
+}
+
+/**
+ * 主观题已答回执：
+ * AI 已判分 → 分数回执；否则按自评结果；两者皆缺 → 中性「已记录」。
+ */
+export function subjectiveAnswerHeadline(answer: PracticeSessionAnswer): string {
+  if (answer.aiScore !== null) {
+    return `AI 给了 ${answer.aiScore} / 10 分`;
+  }
+  if (answer.selfRatedMastered === true) {
+    return '已标记为已掌握';
+  }
+  if (answer.selfRatedMastered === false) {
+    return '已标记为需复习';
+  }
+  return '已记录这题的作答';
+}
+
+/**
+ * 评分细则逐条编号：「1. 点出比喻」「2. 结合原文」。
+ * 先过滤 trim 后为空的条目，再按剩余顺序编号；空数组返回空数组。
+ */
+export function rubricLines(rubric: readonly string[]): readonly string[] {
+  return rubric
+    .filter((item) => item.trim().length > 0)
+    .map((item, i) => `${i + 1}. ${item.trim()}`);
+}
+
+/** 自评两枚动作键文案。 */
+export const SUBJECTIVE_SELF_RATE_LABELS: {
+  readonly mastered: string;
+  readonly needsReview: string;
+} = {
+  mastered: '已掌握',
+  needsReview: '需复习',
+};
+
+/** 三模式 Chip 文案；review 模式带到期题数角标。 */
+export function practiceModeLabel(mode: PracticeMode, dueCount: number): string {
+  if (mode === 'deck') {
+    return '知识卡组';
+  }
+  if (mode === 'quiz') {
+    return '随堂问答';
+  }
+  return dueCount > 0 ? `错题复习 · ${dueCount}` : '错题复习';
 }

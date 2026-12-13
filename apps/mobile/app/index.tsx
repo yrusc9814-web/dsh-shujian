@@ -51,9 +51,9 @@ import { BookReaderOverlay } from '../src/reader/BookReaderOverlay';
 import type { BookReaderOverlayHandle } from '../src/reader/BookReaderOverlay';
 import { useReader } from '../src/reader/use-reader';
 import { resolveReaderMode } from '../src/reader/reader-state';
-import type { PracticeEvidenceTarget } from '../src/reader/practice-evidence';
 import {
   PracticeTab,
+  type PracticeEvidenceTargetLike,
   type PracticeLaunchRequest,
 } from '../src/practice/practice-tab';
 import { useBackPriority } from '../src/navigation/back-priority';
@@ -1273,7 +1273,7 @@ export default function ShowcaseScreen(): React.JSX.Element {
    * 退出后训练页仍保持原题与原选项。
    */
   const handleOpenPracticeEvidence = useCallback(
-    (target: PracticeEvidenceTarget) => {
+    (target: PracticeEvidenceTargetLike) => {
       void openReader(target.bookId, {
         kind: 'evidence',
         chapterIndex: target.chapterIndex,

@@ -26,6 +26,7 @@ import {
   cardProgressPayloadSchema,
   parseAndNormalizeBookPack,
   quizAttemptPayloadSchema,
+  reviewControlPayloadSchema,
   type BookPack,
 } from '@glint/core';
 
@@ -35,10 +36,16 @@ import { runLocalMigrations } from '../migrations';
 import {
   advanceCardProgress,
   advancePracticeSessionCursor,
-  loadOrStartPracticeSession,
+  formatSubjectiveFeedback,
+  listReviewQueue,
   listPracticeCards,
   listPracticeScopeBooks,
+  loadOrStartPracticeSession,
+  normalizeRubric,
+  savePracticeDraft,
+  setReviewControl,
   submitObjectiveAttempt,
+  submitSubjectiveAttempt,
 } from '../practice-store';
 import { upsertBookPack } from '../book-pack-store';
 import type { SqliteDriver } from '../driver';
@@ -46,6 +53,7 @@ import { readAppMeta, APP_META_KEYS } from '../app-meta';
 import {
   practiceAnswerKey,
   type PracticeQuestionItem,
+  type PracticeReviewQueue,
   type PracticeSession,
 } from '../../practice/types';
 import {
@@ -138,9 +146,15 @@ function itemOf(
 
 interface RawQuestionSpec {
   readonly id: string;
-  readonly type: 'single_choice' | 'true_false';
+  readonly type: 'single_choice' | 'true_false' | 'subjective';
   readonly correctOptionIndex?: number;
   readonly correctAnswer?: boolean;
+  /** 主观题评分细则；省略时写 NULL（模拟外部导入未带 rubric）。 */
+  readonly rubric?: readonly string[];
+  /** 主观题参考答案；省略时用固定非空占位。 */
+  readonly referenceAnswer?: string;
+  /** 主观题题干覆盖；省略时用 `自造题干 <id>`。 */
+  readonly promptText?: string;
 }
 
 /**
@@ -205,6 +219,8 @@ async function insertCustomBook(
   for (const spec of input.questions) {
     const quote = paragraphs[0] ?? '';
     const isSingle = spec.type === 'single_choice';
+    const isTrueFalse = spec.type === 'true_false';
+    const isSubjective = spec.type === 'subjective';
     await driver.run(
       `INSERT INTO questions (
          book_id, id, sort_order, type, prompt, options_json, correct_option_index,
@@ -212,19 +228,19 @@ async function insertCustomBook(
          chapter_index, evidence_chapter_index, evidence_paragraph_index,
          aligned_chapter_index, aligned_paragraph_index, alignment_status,
          content_hash, stale, archived
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, '参考答案', '自造解析：本题解析非空。',
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '自造解析：本题解析非空。',
                  ?, 0, 0, 0, 0, 0, 'direct', ?, 0, 0)`,
       [
         input.bookId,
         spec.id,
         sortOrder,
         spec.type,
-        `自造题干 ${spec.id}`,
-        isSingle
-          ? JSON.stringify(['选项甲', '选项乙', '选项丙', '选项丁'])
-          : null,
+        spec.promptText ?? `自造题干 ${spec.id}`,
+        isSingle ? JSON.stringify(['选项甲', '选项乙', '选项丙', '选项丁']) : null,
         isSingle ? (spec.correctOptionIndex ?? 0) : null,
-        isSingle ? null : (spec.correctAnswer === false ? 0 : 1),
+        isTrueFalse ? (spec.correctAnswer === false ? 0 : 1) : null,
+        isSubjective && spec.rubric !== undefined ? JSON.stringify(spec.rubric) : null,
+        spec.referenceAnswer ?? '参考答案',
         quote,
         'a'.repeat(64),
       ],
@@ -1656,7 +1672,7 @@ describe('支撑断言：会话快照与 app_meta', () => {
         const questionRow = await driver.getFirst<{ n: number }>(
           `SELECT COUNT(*) AS n FROM questions
             WHERE book_id = ? AND archived = 0
-              AND type IN ('single_choice', 'true_false')
+              AND type IN ('single_choice', 'true_false', 'subjective')
               AND alignment_status != 'unmatched'`,
           [bookId],
         );
@@ -1693,6 +1709,1378 @@ describe('支撑断言：会话快照与 app_meta', () => {
         (book) => book.bookId === 'demo-active-reading',
       );
       expect(activeAfter?.cardCount).toBe((activeBefore?.cardCount ?? 0) - 1);
+    } finally {
+      await driver.close();
+    }
+  });
+});
+/* ------------------------------------------------------------------ */
+/* H. 主观简答题：无 Key 自评全闭环（含强杀续练）                        */
+/* ------------------------------------------------------------------ */
+
+/** 造一本「3 道主观题 + 2 道客观题」的自造书：覆盖有 rubric / rubric=NULL / rubric=[] 三态。 */
+async function insertSubjectiveBook(
+  driver: SqliteDriver,
+  bookId = 'subj-book',
+): Promise<void> {
+  await insertCustomBook(driver, {
+    bookId,
+    title: '主观题自造书',
+    questions: [
+      {
+        id: 'sub-ref',
+        type: 'subjective',
+        rubric: ['点出比喻', '结合原文'],
+        referenceAnswer: '作者用围城比喻婚姻与职业的困境。',
+        promptText: '请用自己的话解释文中的比喻。',
+      },
+      {
+        id: 'sub-norubric',
+        type: 'subjective',
+        referenceAnswer: '先回忆再核对，能暴露真实掌握程度。',
+        promptText: '为什么先回忆比反复重读更有效？',
+      },
+      {
+        id: 'sub-empty-rubric',
+        type: 'subjective',
+        rubric: [],
+        referenceAnswer: '把卡片当检索练习，而不是重读材料。',
+        promptText: '合上卡片后先做什么？',
+      },
+      { id: 'subj-sc', type: 'single_choice', correctOptionIndex: 0 },
+      { id: 'subj-tf', type: 'true_false', correctAnswer: true },
+    ],
+  });
+}
+
+function reviewItemOf(
+  queue: PracticeReviewQueue,
+  bookId: string,
+  questionId: string,
+): PracticeReviewQueue['items'][number] {
+  const found = queue.items.find(
+    (item) => item.bookId === bookId && item.questionId === questionId,
+  );
+  expect(found, `复习队列里缺少 ${bookId}/${questionId}`).toBeDefined();
+  return found as PracticeReviewQueue['items'][number];
+}
+
+function reviewItemOrNull(
+  queue: PracticeReviewQueue,
+  bookId: string,
+  questionId: string,
+): PracticeReviewQueue['items'][number] | null {
+  return (
+    queue.items.find(
+      (item) => item.bookId === bookId && item.questionId === questionId,
+    ) ?? null
+  );
+}
+
+describe('H. 主观简答题：无 Key 自评全闭环（含强杀续练）', () => {
+  it('H1 主观题进入 5 题微练池：选项为空、参考答非空、空 rubric 自动兜底', async () => {
+    const driver = await openEmptyDriver();
+    try {
+      await insertSubjectiveBook(driver);
+      const session = (await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'subj-book',
+        localDate: '2026-12-12',
+        nowMs: 1000,
+      })) as PracticeSession;
+      expect(session).not.toBeNull();
+      expect(session.questions).toHaveLength(5);
+      expect(session.questions.some((item) => item.type === 'subjective')).toBe(true);
+
+      const ref = itemOf(session, 'subj-book', 'sub-ref');
+      expect(ref.type).toBe('subjective');
+      expect(ref.options).toEqual([]);
+      expect(ref.correctOptionIndex).toBeNull();
+      expect(ref.referenceAnswer).toBe('作者用围城比喻婚姻与职业的困境。');
+      expect(ref.rubric).toEqual(['点出比喻', '结合原文']);
+
+      // rubric_json 为 NULL / '[]' 时，都必须兜底为「参考答案」唯一一条，绝不空数组。
+      const noRubric = itemOf(session, 'subj-book', 'sub-norubric');
+      expect(noRubric.rubric).toEqual(['先回忆再核对，能暴露真实掌握程度。']);
+      const emptyRubric = itemOf(session, 'subj-book', 'sub-empty-rubric');
+      expect(emptyRubric.rubric).toEqual(['把卡片当检索练习，而不是重读材料。']);
+
+      // 纯函数口径（不连库）：去空白、去重、保序、三级兜底。
+      expect(normalizeRubric(null, ' 参考 ', '题干')).toEqual(['参考']);
+      expect(normalizeRubric('[" a ", "b", "a", ""]', 'x', 'y')).toEqual(['a', 'b']);
+      expect(normalizeRubric(null, '  ', '  ')).toEqual(['对照原书引文讲清楚自己的理解']);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('H2 自评「已掌握」：quiz_attempts + outbox 原子落库、payload 七键、掌握数递增、不入错题本', async () => {
+    const driver = await openEmptyDriver();
+    try {
+      await insertSubjectiveBook(driver);
+      const session = (await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'subj-book',
+        localDate: '2026-12-12',
+        nowMs: 1000,
+      })) as PracticeSession;
+      const question = itemOf(session, 'subj-book', 'sub-ref');
+      const userAnswerText = '  我的理解：围城把困境说成一个想进想出的圈。  ';
+
+      const result = await submitSubjectiveAttempt(driver, {
+        sessionId: session.snapshot.sessionId,
+        bookId: question.bookId,
+        questionId: question.questionId,
+        userAnswerText,
+        localDate: '2026-12-12',
+        nowMs: 2000,
+        grade: { mode: 'self', selfRatedMastered: true },
+      });
+
+      expect(result.alreadyAnswered).toBe(false);
+      expect(result.answer.isCorrect).toBe(true);
+      expect(result.answer.userAnswerText).toBe(
+        '我的理解：围城把困境说成一个想进想出的圈。',
+      );
+      expect(result.answer.aiScore).toBeNull();
+      expect(result.answer.aiFeedback).toBeNull();
+      expect(result.answer.selfRatedMastered).toBe(true);
+      expect(result.answer.selectedOptionIndex).toBeNull();
+      expect(result.answer.selectedBoolean).toBeNull();
+
+      const rows = await driver.getAll<{
+        question_type: string;
+        status: string;
+        is_correct: number | null;
+        ai_score: number | null;
+        ai_feedback: string | null;
+        self_rated_mastered: number;
+        user_answer_text: string | null;
+        selected_option_index: number | null;
+        selected_boolean: number | null;
+      }>(
+        `SELECT question_type, status, is_correct, ai_score, ai_feedback,
+                self_rated_mastered, user_answer_text, selected_option_index, selected_boolean
+           FROM quiz_attempts`,
+      );
+      expect(rows).toHaveLength(1);
+      const row = rows[0] as (typeof rows)[number];
+      expect(row.question_type).toBe('subjective');
+      expect(row.status).toBe('graded');
+      expect(row.is_correct).toBe(1);
+      expect(row.ai_score).toBeNull();
+      expect(row.ai_feedback).toBeNull();
+      expect(row.self_rated_mastered).toBe(1);
+      expect(row.user_answer_text).toBe('我的理解：围城把困境说成一个想进想出的圈。');
+      expect(row.selected_option_index).toBeNull();
+      expect(row.selected_boolean).toBeNull();
+
+      const outbox = await outboxRows(driver);
+      expect(outbox).toHaveLength(1);
+      expect(outbox[0]?.event_type).toBe('quiz_attempt');
+      const payload = JSON.parse(outbox[0]?.payload_json ?? '{}') as Record<string, unknown>;
+      expect(Object.keys(payload).sort()).toEqual([
+        'aiScore',
+        'bookId',
+        'isCorrect',
+        'questionId',
+        'questionType',
+        'selfRatedMastered',
+        'status',
+      ]);
+      expect(quizAttemptPayloadSchema.parse(payload)).toEqual({
+        bookId: 'subj-book',
+        questionId: 'sub-ref',
+        questionType: 'subjective',
+        status: 'graded',
+        isCorrect: true,
+        aiScore: null,
+        selfRatedMastered: true,
+      });
+
+      const detail = await getBookDetail(driver, 'subj-book');
+      expect(detail?.masteredQuestionCount).toBe(1);
+
+      const queue = await listReviewQueue(driver, { asOfLocalDate: '2026-12-12' });
+      expect(reviewItemOrNull(queue, 'subj-book', 'sub-ref')).toBeNull();
+      expect(queue.items).toHaveLength(0);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('H3 自评「需复习」：掌握数不计、自动入错题队列 stage 0 + D+2', async () => {
+    const driver = await openEmptyDriver();
+    try {
+      await insertSubjectiveBook(driver);
+      const session = (await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'subj-book',
+        localDate: '2026-12-12',
+        nowMs: 1000,
+      })) as PracticeSession;
+
+      // 先让另一道题自评已掌握，作为掌握数基线。
+      await submitSubjectiveAttempt(driver, {
+        sessionId: session.snapshot.sessionId,
+        bookId: 'subj-book',
+        questionId: 'sub-ref',
+        userAnswerText: '已掌握的那道题作答。',
+        localDate: '2026-12-12',
+        nowMs: 2000,
+        grade: { mode: 'self', selfRatedMastered: true },
+      });
+      const result = await submitSubjectiveAttempt(driver, {
+        sessionId: session.snapshot.sessionId,
+        bookId: 'subj-book',
+        questionId: 'sub-norubric',
+        userAnswerText: '我想不太起来这个机制。',
+        localDate: '2026-12-12',
+        nowMs: 3000,
+        grade: { mode: 'self', selfRatedMastered: false },
+      });
+      expect(result.answer.isCorrect).toBe(false);
+      expect(result.answer.selfRatedMastered).toBe(false);
+      expect(result.answer.aiScore).toBeNull();
+
+      const row = await driver.getFirst<{
+        is_correct: number | null;
+        self_rated_mastered: number;
+        ai_score: number | null;
+      }>(
+        `SELECT is_correct, self_rated_mastered, ai_score FROM quiz_attempts
+          WHERE book_id = 'subj-book' AND question_id = 'sub-norubric'`,
+      );
+      expect(row).toEqual({ is_correct: 0, self_rated_mastered: 0, ai_score: null });
+
+      const detail = await getBookDetail(driver, 'subj-book');
+      expect(detail?.masteredQuestionCount).toBe(1);
+
+      const queue = await listReviewQueue(driver, { asOfLocalDate: '2026-12-12' });
+      const item = reviewItemOf(queue, 'subj-book', 'sub-norubric');
+      expect(item.status).toBe('active');
+      expect(item.stage).toBe(0);
+      expect(item.isDue).toBe(false);
+      expect(item.nextReviewDate).toBe('2026-12-14');
+      expect(item.intervalDays).toBe(2);
+      expect(item.wrongCount).toBe(1);
+      expect(item.questionType).toBe('subjective');
+      expect(queue.summary.dueCount).toBe(0);
+      expect(queue.summary.scheduledCount).toBe(1);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('H4 同题重复自评幂等：alreadyAnswered、同一 clientEventId、两表零新增', async () => {
+    const driver = await openEmptyDriver();
+    try {
+      await insertSubjectiveBook(driver);
+      const session = (await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'subj-book',
+        localDate: '2026-12-12',
+        nowMs: 1000,
+      })) as PracticeSession;
+      const first = await submitSubjectiveAttempt(driver, {
+        sessionId: session.snapshot.sessionId,
+        bookId: 'subj-book',
+        questionId: 'sub-ref',
+        userAnswerText: '第一版作答。',
+        localDate: '2026-12-12',
+        nowMs: 2000,
+        grade: { mode: 'self', selfRatedMastered: false },
+      });
+      const attemptsBefore = await countRows(driver, 'quiz_attempts');
+      const outboxBefore = await countRows(driver, 'sync_outbox');
+
+      const second = await submitSubjectiveAttempt(driver, {
+        sessionId: session.snapshot.sessionId,
+        bookId: 'subj-book',
+        questionId: 'sub-ref',
+        userAnswerText: '第二版作答（不应覆盖）。',
+        localDate: '2026-12-12',
+        nowMs: 3000,
+        grade: { mode: 'self', selfRatedMastered: true },
+      });
+      expect(second.alreadyAnswered).toBe(true);
+      expect(second.answer.clientEventId).toBe(first.answer.clientEventId);
+      expect(second.answer.selfRatedMastered).toBe(false);
+      expect(second.answer.userAnswerText).toBe('第一版作答。');
+      expect(await countRows(driver, 'quiz_attempts')).toBe(attemptsBefore);
+      expect(await countRows(driver, 'sync_outbox')).toBe(outboxBefore);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('H5 非法输入快速失败：非主观题 / 空作答 / 非整数或越界 AI 分全部 throw 且零写入', async () => {
+    const driver = await openEmptyDriver();
+    try {
+      await insertSubjectiveBook(driver);
+      const session = (await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'subj-book',
+        localDate: '2026-12-12',
+        nowMs: 1000,
+      })) as PracticeSession;
+      const base = {
+        sessionId: session.snapshot.sessionId,
+        bookId: 'subj-book',
+        questionId: 'sub-ref',
+        localDate: '2026-12-12',
+        nowMs: 2000,
+      } as const;
+
+      await expect(
+        submitSubjectiveAttempt(driver, {
+          ...base,
+          questionId: 'subj-sc',
+          userAnswerText: '给客观题走主观入口。',
+          grade: { mode: 'self', selfRatedMastered: true },
+        }),
+      ).rejects.toThrow();
+      await expect(
+        submitSubjectiveAttempt(driver, {
+          ...base,
+          userAnswerText: '    ',
+          grade: { mode: 'self', selfRatedMastered: true },
+        }),
+      ).rejects.toThrow();
+      for (const aiScore of [7.5, 11, -1]) {
+        await expect(
+          submitSubjectiveAttempt(driver, {
+            ...base,
+            userAnswerText: '合法作答。',
+            grade: { mode: 'ai', aiScore, feedback: '点评' },
+          }),
+        ).rejects.toThrow();
+      }
+      expect(await countRows(driver, 'quiz_attempts')).toBe(0);
+      expect(await countRows(driver, 'sync_outbox')).toBe(0);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('H6 草稿只写快照零事件：保存 / 清空 / 判分后该键消失', async () => {
+    const driver = await openEmptyDriver();
+    try {
+      await insertSubjectiveBook(driver);
+      const session = (await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'subj-book',
+        localDate: '2026-12-12',
+        nowMs: 1000,
+      })) as PracticeSession;
+      const draftKey = practiceAnswerKey('subj-book', 'sub-ref');
+
+      const saved = await savePracticeDraft(driver, {
+        sessionId: session.snapshot.sessionId,
+        bookId: 'subj-book',
+        questionId: 'sub-ref',
+        text: '  半截草稿：围城让…  ',
+        nowMs: 2000,
+      });
+      expect(saved.draftTexts?.[draftKey]).toBe('半截草稿：围城让…');
+      expect(await countRows(driver, 'quiz_attempts')).toBe(0);
+      expect(await countRows(driver, 'sync_outbox')).toBe(0);
+
+      const cleared = await savePracticeDraft(driver, {
+        sessionId: session.snapshot.sessionId,
+        bookId: 'subj-book',
+        questionId: 'sub-ref',
+        text: '   ',
+        nowMs: 3000,
+      });
+      expect(cleared.draftTexts?.[draftKey]).toBeUndefined();
+
+      await savePracticeDraft(driver, {
+        sessionId: session.snapshot.sessionId,
+        bookId: 'subj-book',
+        questionId: 'sub-ref',
+        text: '提交前的完整作答。',
+        nowMs: 4000,
+      });
+      const submitted = await submitSubjectiveAttempt(driver, {
+        sessionId: session.snapshot.sessionId,
+        bookId: 'subj-book',
+        questionId: 'sub-ref',
+        userAnswerText: '提交前的完整作答。',
+        localDate: '2026-12-12',
+        nowMs: 5000,
+        grade: { mode: 'self', selfRatedMastered: true },
+      });
+      expect(submitted.snapshot.draftTexts?.[draftKey]).toBeUndefined();
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('H7 文件库强杀重启：主观题作答与草稿 100% 恢复、不重复判分', async () => {
+    const os = loadNodeOs();
+    const fs = loadNodeFs();
+    const path = `${os.tmpdir()}/glint-practice-subj-${currentPid()}-${Date.now()}.db`;
+    let killed: SqliteDriver | null = null;
+    try {
+      killed = await openNodeSqliteTestDriver(path);
+      await runLocalMigrations(killed);
+      await insertSubjectiveBook(killed, 'subj-file');
+      const started = (await loadOrStartPracticeSession(killed, {
+        scopeBookId: 'subj-file',
+        localDate: '2026-12-12',
+        nowMs: 1000,
+      })) as PracticeSession;
+      expect(started.snapshot.items).toHaveLength(5);
+
+      const mastered = await submitSubjectiveAttempt(killed, {
+        sessionId: started.snapshot.sessionId,
+        bookId: 'subj-file',
+        questionId: 'sub-ref',
+        userAnswerText: '已掌握题的作答原文。',
+        localDate: '2026-12-12',
+        nowMs: 2000,
+        grade: { mode: 'self', selfRatedMastered: true },
+      });
+      const needsReview = await submitSubjectiveAttempt(killed, {
+        sessionId: started.snapshot.sessionId,
+        bookId: 'subj-file',
+        questionId: 'sub-norubric',
+        userAnswerText: '需复习题的作答原文。',
+        localDate: '2026-12-12',
+        nowMs: 3000,
+        grade: { mode: 'self', selfRatedMastered: false },
+      });
+      const draftKey = practiceAnswerKey('subj-file', 'sub-empty-rubric');
+      await savePracticeDraft(killed, {
+        sessionId: started.snapshot.sessionId,
+        bookId: 'subj-file',
+        questionId: 'sub-empty-rubric',
+        text: '强杀前还没提交的草稿。',
+        nowMs: 4000,
+      });
+      await advancePracticeSessionCursor(killed, {
+        sessionId: started.snapshot.sessionId,
+        nextIndex: 2,
+        nowMs: 5000,
+      });
+
+      await killed.close();
+      killed = null;
+
+      const revived = await openNodeSqliteTestDriver(path);
+      try {
+        await runLocalMigrations(revived);
+        const resumed = (await loadOrStartPracticeSession(revived, {
+          scopeBookId: 'subj-file',
+          localDate: '2026-12-12',
+        })) as PracticeSession;
+        expect(resumed.resumed).toBe(true);
+        expect(resumed.snapshot.sessionId).toBe(started.snapshot.sessionId);
+        expect(resumed.snapshot.currentIndex).toBe(2);
+        expect(resumed.snapshot.draftTexts?.[draftKey]).toBe('强杀前还没提交的草稿。');
+
+        const refKey = practiceAnswerKey('subj-file', 'sub-ref');
+        const norubricKey = practiceAnswerKey('subj-file', 'sub-norubric');
+        expect(resumed.snapshot.answers[refKey]?.userAnswerText).toBe('已掌握题的作答原文。');
+        expect(resumed.snapshot.answers[refKey]?.selfRatedMastered).toBe(true);
+        expect(resumed.snapshot.answers[refKey]?.aiScore).toBeNull();
+        expect(resumed.snapshot.answers[refKey]?.clientEventId).toBe(
+          mastered.answer.clientEventId,
+        );
+        expect(resumed.snapshot.answers[norubricKey]?.userAnswerText).toBe(
+          '需复习题的作答原文。',
+        );
+        expect(resumed.snapshot.answers[norubricKey]?.selfRatedMastered).toBe(false);
+        expect(resumed.snapshot.answers[norubricKey]?.clientEventId).toBe(
+          needsReview.answer.clientEventId,
+        );
+        // 重启后恢复出的题目仍带参考答案与兜底细则。
+        expect(itemOf(resumed, 'subj-file', 'sub-ref').rubric).toEqual([
+          '点出比喻',
+          '结合原文',
+        ]);
+
+        expect(await countRows(revived, 'quiz_attempts')).toBe(2);
+        const quizEvents = await revived.getAll<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM sync_outbox WHERE event_type = 'quiz_attempt'",
+        );
+        expect(quizEvents[0]?.n).toBe(2);
+      } finally {
+        await revived.close();
+      }
+    } finally {
+      if (killed !== null) {
+        await killed.close();
+      }
+      fs.rmSync(path, { force: true });
+      fs.rmSync(`${path}-wal`, { force: true });
+      fs.rmSync(`${path}-shm`, { force: true });
+    }
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* I. 有 Key 的 AI 判分落库 + 空 rubric + 失败降级自评                   */
+/* ------------------------------------------------------------------ */
+
+describe('I. AI 判分原子落库与降级自评', () => {
+  it('I1 AI 8 分通过：ai_score=8、is_correct=1、点评格式化、payload 七键、掌握数递增', async () => {
+    const driver = await openEmptyDriver();
+    try {
+      await insertSubjectiveBook(driver);
+      const session = (await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'subj-book',
+        localDate: '2026-12-12',
+        nowMs: 1000,
+      })) as PracticeSession;
+      const result = await submitSubjectiveAttempt(driver, {
+        sessionId: session.snapshot.sessionId,
+        bookId: 'subj-book',
+        questionId: 'sub-ref',
+        userAnswerText: '围城是一个想进去又想出来的圈。',
+        localDate: '2026-12-12',
+        nowMs: 2000,
+        grade: {
+          mode: 'ai',
+          aiScore: 8,
+          feedback: '抓住了比喻的核心。',
+          strengths: ['引文准确'],
+          gaps: ['可补一句机制'],
+        },
+      });
+      expect(result.answer.isCorrect).toBe(true);
+      expect(result.answer.aiScore).toBe(8);
+      expect(result.answer.selfRatedMastered).toBe(false);
+
+      const row = await driver.getFirst<{
+        ai_score: number | null;
+        is_correct: number | null;
+        self_rated_mastered: number;
+        ai_feedback: string | null;
+      }>(
+        `SELECT ai_score, is_correct, self_rated_mastered, ai_feedback
+           FROM quiz_attempts WHERE question_id = 'sub-ref'`,
+      );
+      expect(row?.ai_score).toBe(8);
+      expect(row?.is_correct).toBe(1);
+      expect(row?.self_rated_mastered).toBe(0);
+      const feedback = row?.ai_feedback ?? '';
+      expect(feedback).toContain('抓住了比喻的核心。');
+      expect(feedback).toContain('亮点：');
+      expect(feedback).toContain('· 引文准确');
+      expect(feedback).toContain('待补足：');
+      expect(feedback).toContain('· 可补一句机制');
+
+      const outbox = await outboxRows(driver);
+      expect(outbox).toHaveLength(1);
+      const payload = JSON.parse(outbox[0]?.payload_json ?? '{}') as Record<string, unknown>;
+      expect(Object.keys(payload).sort()).toHaveLength(7);
+      expect(quizAttemptPayloadSchema.parse(payload)).toEqual({
+        bookId: 'subj-book',
+        questionId: 'sub-ref',
+        questionType: 'subjective',
+        status: 'graded',
+        isCorrect: true,
+        aiScore: 8,
+        selfRatedMastered: false,
+      });
+      const detail = await getBookDetail(driver, 'subj-book');
+      expect(detail?.masteredQuestionCount).toBe(1);
+      // AI >= 7 首答即对，不入错题本。
+      const queue = await listReviewQueue(driver, { asOfLocalDate: '2026-12-12' });
+      expect(reviewItemOrNull(queue, 'subj-book', 'sub-ref')).toBeNull();
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('I2 AI 5 分未通过：不进掌握数、自动入错题队列 stage 0 / D+2', async () => {
+    const driver = await openEmptyDriver();
+    try {
+      await insertSubjectiveBook(driver);
+      const session = (await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'subj-book',
+        localDate: '2026-12-12',
+        nowMs: 1000,
+      })) as PracticeSession;
+      const result = await submitSubjectiveAttempt(driver, {
+        sessionId: session.snapshot.sessionId,
+        bookId: 'subj-book',
+        questionId: 'sub-ref',
+        userAnswerText: '只说了一句很笼统的理解。',
+        localDate: '2026-12-12',
+        nowMs: 2000,
+        grade: { mode: 'ai', aiScore: 5, feedback: '还不够具体。' },
+      });
+      expect(result.answer.isCorrect).toBe(false);
+      expect(result.answer.aiScore).toBe(5);
+      expect(result.answer.aiFeedback).toBe('还不够具体。');
+      const row = await driver.getFirst<{ ai_score: number | null; is_correct: number | null }>(
+        `SELECT ai_score, is_correct FROM quiz_attempts WHERE question_id = 'sub-ref'`,
+      );
+      expect(row).toEqual({ ai_score: 5, is_correct: 0 });
+      expect((await getBookDetail(driver, 'subj-book'))?.masteredQuestionCount).toBe(0);
+
+      const queue = await listReviewQueue(driver, { asOfLocalDate: '2026-12-12' });
+      const item = reviewItemOf(queue, 'subj-book', 'sub-ref');
+      expect(item.stage).toBe(0);
+      expect(item.nextReviewDate).toBe('2026-12-14');
+      expect(item.intervalDays).toBe(2);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('I3 空 rubric 题也能正常落 AI 分（数据库层不因 rubric_json=[] 阻塞）', async () => {
+    const driver = await openEmptyDriver();
+    try {
+      await insertSubjectiveBook(driver);
+      const session = (await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'subj-book',
+        localDate: '2026-12-12',
+        nowMs: 1000,
+      })) as PracticeSession;
+      const item = itemOf(session, 'subj-book', 'sub-empty-rubric');
+      expect(item.rubric).toEqual(['把卡片当检索练习，而不是重读材料。']);
+      const result = await submitSubjectiveAttempt(driver, {
+        sessionId: session.snapshot.sessionId,
+        bookId: 'subj-book',
+        questionId: 'sub-empty-rubric',
+        userAnswerText: '合上卡片先回忆，再核对。',
+        localDate: '2026-12-12',
+        nowMs: 2000,
+        grade: { mode: 'ai', aiScore: 9, feedback: '答得到位。' },
+      });
+      expect(result.answer.aiScore).toBe(9);
+      const row = await driver.getFirst<{ ai_score: number | null }>(
+        `SELECT ai_score FROM quiz_attempts WHERE question_id = 'sub-empty-rubric'`,
+      );
+      expect(row?.ai_score).toBe(9);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('I4 formatSubjectiveFeedback 纯函数：只保留非空条目、全空返回空串', () => {
+    expect(formatSubjectiveFeedback('', [' a ', '', '  '], [])).toBe('亮点：\n· a');
+    expect(formatSubjectiveFeedback('', [], [])).toBe('');
+    expect(formatSubjectiveFeedback('点评', undefined, undefined)).toBe('点评');
+    expect(formatSubjectiveFeedback(' ', [' ', ''], undefined)).toBe('');
+  });
+
+  it('I5 判分失败不留脏数据，改走自评可顺畅落库', async () => {
+    const driver = await openEmptyDriver();
+    try {
+      await insertSubjectiveBook(driver);
+      const session = (await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'subj-book',
+        localDate: '2026-12-12',
+        nowMs: 1000,
+      })) as PracticeSession;
+      await expect(
+        submitSubjectiveAttempt(driver, {
+          sessionId: session.snapshot.sessionId,
+          bookId: 'subj-book',
+          questionId: 'sub-ref',
+          userAnswerText: '作答原文。',
+          localDate: '2026-12-12',
+          nowMs: 2000,
+          grade: { mode: 'ai', aiScore: 12, feedback: '越界分' },
+        }),
+      ).rejects.toThrow();
+      expect(await countRows(driver, 'quiz_attempts')).toBe(0);
+      expect(await countRows(driver, 'sync_outbox')).toBe(0);
+
+      const fallback = await submitSubjectiveAttempt(driver, {
+        sessionId: session.snapshot.sessionId,
+        bookId: 'subj-book',
+        questionId: 'sub-ref',
+        userAnswerText: '作答原文。',
+        localDate: '2026-12-12',
+        nowMs: 3000,
+        grade: { mode: 'self', selfRatedMastered: true },
+      });
+      expect(fallback.answer.isCorrect).toBe(true);
+      expect(fallback.answer.aiScore).toBeNull();
+      expect(await countRows(driver, 'quiz_attempts')).toBe(1);
+      expect(await countRows(driver, 'sync_outbox')).toBe(1);
+    } finally {
+      await driver.close();
+    }
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* J. 确定性 SRS 队列（2/4/7/14）+ stale + 暂停 / 恢复                   */
+/* ------------------------------------------------------------------ */
+
+/** 应答一道客观题（correct=true 选对，false 选错）。 */
+async function answerObjective(
+  driver: SqliteDriver,
+  session: PracticeSession,
+  questionId: string,
+  correct: boolean,
+  localDate: string,
+  nowMs: number,
+  bookId = 'srs2-book',
+): Promise<void> {
+  const item = itemOf(session, bookId, questionId);
+  let selectedOptionIndex: number | null = null;
+  let selectedBoolean: boolean | null = null;
+  if (item.type === 'single_choice') {
+    const right = item.correctOptionIndex as number;
+    selectedOptionIndex = correct ? right : right === 0 ? 1 : 0;
+  } else {
+    const right = item.correctOptionIndex === 0;
+    selectedBoolean = correct ? right : !right;
+  }
+  const result = await submitObjectiveAttempt(driver, {
+    sessionId: session.snapshot.sessionId,
+    bookId: item.bookId,
+    questionId: item.questionId,
+    selectedOptionIndex,
+    selectedBoolean,
+    localDate,
+    nowMs,
+  });
+  expect(result.alreadyAnswered).toBe(false);
+  expect(result.answer.isCorrect).toBe(correct);
+}
+
+/** 造一本只有 1 道单选题的 SRS 书（每轮复习都必定抽到这道题）。 */
+async function openLadderDriver(): Promise<SqliteDriver> {
+  const driver = await openEmptyDriver();
+  await insertCustomBook(driver, {
+    bookId: 'srs2-book',
+    title: 'SRS 阶梯书',
+    questions: [{ id: 'ladder-q', type: 'single_choice', correctOptionIndex: 0 }],
+  });
+  return driver;
+}
+
+describe('J. 确定性 SRS 队列 + stale + 暂停 / 恢复', () => {
+  it('J1 首答即对三路都不入队：客观选对 / 主观 AI 高分 / 主观自评已掌握', async () => {
+    const driver = await openEmptyDriver();
+    try {
+      await insertSubjectiveBook(driver);
+      const session = (await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'subj-book',
+        localDate: '2026-12-12',
+        nowMs: 1000,
+      })) as PracticeSession;
+      await answerObjective(driver, session, 'subj-sc', true, '2026-12-12', 2000, 'subj-book');
+      await submitSubjectiveAttempt(driver, {
+        sessionId: session.snapshot.sessionId,
+        bookId: 'subj-book',
+        questionId: 'sub-ref',
+        userAnswerText: '主观题 AI 满分作答。',
+        localDate: '2026-12-12',
+        nowMs: 3000,
+        grade: { mode: 'ai', aiScore: 10, feedback: '很好。' },
+      });
+      await submitSubjectiveAttempt(driver, {
+        sessionId: session.snapshot.sessionId,
+        bookId: 'subj-book',
+        questionId: 'sub-norubric',
+        userAnswerText: '自评已掌握的作答。',
+        localDate: '2026-12-12',
+        nowMs: 4000,
+        grade: { mode: 'self', selfRatedMastered: true },
+      });
+
+      const queue = await listReviewQueue(driver, { asOfLocalDate: '2026-12-12' });
+      expect(queue.items).toEqual([]);
+      expect(queue.summary).toEqual({
+        dueCount: 0,
+        scheduledCount: 0,
+        pausedCount: 0,
+        masteredCount: 0,
+      });
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('J2 阶梯 2/4/7/14：D 答错 → 逐轮答对推进 stage 直至 mastered', async () => {
+    const driver = await openLadderDriver();
+    try {
+      // D = 2026-12-10：首答答错 → stage 0，下次 2026-12-12。
+      const dayD = (await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'srs2-book',
+        localDate: '2026-12-10',
+        nowMs: 1000,
+      })) as PracticeSession;
+      await answerObjective(driver, dayD, 'ladder-q', false, '2026-12-10', 2000);
+
+      let queue = await listReviewQueue(driver, { asOfLocalDate: '2026-12-11' });
+      let item = reviewItemOf(queue, 'srs2-book', 'ladder-q');
+      expect(item.stage).toBe(0);
+      expect(item.nextReviewDate).toBe('2026-12-12');
+      expect(item.intervalDays).toBe(2);
+      expect(item.isDue).toBe(false);
+      expect(queue.summary.scheduledCount).toBe(1);
+
+      // D+2 到期。
+      queue = await listReviewQueue(driver, { asOfLocalDate: '2026-12-12' });
+      item = reviewItemOf(queue, 'srs2-book', 'ladder-q');
+      expect(item.isDue).toBe(true);
+      expect(queue.summary.dueCount).toBe(1);
+
+      // 2026-12-12 复习答对 → stage 1 / +4 天。
+      const dayD2 = (await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'srs2-book',
+        localDate: '2026-12-12',
+        forceNew: true,
+        nowMs: 3000,
+      })) as PracticeSession;
+      expect(dayD2.snapshot.sources[practiceAnswerKey('srs2-book', 'ladder-q')]).toBe('due');
+      await answerObjective(driver, dayD2, 'ladder-q', true, '2026-12-12', 4000);
+      queue = await listReviewQueue(driver, { asOfLocalDate: '2026-12-12' });
+      item = reviewItemOf(queue, 'srs2-book', 'ladder-q');
+      expect(item.stage).toBe(1);
+      expect(item.nextReviewDate).toBe('2026-12-16');
+      expect(item.intervalDays).toBe(4);
+      expect(item.wrongCount).toBe(1);
+
+      // 2026-12-16 答对 → stage 2 / +7 天。
+      const day3 = (await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'srs2-book',
+        localDate: '2026-12-16',
+        forceNew: true,
+        nowMs: 5000,
+      })) as PracticeSession;
+      await answerObjective(driver, day3, 'ladder-q', true, '2026-12-16', 6000);
+      queue = await listReviewQueue(driver, { asOfLocalDate: '2026-12-16' });
+      item = reviewItemOf(queue, 'srs2-book', 'ladder-q');
+      expect(item.stage).toBe(2);
+      expect(item.nextReviewDate).toBe('2026-12-23');
+      expect(item.intervalDays).toBe(7);
+
+      // 2026-12-23 答对 → stage 3 / +14 天。
+      const day4 = (await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'srs2-book',
+        localDate: '2026-12-23',
+        forceNew: true,
+        nowMs: 7000,
+      })) as PracticeSession;
+      await answerObjective(driver, day4, 'ladder-q', true, '2026-12-23', 8000);
+      queue = await listReviewQueue(driver, { asOfLocalDate: '2026-12-23' });
+      item = reviewItemOf(queue, 'srs2-book', 'ladder-q');
+      expect(item.stage).toBe(3);
+      expect(item.nextReviewDate).toBe('2027-01-06');
+      expect(item.intervalDays).toBe(14);
+
+      // 2027-01-06 答对 → stage 4 mastered。
+      const day5 = (await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'srs2-book',
+        localDate: '2027-01-06',
+        forceNew: true,
+        nowMs: 9000,
+      })) as PracticeSession;
+      await answerObjective(driver, day5, 'ladder-q', true, '2027-01-06', 10000);
+      queue = await listReviewQueue(driver, { asOfLocalDate: '2027-01-06' });
+      expect(queue.items).toEqual([]);
+      expect(queue.summary.masteredCount).toBe(1);
+      expect(queue.summary.dueCount).toBe(0);
+
+      const withMastered = await listReviewQueue(driver, {
+        asOfLocalDate: '2027-01-06',
+        includeMastered: true,
+      });
+      const masteredItem = reviewItemOf(withMastered, 'srs2-book', 'ladder-q');
+      expect(masteredItem.status).toBe('mastered');
+      expect(masteredItem.stage).toBe(4);
+      expect(masteredItem.nextReviewDate).toBeNull();
+      expect(masteredItem.isDue).toBe(false);
+      expect(withMastered.items).toHaveLength(1);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('J3 dueOnly 只组到期错题：两条 due、不补新题；全暂停后返回 null', async () => {
+    const driver = await openEmptyDriver();
+    try {
+      await insertCustomBook(driver, {
+        bookId: 'srs2-book',
+        title: '到期专练书',
+        questions: [
+          { id: 'd-1', type: 'single_choice', correctOptionIndex: 0 },
+          { id: 'd-2', type: 'true_false', correctAnswer: true },
+          { id: 'd-3', type: 'single_choice', correctOptionIndex: 1 },
+          { id: 'd-4', type: 'single_choice', correctOptionIndex: 2 },
+          { id: 'd-5', type: 'true_false', correctAnswer: false },
+          { id: 'n-1', type: 'single_choice', correctOptionIndex: 0 },
+          { id: 'n-2', type: 'single_choice', correctOptionIndex: 1 },
+          { id: 'n-3', type: 'true_false', correctAnswer: true },
+          { id: 'n-4', type: 'single_choice', correctOptionIndex: 2 },
+        ],
+      });
+      const dayD = (await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'srs2-book',
+        localDate: '2026-12-10',
+        limit: 5,
+        nowMs: 1000,
+      })) as PracticeSession;
+      expect(dayD.snapshot.items).toHaveLength(5);
+      await answerObjective(driver, dayD, 'd-1', false, '2026-12-10', 2000);
+      await answerObjective(driver, dayD, 'd-2', false, '2026-12-10', 3000);
+      await answerObjective(driver, dayD, 'd-3', true, '2026-12-10', 4000);
+      await answerObjective(driver, dayD, 'd-4', true, '2026-12-10', 5000);
+      await answerObjective(driver, dayD, 'd-5', true, '2026-12-10', 6000);
+
+      const dueOnly = (await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'srs2-book',
+        localDate: '2026-12-12',
+        forceNew: true,
+        dueOnly: true,
+        nowMs: 7000,
+      })) as PracticeSession;
+      expect(dueOnly).not.toBeNull();
+      const keys = dueOnly.snapshot.items.map((key) =>
+        practiceAnswerKey(key.bookId, key.questionId),
+      );
+      // 到期日相同 → 按复合键（questionId）字典序：d-1 < d-2。
+      expect(keys).toEqual([
+        practiceAnswerKey('srs2-book', 'd-1'),
+        practiceAnswerKey('srs2-book', 'd-2'),
+      ]);
+      for (const key of keys) {
+        expect(dueOnly.snapshot.sources[key]).toBe('due');
+      }
+
+      // 两题都暂停后，今日到期专练为空。
+      for (const questionId of ['d-1', 'd-2']) {
+        const paused = await setReviewControl(driver, {
+          bookId: 'srs2-book',
+          questionId,
+          action: 'pause',
+          localDate: '2026-12-12',
+          nowMs: 8000,
+        });
+        expect(paused.updated).toBe(true);
+      }
+      const empty = await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'srs2-book',
+        localDate: '2026-12-12',
+        forceNew: true,
+        dueOnly: true,
+        nowMs: 9000,
+      });
+      expect(empty).toBeNull();
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('J4 暂停：review_control 事件三键 + 表行 + 队列 paused + 不抽题 + 重复幂等', async () => {
+    const driver = await openLadderDriver();
+    try {
+      const dayD = (await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'srs2-book',
+        localDate: '2026-12-10',
+        nowMs: 1000,
+      })) as PracticeSession;
+      await answerObjective(driver, dayD, 'ladder-q', false, '2026-12-10', 2000);
+      const dueBefore = await listReviewQueue(driver, { asOfLocalDate: '2026-12-12' });
+      expect(dueBefore.summary.dueCount).toBe(1);
+
+      const paused = await setReviewControl(driver, {
+        bookId: 'srs2-book',
+        questionId: 'ladder-q',
+        action: 'pause',
+        localDate: '2026-12-12',
+        nowMs: 3000,
+      });
+      expect(paused.updated).toBe(true);
+      expect(paused.state?.status).toBe('paused');
+      expect(paused.clientEventId).not.toBeNull();
+
+      const outbox = await outboxRows(driver);
+      const controls = outbox.filter((row) => row.event_type === 'review_control');
+      expect(controls).toHaveLength(1);
+      const payload = JSON.parse(controls[0]?.payload_json ?? '{}') as Record<string, unknown>;
+      expect(Object.keys(payload).sort()).toEqual(['action', 'bookId', 'questionId']);
+      expect(reviewControlPayloadSchema.parse(payload)).toEqual({
+        bookId: 'srs2-book',
+        questionId: 'ladder-q',
+        action: 'pause',
+      });
+      const controlRows = await driver.getAll<{ action: string; historical: number }>(
+        'SELECT action, historical FROM review_controls',
+      );
+      expect(controlRows).toEqual([{ action: 'pause', historical: 0 }]);
+
+      const queue = await listReviewQueue(driver, { asOfLocalDate: '2026-12-12' });
+      const item = reviewItemOf(queue, 'srs2-book', 'ladder-q');
+      expect(item.status).toBe('paused');
+      expect(item.isDue).toBe(false);
+      expect(queue.summary.pausedCount).toBe(1);
+      expect(queue.summary.dueCount).toBe(0);
+
+      const nextRound = (await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'srs2-book',
+        localDate: '2026-12-12',
+        forceNew: true,
+        nowMs: 4000,
+      })) as PracticeSession | null;
+      // 全书唯一一道题被暂停 → 题池为空，组卷返回 null（绝不违背暂停意图再抽它）。
+      expect(nextRound).toBeNull();
+
+      const beforeAttempts = await countRows(driver, 'quiz_attempts');
+      const beforeControls = await countRows(driver, 'review_controls');
+      const repeat = await setReviewControl(driver, {
+        bookId: 'srs2-book',
+        questionId: 'ladder-q',
+        action: 'pause',
+        localDate: '2026-12-12',
+        nowMs: 5000,
+      });
+      expect(repeat.updated).toBe(false);
+      expect(repeat.clientEventId).toBeNull();
+      expect(await countRows(driver, 'quiz_attempts')).toBe(beforeAttempts);
+      expect(await countRows(driver, 'review_controls')).toBe(beforeControls);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('J5 文件库关库重开：paused 状态与 review_controls 行原样保留', async () => {
+    const os = loadNodeOs();
+    const fs = loadNodeFs();
+    const path = `${os.tmpdir()}/glint-practice-pause-${currentPid()}-${Date.now()}.db`;
+    let driver: SqliteDriver | null = null;
+    try {
+      driver = await openNodeSqliteTestDriver(path);
+      await runLocalMigrations(driver);
+      await insertCustomBook(driver, {
+        bookId: 'srs2-book',
+        title: '暂停持久化书',
+        questions: [{ id: 'ladder-q', type: 'single_choice', correctOptionIndex: 0 }],
+      });
+      const dayD = (await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'srs2-book',
+        localDate: '2026-12-10',
+        nowMs: 1000,
+      })) as PracticeSession;
+      await answerObjective(driver, dayD, 'ladder-q', false, '2026-12-10', 2000);
+      const paused = await setReviewControl(driver, {
+        bookId: 'srs2-book',
+        questionId: 'ladder-q',
+        action: 'pause',
+        localDate: '2026-12-12',
+        nowMs: 3000,
+      });
+      expect(paused.updated).toBe(true);
+      await driver.close();
+      driver = null;
+
+      const revived = await openNodeSqliteTestDriver(path);
+      try {
+        await runLocalMigrations(revived);
+        const queue = await listReviewQueue(revived, { asOfLocalDate: '2026-12-12' });
+        expect(reviewItemOf(queue, 'srs2-book', 'ladder-q').status).toBe('paused');
+        expect(await countRows(revived, 'review_controls')).toBe(1);
+      } finally {
+        await revived.close();
+      }
+    } finally {
+      if (driver !== null) {
+        await driver.close();
+      }
+      fs.rmSync(path, { force: true });
+      fs.rmSync(`${path}-wal`, { force: true });
+      fs.rmSync(`${path}-shm`, { force: true });
+    }
+  });
+
+  it('J6 恢复：事件 action=resume、回到 active 且重新到期、dueOnly 重新抽到、重复幂等', async () => {
+    const driver = await openLadderDriver();
+    try {
+      const dayD = (await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'srs2-book',
+        localDate: '2026-12-10',
+        nowMs: 1000,
+      })) as PracticeSession;
+      await answerObjective(driver, dayD, 'ladder-q', false, '2026-12-10', 2000);
+      await setReviewControl(driver, {
+        bookId: 'srs2-book',
+        questionId: 'ladder-q',
+        action: 'pause',
+        localDate: '2026-12-12',
+        nowMs: 3000,
+      });
+
+      const resumed = await setReviewControl(driver, {
+        bookId: 'srs2-book',
+        questionId: 'ladder-q',
+        action: 'resume',
+        localDate: '2026-12-12',
+        nowMs: 4000,
+      });
+      expect(resumed.updated).toBe(true);
+      expect(resumed.state?.status).toBe('active');
+
+      const controls = (await outboxRows(driver)).filter(
+        (row) => row.event_type === 'review_control',
+      );
+      expect(controls).toHaveLength(2);
+      const resumePayload = JSON.parse(controls[1]?.payload_json ?? '{}') as Record<
+        string,
+        unknown
+      >;
+      expect(reviewControlPayloadSchema.parse(resumePayload)).toEqual({
+        bookId: 'srs2-book',
+        questionId: 'ladder-q',
+        action: 'resume',
+      });
+
+      const queue = await listReviewQueue(driver, { asOfLocalDate: '2026-12-12' });
+      const item = reviewItemOf(queue, 'srs2-book', 'ladder-q');
+      expect(item.status).toBe('active');
+      expect(item.isDue).toBe(true);
+
+      const dueOnly = (await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'srs2-book',
+        localDate: '2026-12-12',
+        forceNew: true,
+        dueOnly: true,
+        nowMs: 5000,
+      })) as PracticeSession;
+      expect(dueOnly).not.toBeNull();
+      expect(
+        dueOnly.snapshot.items.map((key) => practiceAnswerKey(key.bookId, key.questionId)),
+      ).toContain(practiceAnswerKey('srs2-book', 'ladder-q'));
+
+      const repeat = await setReviewControl(driver, {
+        bookId: 'srs2-book',
+        questionId: 'ladder-q',
+        action: 'resume',
+        localDate: '2026-12-12',
+        nowMs: 6000,
+      });
+      expect(repeat.updated).toBe(false);
+      expect(repeat.clientEventId).toBeNull();
+      expect(
+        (await outboxRows(driver)).filter((row) => row.event_type === 'review_control'),
+      ).toHaveLength(2);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('J7 已掌握题不可暂停：updated=false、状态保留 mastered、零新事件', async () => {
+    const driver = await openLadderDriver();
+    try {
+      // 快速推进到 mastered：答错入队，随后四轮答对。
+      const dates = ['2026-12-10', '2026-12-12', '2026-12-16', '2026-12-23', '2027-01-06'];
+      for (let index = 0; index < dates.length; index += 1) {
+        const localDate = dates[index] as string;
+        const session = (await loadOrStartPracticeSession(driver, {
+          scopeBookId: 'srs2-book',
+          localDate,
+          forceNew: true,
+          nowMs: 1000 + index * 1000,
+        })) as PracticeSession;
+        await answerObjective(
+          driver,
+          session,
+          'ladder-q',
+          index > 0,
+          localDate,
+          1500 + index * 1000,
+        );
+      }
+      const queue = await listReviewQueue(driver, {
+        asOfLocalDate: '2027-01-06',
+        includeMastered: true,
+      });
+      expect(reviewItemOf(queue, 'srs2-book', 'ladder-q').status).toBe('mastered');
+
+      const pause = await setReviewControl(driver, {
+        bookId: 'srs2-book',
+        questionId: 'ladder-q',
+        action: 'pause',
+        localDate: '2027-01-06',
+        nowMs: 9000,
+      });
+      expect(pause.updated).toBe(false);
+      expect(pause.state?.status).toBe('mastered');
+      expect(pause.clientEventId).toBeNull();
+      expect(await countRows(driver, 'review_controls')).toBe(0);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('J8 stale 标记：questions.stale=1 → 队列 stale=true；置 0 复原', async () => {
+    const driver = await openLadderDriver();
+    try {
+      const dayD = (await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'srs2-book',
+        localDate: '2026-12-10',
+        nowMs: 1000,
+      })) as PracticeSession;
+      await answerObjective(driver, dayD, 'ladder-q', false, '2026-12-10', 2000);
+
+      await driver.run(
+        "UPDATE questions SET stale = 1 WHERE book_id = 'srs2-book' AND id = 'ladder-q'",
+      );
+      let queue = await listReviewQueue(driver, { asOfLocalDate: '2026-12-12' });
+      expect(reviewItemOf(queue, 'srs2-book', 'ladder-q').stale).toBe(true);
+
+      await driver.run(
+        "UPDATE questions SET stale = 0 WHERE book_id = 'srs2-book' AND id = 'ladder-q'",
+      );
+      queue = await listReviewQueue(driver, { asOfLocalDate: '2026-12-12' });
+      expect(reviewItemOf(queue, 'srs2-book', 'ladder-q').stale).toBe(false);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('J9 已归档题 / 已归档书不出现在队列，汇总同步减少', async () => {
+    const driver = await openLadderDriver();
+    try {
+      const dayD = (await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'srs2-book',
+        localDate: '2026-12-10',
+        nowMs: 1000,
+      })) as PracticeSession;
+      await answerObjective(driver, dayD, 'ladder-q', false, '2026-12-10', 2000);
+      // 2026-12-11 = 作答日 + 1，尚未到期 → scheduled。
+      expect(
+        (await listReviewQueue(driver, { asOfLocalDate: '2026-12-11' })).summary
+          .scheduledCount,
+      ).toBe(1);
+
+      await driver.run(
+        "UPDATE questions SET archived = 1 WHERE book_id = 'srs2-book' AND id = 'ladder-q'",
+      );
+      let queue = await listReviewQueue(driver, { asOfLocalDate: '2026-12-11' });
+      expect(queue.items).toEqual([]);
+      expect(queue.summary.scheduledCount).toBe(0);
+
+      await driver.run(
+        "UPDATE questions SET archived = 0 WHERE book_id = 'srs2-book' AND id = 'ladder-q'",
+      );
+      await driver.run("UPDATE books SET archived = 1 WHERE id = 'srs2-book'");
+      queue = await listReviewQueue(driver, { asOfLocalDate: '2026-12-11' });
+      expect(queue.items).toEqual([]);
+      expect(queue.summary).toEqual({
+        dueCount: 0,
+        scheduledCount: 0,
+        pausedCount: 0,
+        masteredCount: 0,
+      });
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('J10 「需复习」自评确实入队，并在 D+2 被 dueOnly 抽到（双轨闭环）', async () => {
+    const driver = await openEmptyDriver();
+    try {
+      await insertSubjectiveBook(driver);
+      const dayD = (await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'subj-book',
+        localDate: '2026-12-10',
+        nowMs: 1000,
+      })) as PracticeSession;
+      const needsReview = await submitSubjectiveAttempt(driver, {
+        sessionId: dayD.snapshot.sessionId,
+        bookId: 'subj-book',
+        questionId: 'sub-norubric',
+        userAnswerText: '只记得一半，说不太清。',
+        localDate: '2026-12-10',
+        nowMs: 2000,
+        grade: { mode: 'self', selfRatedMastered: false },
+      });
+      expect(needsReview.answer.isCorrect).toBe(false);
+
+      const scheduled = await listReviewQueue(driver, { asOfLocalDate: '2026-12-11' });
+      const item = reviewItemOf(scheduled, 'subj-book', 'sub-norubric');
+      expect(item.stage).toBe(0);
+      expect(item.nextReviewDate).toBe('2026-12-12');
+      expect(item.status).toBe('active');
+
+      const dueRound = (await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'subj-book',
+        localDate: '2026-12-12',
+        forceNew: true,
+        dueOnly: true,
+        nowMs: 3000,
+      })) as PracticeSession;
+      expect(dueRound).not.toBeNull();
+      const dueKey = practiceAnswerKey('subj-book', 'sub-norubric');
+      expect(dueRound.snapshot.items.map((key) => practiceAnswerKey(key.bookId, key.questionId)))
+        .toEqual([dueKey]);
+      expect(dueRound.snapshot.sources[dueKey]).toBe('due');
+      // 到期专练抽到的仍是主观题，且参考答案 / 兜底细则完整可用。
+      expect(itemOf(dueRound, 'subj-book', 'sub-norubric').rubric.length).toBeGreaterThanOrEqual(1);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('J11 复现「需复习」入口：自评后错题队列 paused / resume 全链路可恢复', async () => {
+    const driver = await openEmptyDriver();
+    try {
+      await insertSubjectiveBook(driver);
+      const dayD = (await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'subj-book',
+        localDate: '2026-12-10',
+        nowMs: 1000,
+      })) as PracticeSession;
+      await submitSubjectiveAttempt(driver, {
+        sessionId: dayD.snapshot.sessionId,
+        bookId: 'subj-book',
+        questionId: 'sub-empty-rubric',
+        userAnswerText: '自评需复习的作答。',
+        localDate: '2026-12-10',
+        nowMs: 2000,
+        grade: { mode: 'self', selfRatedMastered: false },
+      });
+
+      const paused = await setReviewControl(driver, {
+        bookId: 'subj-book',
+        questionId: 'sub-empty-rubric',
+        action: 'pause',
+        localDate: '2026-12-12',
+        nowMs: 3000,
+      });
+      expect(paused.updated).toBe(true);
+      let queue = await listReviewQueue(driver, { asOfLocalDate: '2026-12-12' });
+      expect(reviewItemOf(queue, 'subj-book', 'sub-empty-rubric').status).toBe('paused');
+      expect(queue.summary.pausedCount).toBe(1);
+
+      const dueWhenPaused = await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'subj-book',
+        localDate: '2026-12-12',
+        forceNew: true,
+        dueOnly: true,
+        nowMs: 4000,
+      });
+      expect(dueWhenPaused).toBeNull();
+
+      const resumed = await setReviewControl(driver, {
+        bookId: 'subj-book',
+        questionId: 'sub-empty-rubric',
+        action: 'resume',
+        localDate: '2026-12-12',
+        nowMs: 5000,
+      });
+      expect(resumed.updated).toBe(true);
+      queue = await listReviewQueue(driver, { asOfLocalDate: '2026-12-12' });
+      expect(reviewItemOf(queue, 'subj-book', 'sub-empty-rubric').isDue).toBe(true);
+      const dueAfterResume = (await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'subj-book',
+        localDate: '2026-12-12',
+        forceNew: true,
+        dueOnly: true,
+        nowMs: 6000,
+      })) as PracticeSession;
+      expect(dueAfterResume).not.toBeNull();
+      expect(
+        dueAfterResume.snapshot.items.map((key) =>
+          practiceAnswerKey(key.bookId, key.questionId),
+        ),
+      ).toContain(practiceAnswerKey('subj-book', 'sub-empty-rubric'));
     } finally {
       await driver.close();
     }

@@ -1,5 +1,5 @@
 /**
- * `src/practice` 统一出口（VAN-244）。
+ * `src/practice` 统一出口（VAN-244 / VAN-245）。
  *
  * UI（`app/index.tsx`）与宿主只从这里取训练场公共契约；
  * 持久化能力仍由 `src/db/practice-store` 提供，两处不重复定义。
@@ -9,22 +9,33 @@ export {
   TRUE_FALSE_OPTIONS,
   advanceCardProgress,
   advancePracticeSessionCursor,
+  formatSubjectiveFeedback,
   gradeObjectiveAnswer,
   listPracticeCards,
   listPracticeScopeBooks,
+  listReviewQueue,
   loadOrStartPracticeSession,
   loadPracticeSessionSnapshot,
+  normalizeRubric,
+  savePracticeDraft,
+  setReviewControl,
   submitObjectiveAttempt,
+  submitSubjectiveAttempt,
   summarizePracticeSession,
 } from '../db/practice-store';
 export type {
   AdvanceCardProgressInput,
   AdvanceCardProgressResult,
   AdvancePracticeCursorInput,
+  ListReviewQueueOptions,
   LoadOrStartPracticeOptions,
   PracticeCardListOptions,
   PracticeScopeBook,
+  SavePracticeDraftInput,
+  SetReviewControlInput,
+  SetReviewControlResult,
   SubmitObjectiveAttemptInput,
+  SubmitSubjectiveAttemptInput,
 } from '../db/practice-store';
 export {
   PRACTICE_QUIZ_TYPES,
@@ -40,6 +51,10 @@ export type {
   PracticeQuestionKey,
   PracticeQuestionSource,
   PracticeQuestionType,
+  PracticeReviewQueue,
+  PracticeReviewQueueItem,
+  PracticeReviewQueueSummary,
+  PracticeReviewStatus,
   PracticeSession,
   PracticeSessionAnswer,
   PracticeSessionSnapshot,
