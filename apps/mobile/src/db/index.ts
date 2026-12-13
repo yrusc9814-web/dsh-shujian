@@ -16,5 +16,6 @@ export * from './bootstrap';
 export * from './init';
 export * from './library-store';
 export * from './reader-store';
+export * from './highlight-store';
 export * from './book-importer';
 export * from './checkin-store';

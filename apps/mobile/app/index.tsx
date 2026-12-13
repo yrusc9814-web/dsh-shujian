@@ -53,6 +53,13 @@ import { useLibrary } from '../src/library/use-library';
 import { BookReaderOverlay } from '../src/reader/BookReaderOverlay';
 import type { BookReaderOverlayHandle } from '../src/reader/BookReaderOverlay';
 import { useReader } from '../src/reader/use-reader';
+import { resolveReaderMode } from '../src/reader/reader-state';
+import {
+  PRACTICE_BOOK_ID,
+  PRACTICE_BOOK_TITLE,
+  PRACTICE_EVIDENCE_TARGETS,
+  type PracticeEvidenceTarget,
+} from '../src/reader/practice-evidence';
 import { useBackPriority } from '../src/navigation/back-priority';
 import {
   toBookDetailItem,
@@ -181,16 +188,16 @@ interface QuestionFixture {
 
 const QUESTIONS: readonly QuestionFixture[] = [
   {
-    prompt: '「乡」字的本义更接近下面哪一项？',
-    hint: '想想古代两人对坐共食的画面。',
-    options: ['城镇，有人围墙聚居', '乡野，两人相对共食', '方向，朝向自己的家'],
+    prompt: '翻开一本新书，预读阶段最该先做什么？',
+    hint: '想想三分钟能完成什么，又要留下什么。',
+    options: ['从第一页开始逐字读', '先用三分钟预读并写下三个问题', '先背下全书目录'],
     answer: 1,
   },
   {
-    prompt: '「学而时习之」的「习」本义是什么？',
-    hint: '「习」的本字与鸟有关。',
-    options: ['复习旧课', '小鸟练飞', '养成习惯'],
-    answer: 1,
+    prompt: '一张卡片应该同时承担几个想法？',
+    hint: '卡片越小，日后组合的可能性越大。',
+    options: ['一个', '三个', '越多越好'],
+    answer: 0,
   },
 ];
 
@@ -562,11 +569,18 @@ type PracticeMode = 'deck' | 'quiz';
  *
  * 知识卡组是默认模式：底部主按钮联动「翻看解析 / 下一张卡」；
  * 切到随堂问答后完整保留原有 QUESTIONS 题卡与「下一题」。
+ * 作答后与知识卡翻面后都提供「查看原书依据」：进入只读查阅模式，
+ * 退出后 100% 回到训练页原题，阅读进度零改动。
  */
 function PracticeTab({
   onBack,
+  onOpenEvidence,
+  hasEvidenceBook,
 }: {
   readonly onBack: () => void;
+  readonly onOpenEvidence: (target: PracticeEvidenceTarget) => void;
+  /** 内置示范书是否已在本地书房（缺书时不显示入口，避免点了打不开）。 */
+  readonly hasEvidenceBook: boolean;
 }): React.JSX.Element {
   const [mode, setMode] = useState<PracticeMode>('deck');
   const [deckFlipped, setDeckFlipped] = useState(false);
@@ -576,6 +590,8 @@ function PracticeTab({
   const [hintVisible, setHintVisible] = useState(false);
 
   const question = QUESTIONS[questionIndex % QUESTIONS.length] ?? QUESTIONS[0];
+  const evidenceTarget =
+    PRACTICE_EVIDENCE_TARGETS[questionIndex % PRACTICE_EVIDENCE_TARGETS.length];
   const answered = selectedIndex !== null;
   const isCorrect = answered && selectedIndex === question?.answer;
 
@@ -617,6 +633,20 @@ function PracticeTab({
       : '翻看解析'
     : '下一题';
 
+  /** 「查看原书依据」：把当前题 / 当前知识卡对应的真实段落交给宿主打开查阅层。 */
+  const handleOpenEvidence = useCallback(() => {
+    onOpenEvidence({
+      bookId: PRACTICE_BOOK_ID,
+      bookTitle: PRACTICE_BOOK_TITLE,
+      chapterIndex: evidenceTarget?.chapterIndex ?? 0,
+      paragraphIndex: evidenceTarget?.paragraphIndex ?? 0,
+      quote: evidenceTarget?.quote ?? '',
+      returnLabel: evidenceTarget?.returnLabel ?? '返回训练页',
+    });
+  }, [evidenceTarget, onOpenEvidence]);
+
+  const showEvidenceEntry = (isDeck ? deckFlipped : answered) && hasEvidenceBook;
+
   if (question === undefined) {
     return <View style={styles.blank} />;
   }
@@ -654,7 +684,30 @@ function PracticeTab({
           }
         />
       }
-      bottomPanel={<KeyCapsule label={primaryLabel} onPress={handlePrimaryAction} />}
+      bottomPanel={
+        <View style={styles.practiceBottom}>
+          {showEvidenceEntry && evidenceTarget !== undefined ? (
+            <View style={styles.evidenceRow}>
+              <Pressable
+                onPress={handleOpenEvidence}
+                accessibilityRole="button"
+                accessibilityLabel="查看原书依据"
+                style={({ pressed }) => [
+                  styles.evidenceKey,
+                  pressed ? styles.evidenceKeyPressed : null,
+                ]}
+              >
+                <BookOpen size={15} strokeWidth={1.9} color={colors.onBaize} />
+                <SansText style={styles.evidenceKeyLabel}>查看原书依据</SansText>
+              </Pressable>
+              <SansText variant="meta" style={styles.evidenceHint} numberOfLines={1}>
+                {`《${evidenceTarget.bookTitle}》第 ${evidenceTarget.chapterIndex + 1} 章 · 只读查阅`}
+              </SansText>
+            </View>
+          ) : null}
+          <KeyCapsule label={primaryLabel} onPress={handlePrimaryAction} />
+        </View>
+      }
     >
       <View style={styles.modeRow}>
         <Chip label="知识卡组" surface="felt" selected={isDeck} onPress={handleSelectDeck} />
@@ -734,6 +787,11 @@ function PracticeTab({
               {isCorrect
                 ? '答对了。选对只做淡底与勾环，不做大面积填色。'
                 : '再想想：锈橙只做描边与这一行文字。'}
+            </SansText>
+          ) : null}
+          {answered && evidenceTarget !== undefined ? (
+            <SansText variant="meta" style={styles.evidenceInCardHint}>
+              {`可点下方「查看原书依据」，回看《${evidenceTarget.bookTitle}》第 ${evidenceTarget.chapterIndex + 1} 章原文。`}
             </SansText>
           ) : null}
         </FreeCard>
@@ -1283,10 +1341,34 @@ export default function ShowcaseScreen(): React.JSX.Element {
   });
   const openReader = reader.open;
   const readerRef = useRef<BookReaderOverlayHandle>(null);
-  /** 阅读器内部面板（目录 / 外观）是否展开，供返回键优先级使用。 */
+  /** 阅读器内部面板（目录 / 外观 / 段落操作 / 批注汇总）是否展开，供返回键优先级使用。 */
   const [readerPanelOpen, setReaderPanelOpen] = useState(false);
   /** 当前阅读纸色（驱动根 StatusBar：white/warm 深色图标，night 浅色图标）。 */
   const [readerPaperKey, setReaderPaperKey] = useState<ReaderPaperKey>('white');
+  /** 阅读器打开模式：由打开请求唯一决定（evidence → 只读查阅）。 */
+  const readerMode = reader.request === null ? 'reading' : resolveReaderMode(reader.request);
+
+  /** 划线 / 想法写入后：刷新书架「划线数」与当前详情卡统计。 */
+  const handleHighlightsChanged = useCallback(() => {
+    void library.refresh();
+    const current = detailBookRef.current;
+    if (current === null) {
+      return;
+    }
+    void library.readBookDetail(current.bookId).then((detail) => {
+      if (detail === null) {
+        return;
+      }
+      setDetailBook((previous) => {
+        if (previous === null || previous.bookId !== detail.id) {
+          return previous;
+        }
+        const next = withBookDetail(detail);
+        detailBookRef.current = next;
+        return next;
+      });
+    });
+  }, [library]);
 
   useEffect(() => {
     detailBookRef.current = detailBook;
@@ -1411,6 +1493,25 @@ export default function ShowcaseScreen(): React.JSX.Element {
       previous.has('practice') ? previous : new Set([...previous, 'practice']),
     );
   }, []);
+
+  /**
+   * 训练页「查看原书依据」：打开只读查阅层落到真实章节段落。
+   *
+   * 只改阅读器的挂载参数，绝不碰 `resume` / `furthest` / `sync_outbox`；
+   * 退出后训练页仍保持原题与原选项。
+   */
+  const handleOpenPracticeEvidence = useCallback(
+    (target: PracticeEvidenceTarget) => {
+      void openReader(target.bookId, {
+        kind: 'evidence',
+        chapterIndex: target.chapterIndex,
+        paragraphIndex: target.paragraphIndex,
+        evidenceQuote: target.quote,
+        returnLabel: target.returnLabel,
+      });
+    },
+    [openReader],
+  );
 
   const handlePaperThemeChange = useCallback((key: ReaderPaperKey) => {
     const label = key === 'white' ? '纯白' : key === 'warm' ? '暖米' : '夜读';
@@ -1583,6 +1684,8 @@ export default function ShowcaseScreen(): React.JSX.Element {
   );
 
   const clubActive = activeTab === 'club' && !clubWelcome && detailBook === null;
+  /** 内置示范书是否已在本地书房：决定训练页是否显示「查看原书依据」。 */
+  const hasEvidenceBook = library.books.some((book) => book.id === PRACTICE_BOOK_ID);
 
   /** 今日书架：真实藏书前 4 本。 */
   const todayBooks = useMemo(
@@ -1648,7 +1751,11 @@ export default function ShowcaseScreen(): React.JSX.Element {
           ) : null}
           {visitedTabs.has('practice') ? (
             <TabPane active={activeTab === 'practice'}>
-              <PracticeTab onBack={handleBackToday} />
+              <PracticeTab
+                onBack={handleBackToday}
+                onOpenEvidence={handleOpenPracticeEvidence}
+                hasEvidenceBook={hasEvidenceBook}
+              />
             </TabPane>
           ) : null}
           {visitedTabs.has('club') ? (
@@ -1699,14 +1806,21 @@ export default function ShowcaseScreen(): React.JSX.Element {
         {/* 阅读器：in-tree absoluteFill（非 Modal），位于单书详情之上、抽屉与胶囊之下。 */}
         {reader.session === null || reader.request === null ? null : (
           <BookReaderOverlay
-            key={`${reader.session.bookId}-${reader.request.kind === 'chapter' ? `ch-${reader.request.chapterIndex}` : 'continue'}`}
+            key={`${reader.session.bookId}-${
+              reader.request.kind === 'chapter'
+                ? `ch-${reader.request.chapterIndex}`
+                : reader.request.kind === 'evidence'
+                  ? `ev-${reader.request.chapterIndex}-${reader.request.paragraphIndex ?? 0}`
+                  : 'continue'
+            }`}
             ref={readerRef}
             session={reader.session}
             request={reader.request}
-            mode="reading"
+            mode={readerMode}
             onClose={reader.close}
             onPaperThemeChange={handleReaderPaperThemeChange}
             onPanelChange={setReaderPanelOpen}
+            onHighlightsChanged={handleHighlightsChanged}
           />
         )}
         {/* 抽屉挂在底栏之后：打开时遮罩盖住整页含底栏，关闭时 box-none 不挡触摸。 */}
@@ -1893,6 +2007,40 @@ const styles = StyleSheet.create({
   },
   feedbackWrong: {
     color: colors.warning,
+  },
+  practiceBottom: {
+    rowGap: 8,
+  },
+  evidenceRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    columnGap: 10,
+    paddingHorizontal: 16,
+  },
+  evidenceKey: {
+    minHeight: 48,
+    flexDirection: 'row',
+    alignItems: 'center',
+    columnGap: 6,
+    paddingHorizontal: 16,
+    borderRadius: radii.full,
+    backgroundColor: colors.ink,
+  },
+  evidenceKeyPressed: {
+    opacity: 0.76,
+  },
+  evidenceKeyLabel: {
+    fontSize: 13,
+    lineHeight: 18,
+    fontWeight: '600',
+    color: colors.onBaize,
+  },
+  evidenceHint: {
+    flex: 1,
+    color: colors.onBaize2,
+  },
+  evidenceInCardHint: {
+    marginTop: 10,
   },
   probeRow: {
     minHeight: 64,

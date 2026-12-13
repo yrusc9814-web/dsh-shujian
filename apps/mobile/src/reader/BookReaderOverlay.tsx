@@ -1,17 +1,25 @@
 /**
- * 全屏沉浸式轻阅读器（VAN-241）。
+ * 全屏沉浸式轻阅读器（VAN-241 / VAN-242）。
  *
  * 结构（360×800 dp 舒适精简）：
  * - 顶栏：不透明纸色实底 + `insets.top` + 底部发丝线；左返回圆键、中间书名 / 章名、
  *   右「目录」与「Aa」；正文上滚绝不与状态栏时间电量撞字；
  * - 正文：`FlatList` 单份渲染（绝不复制成两棵大列表），系统默认无衬线排长正文，
  *   字号 14~28、行高 1.68 倍；章节眉题与标题用衬线；尾行上一章 / 下一章；
+ * - 段落操作：轻点 / 长按段落打开底部「段落操作与想法面板」，收藏金句、共享亲友圈、
+ *   写想法、软删除划线全部经 `db/highlight-store` 单事务原子落库；
+ * - 批注分桶：同章同哈希的划线精准挂在段落旁；版本升级 / 章节改写的旧划线
+ *   自动进「本章批注汇总」，绝不跑全文搜索、绝不错位挂段；
  * - 外观面板：三档纸色胶囊（纯白 / 暖米 / 夜读）、数字字号步进器、从头重读二次确认；
  * - 目录面板：全书活跃章节，当前章高亮，点击立即切章并收起；
  * - 纸色切换：只挂一层 `pointerEvents="none"` 的旧纸色纯色覆盖层 200ms 淡出
  *   （减弱动态 150ms），带 `generationRef` + `setTimeout(duration + 80)` 强制卸载兜底；
  * - 前台计时：阅读器打开且 AppState 为 active 时每秒累计，切后台立刻停止并 flush；
- *   当日累计跨过 180 秒时弹「今日有效阅读满三分钟 +2」灵动胶囊（由服务层去重）。
+ *   当日累计跨过 180 秒时弹「今日有效阅读满三分钟 +2」灵动胶囊（由服务层去重），
+ *   领奖后回到 5 秒批处理刷库，不再每秒写库；
+ * - 原书依据只读查阅（`evidence_preview`）：顶部常驻返回条 + 目标段落依据标识，
+ *   隐藏从头重读，组件层与数据库层双重拦截，`resume` / `furthest` / 滚动偏移与
+ *   `sync_outbox` 零改动。
  *
  * 红线：
  * - 长正文 `<SansText maxFontSizeMultiplier={0}>`，绝不指定 fontFamily；
@@ -21,7 +29,7 @@
  * - 本组件以 `absoluteFill` in-tree 挂载（非 Modal），胶囊提示永远在它之上。
  */
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
-import type { ReactElement } from 'react';
+import type { ReactElement, ReactNode } from 'react';
 import {
   AppState,
   FlatList,
@@ -60,7 +68,7 @@ import {
 import { getMobileDatabase } from '../db/init';
 import {
   formatDeviceLocalDate,
-  readDailyReadingSeconds,
+  readDailyReadingState,
   recordActiveReadingTime,
   resetReaderProgress,
   saveReaderProgress,
@@ -68,6 +76,13 @@ import {
   type ReaderOpenMode,
   type ReaderSession,
 } from '../db/reader-store';
+import {
+  listChapterHighlights,
+  softDeleteHighlight,
+  upsertParagraphHighlight,
+  type ChapterHighlightRecord,
+  type ChapterHighlightsResult,
+} from '../db/highlight-store';
 import {
   READER_FONT_DEFAULT,
   READER_FONT_MAX,
@@ -80,6 +95,12 @@ import {
   stepReaderFontSize,
   type ReaderOpenRequest,
 } from './reader-state';
+import {
+  ChapterNotesPanel,
+  ParagraphActionsPanel,
+  type ReaderParagraphTarget,
+} from './reader-panels';
+import { shouldFlushReadingSeconds } from './reader-timer';
 
 /** 三档纸色展示顺序与中文标签。 */
 const PAPER_OPTIONS: readonly { readonly key: ReaderPaperKey; readonly label: string }[] = [
@@ -102,10 +123,6 @@ const PARAGRAPH_GAP = 18;
 const CROSSFADE_MS = 200;
 /** 滚动偏移落盘节流。 */
 const SCROLL_FLUSH_MS = 900;
-/** 前台秒数攒批落库粒度。 */
-const SECONDS_FLUSH_EVERY = 5;
-/** 单日积分门槛（与服务层一致，仅用于决定是否提前 flush）。 */
-const REWARD_THRESHOLD_SECONDS = 180;
 /** 顶栏高度（不含状态栏）。 */
 const BAR_HEIGHT = 52;
 /** 最小触控热区。 */
@@ -115,7 +132,7 @@ const TOUCH = 48;
 export interface BookReaderOverlayHandle {
   /** 保存进度与前台秒数后关闭阅读器。 */
   requestExit: () => void;
-  /** 收起内部面板（目录 / 外观）；返回 true 表示确实收起了东西。 */
+  /** 收起内部面板（目录 / 外观 / 段落操作 / 批注汇总）；返回 true 表示确实收起了东西。 */
   closePanel: () => boolean;
 }
 
@@ -123,22 +140,40 @@ export interface BookReaderOverlayHandle {
 export interface BookReaderOverlayProps {
   readonly session: ReaderSession;
   readonly request: ReaderOpenRequest;
-  /** 打开模式：`reading` 正常落库，`evidence_preview` 为 VAN-242 只读查阅预留。 */
+  /** 打开模式：`reading` 正常落库，`evidence_preview` 为只读查阅（VAN-242）。 */
   readonly mode?: ReaderOpenMode;
   /** 关闭阅读器（宿主负责刷新书籍统计）。 */
   readonly onClose: () => void;
   /** 纸色变化回调（宿主据此联动根 StatusBar）。 */
   readonly onPaperThemeChange?: (key: ReaderPaperKey) => void;
-  /** 阅读器内部面板（目录 / 外观）开合回调，供返回键优先级状态机使用。 */
+  /** 阅读器内部面板（目录 / 外观 / 段落操作 / 批注汇总）开合回调，供返回键优先级状态机使用。 */
   readonly onPanelChange?: (open: boolean) => void;
+  /** 划线 / 想法变更后回调（宿主刷新单书主页「划线数」）。 */
+  readonly onHighlightsChanged?: () => void;
+  /** VAN-243 预留：段落操作面板的「问 AI 伴读」；不传则不渲染该按钮。 */
+  readonly onAskAiCompanion?: (target: {
+    readonly chapterIndex: number;
+    readonly paragraphIndex: number;
+    readonly quote: string;
+    readonly highlightId: string | null;
+  }) => void;
 }
 
 /** 面板种类。 */
-type ReaderPanel = 'none' | 'toc' | 'appearance';
+type ReaderPanel =
+  | 'none'
+  | 'toc'
+  | 'appearance'
+  | 'paragraph'
+  | 'chapter_summary';
+
+/** 批注汇总面板覆盖范围：仅「更新前的历史批注」或「本章全部批注」。 */
+type ChapterNotesScope = 'summary' | 'all';
 
 /** 段落渲染项的稳定结构。 */
 interface ParagraphItem {
   readonly id: string;
+  readonly index: number;
   readonly text: string;
 }
 
@@ -215,7 +250,7 @@ function PanelShell({
   readonly title: string;
   readonly theme: ReaderPaperTheme;
   readonly bottomInset: number;
-  readonly children: ReactElement | readonly ReactElement[];
+  readonly children: ReactNode;
 }): ReactElement {
   return (
     <View
@@ -243,7 +278,16 @@ function PanelShell({
  */
 export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderOverlayProps>(
   function BookReaderOverlay(
-    { session, request, mode = 'reading', onClose, onPaperThemeChange, onPanelChange },
+    {
+      session,
+      request,
+      mode = 'reading',
+      onClose,
+      onPaperThemeChange,
+      onPanelChange,
+      onHighlightsChanged,
+      onAskAiCompanion,
+    },
     ref,
   ) {
     const insets = useSafeAreaInsets();
@@ -258,6 +302,11 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       entry.paragraphIndex,
       chapters[initialChapterIndex]?.paragraphCount ?? 0,
     );
+    const isPreview = mode === 'evidence_preview';
+    /** 查阅模式的目标段落：只在这个段位上画依据标识。 */
+    const evidenceParagraphIndex = isPreview ? initialParagraphIndex : null;
+    const evidenceQuote = request.kind === 'evidence' ? request.evidenceQuote : undefined;
+    const evidenceReturnLabel = request.kind === 'evidence' ? request.returnLabel : undefined;
 
     const [chapterIndex, setChapterIndex] = useState(initialChapterIndex);
     const [paragraphIndex, setParagraphIndex] = useState(initialParagraphIndex);
@@ -268,6 +317,16 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
     const [departingPaper, setDepartingPaper] = useState<ReaderPaperTheme | null>(null);
     /** 当前是否处于前台；只有前台才累计有效阅读秒数（'unknown' / 'inactive' 不阻塞启动）。 */
     const [appActive, setAppActive] = useState(() => AppState.currentState !== 'background');
+    /** 本章划线分桶（精确挂载 / 历史批注汇总）。 */
+    const [chapterNotes, setChapterNotes] = useState<ChapterHighlightsResult | null>(null);
+    /** 段落操作面板当前目标（null 表示面板未打开）。 */
+    const [paragraphTarget, setParagraphTarget] = useState<ReaderParagraphTarget | null>(null);
+    /** 批注面板范围（汇总 / 全部）。 */
+    const [notesScope, setNotesScope] = useState<ChapterNotesScope>('summary');
+    /** 划线写入 / 删除进行中（防止重复点按双写）。 */
+    const [highlightBusy, setHighlightBusy] = useState(false);
+    /** 只看「更新前的历史批注」提示卡是否已手动收起。 */
+    const [summaryHintDismissed, setSummaryHintDismissed] = useState(false);
 
     const paperTheme = readerPaperThemes[paperKey];
     const chapter = chapters[chapterIndex];
@@ -290,7 +349,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
     const progressQueueRef = useRef<Promise<void>>(Promise.resolve());
     const closedRef = useRef(false);
     const mountedRef = useRef(true);
-    const secondsRef = useRef({ pending: 0, known: 0, flushing: false });
+    const secondsRef = useRef({ pending: 0, known: 0, flushing: false, rewarded: false });
     /** 卸载兜底 flush 用的稳定引用（卸载清理里不能依赖 useCallback 的最新绑定）。 */
     const flushSecondsRef = useRef<() => Promise<void>>(async () => {});
     const paperKeyRef = useRef(paperKey);
@@ -326,6 +385,296 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
     useEffect(() => {
       modeRef.current = mode;
     }, [mode]);
+
+    /* ---------------- 本章划线分桶（零全文搜索，只走 book_id + chapter_index） ---------------- */
+    const highlightReloadTokenRef = useRef(0);
+    const reloadChapterNotes = useCallback(async (): Promise<void> => {
+      // 只读查阅只呈现原书依据，不加载（也绝不改动）个人划线。
+      if (modeRef.current === 'evidence_preview') {
+        return;
+      }
+      const driver = getMobileDatabase();
+      if (driver === null) {
+        return;
+      }
+      const token = highlightReloadTokenRef.current + 1;
+      highlightReloadTokenRef.current = token;
+      try {
+        const result = await listChapterHighlights(driver, {
+          bookId: session.bookId,
+          chapterIndex: chapterIndexRef.current,
+        });
+        if (!mountedRef.current || token !== highlightReloadTokenRef.current) {
+          return;
+        }
+        setChapterNotes(result);
+        // 面板打开期间刷新：按 id 或段位重新对齐划线快照，首次收藏后按钮立刻变「已收藏」。
+        setParagraphTarget((previous) => {
+          if (previous === null) {
+            return previous;
+          }
+          const merged = [...result.anchored, ...result.summary];
+          const byId =
+            previous.highlight === null
+              ? undefined
+              : merged.find((row) => row.id === previous.highlight?.id);
+          const matched =
+            byId ??
+            merged.find(
+              (row) =>
+                row.chapterIndex === previous.chapterIndex &&
+                row.paragraphIndex === previous.paragraphIndex,
+            );
+          return { ...previous, highlight: matched ?? null };
+        });
+      } catch {
+        // 读取失败不打断阅读：下一次换章 / 写入成功会重新拉取。
+      }
+    }, [session.bookId]);
+
+    useEffect(() => {
+      setChapterNotes(null);
+      setSummaryHintDismissed(false);
+      setParagraphTarget(null);
+      void reloadChapterNotes();
+    }, [chapterIndex, reloadChapterNotes]);
+
+    /** 按段落下标建索引：精确挂载划线（同段多条时取最早一条，其余进汇总）。 */
+    const anchoredByParagraph = useMemo(() => {
+      const map = new Map<number, ChapterHighlightRecord>();
+      for (const record of chapterNotes?.anchored ?? []) {
+        if (!map.has(record.paragraphIndex)) {
+          map.set(record.paragraphIndex, record);
+        }
+      }
+      return map;
+    }, [chapterNotes]);
+
+    /** 汇总面板要展示的记录：仅历史批注 / 本章全部。 */
+    const notesPanelRecords = useMemo<readonly ChapterHighlightRecord[]>(() => {
+      if (chapterNotes === null) {
+        return [];
+      }
+      if (notesScope === 'summary') {
+        return chapterNotes.summary;
+      }
+      return [...chapterNotes.anchored, ...chapterNotes.summary];
+    }, [chapterNotes, notesScope]);
+
+    /* ---------------- 面板开合（段落 / 批注面板同属一个状态机） ---------------- */
+    const updatePanel = useCallback(
+      (next: ReaderPanel) => {
+        setPanel(next);
+        setConfirmReset(false);
+        onPanelChange?.(next !== 'none');
+      },
+      [onPanelChange],
+    );
+
+    const togglePanel = useCallback(
+      (next: Exclude<ReaderPanel, 'none'>) => {
+        updatePanel(panel === next ? 'none' : next);
+      },
+      [panel, updatePanel],
+    );
+
+    /** 本章批注总数（顶栏 / 章节眉题入口用）。 */
+    const chapterNoteCount = (chapterNotes?.anchored.length ?? 0) + (chapterNotes?.summary.length ?? 0);
+
+    /* ---------------- 段落划线操作（全部经原子服务层） ---------------- */
+    const applyHighlight = useCallback(
+      async (input: {
+        readonly isFavorite: boolean;
+        readonly sharedToClub: boolean;
+        readonly note: string | null;
+      }): Promise<boolean> => {
+        const target = paragraphTarget;
+        if (target === null || highlightBusy || isPreview) {
+          return false;
+        }
+        const driver = getMobileDatabase();
+        if (driver === null) {
+          showPillToast({ message: '本地书房还没准备好，稍后再试一次', kind: 'poke' });
+          return false;
+        }
+        setHighlightBusy(true);
+        try {
+          await upsertParagraphHighlight(driver, {
+            bookId: session.bookId,
+            chapterIndex: target.chapterIndex,
+            paragraphIndex: target.paragraphIndex,
+            quote: target.quote,
+            note: input.note,
+            isFavorite: input.isFavorite,
+            sharedToClub: input.sharedToClub,
+            highlightId: target.highlight?.id,
+            localDate: formatDeviceLocalDate(),
+            nowMs: Date.now(),
+          });
+          await reloadChapterNotes();
+          onHighlightsChanged?.();
+          return true;
+        } catch {
+          showPillToast({ message: '这条划线没存进去，再点一次就好', kind: 'poke' });
+          return false;
+        } finally {
+          if (mountedRef.current) {
+            setHighlightBusy(false);
+          }
+        }
+      },
+      [highlightBusy, isPreview, onHighlightsChanged, paragraphTarget, reloadChapterNotes, session.bookId],
+    );
+
+    /** 收藏金句：未划线时立即原子创建 `isFavorite = 1`，已有则切换收藏。 */
+    const handleToggleFavorite = useCallback(() => {
+      const target = paragraphTarget;
+      if (target === null) {
+        return;
+      }
+      const nextFavorite = !(target.highlight?.isFavorite ?? false);
+      // 切换收藏 / 共享必须原样带回既有想法，避免服务层把空 note 当成「清空」。
+      const existingNote = target.highlight?.notes.find((note) => note.source === 'user')?.body;
+      void applyHighlight({
+        isFavorite: nextFavorite,
+        sharedToClub: target.highlight?.sharedToClub ?? false,
+        note: existingNote ?? null,
+      }).then((saved) => {
+        if (!saved) {
+          return;
+        }
+        showPillToast({
+          message: nextFavorite ? '已收藏这句金句' : '已取消收藏',
+          kind: nextFavorite ? 'checkin' : 'poke',
+        });
+      });
+    }, [applyHighlight, paragraphTarget]);
+
+    /** 共享到亲友圈：开关直接落库；未划线时顺手建一条划线条目。 */
+    const handleToggleShared = useCallback(() => {
+      const target = paragraphTarget;
+      if (target === null) {
+        return;
+      }
+      const nextShared = !(target.highlight?.sharedToClub ?? false);
+      const existingNote = target.highlight?.notes.find((note) => note.source === 'user')?.body;
+      void applyHighlight({
+        isFavorite: target.highlight?.isFavorite ?? false,
+        sharedToClub: nextShared,
+        note: existingNote ?? null,
+      }).then((saved) => {
+        if (!saved) {
+          return;
+        }
+        showPillToast({
+          message: nextShared ? '已共享到书院亲友圈' : '已收回亲友圈共享',
+          kind: nextShared ? 'checkin' : 'poke',
+        });
+      });
+    }, [applyHighlight, paragraphTarget]);
+
+    /** 保存想法：空白即清空既有想法（划线保留）；全新且空想法不会凭空建划线。 */
+    const handleSaveNote = useCallback(
+      (note: string) => {
+        const target = paragraphTarget;
+        if (target === null) {
+          return;
+        }
+        const trimmed = note.trim();
+        if (target.highlight === null && trimmed.length === 0) {
+          updatePanel('none');
+          return;
+        }
+        void applyHighlight({
+          isFavorite: target.highlight?.isFavorite ?? false,
+          sharedToClub: target.highlight?.sharedToClub ?? false,
+          note: trimmed,
+        }).then((saved) => {
+          if (!saved) {
+            return;
+          }
+          showPillToast({
+            message: trimmed.length > 0 ? '想法已存好' : '已清空这段想法，划线保留着',
+            kind: 'checkin',
+          });
+        });
+      },
+      [applyHighlight, paragraphTarget, updatePanel],
+    );
+
+    /** 软删除划线：划线与全部批注同事务标删，重复删除幂等。 */
+    const handleDeleteHighlight = useCallback(
+      (highlightId: string) => {
+        if (highlightBusy || isPreview) {
+          return;
+        }
+        const driver = getMobileDatabase();
+        if (driver === null) {
+          showPillToast({ message: '本地书房还没准备好，稍后再试一次', kind: 'poke' });
+          return;
+        }
+        setHighlightBusy(true);
+        void (async () => {
+          try {
+            const result = await softDeleteHighlight(driver, {
+              highlightId,
+              localDate: formatDeviceLocalDate(),
+              nowMs: Date.now(),
+            });
+            if (result.deleted) {
+              showPillToast({ message: '已删除这条划线与想法', kind: 'checkin' });
+            }
+            if (mountedRef.current) {
+              setParagraphTarget(null);
+              // 汇总面板保持打开，方便逐条清理；段落操作面板则随划线一起收起。
+              if (panel === 'paragraph') {
+                updatePanel('none');
+              }
+            }
+            await reloadChapterNotes();
+            onHighlightsChanged?.();
+          } catch {
+            showPillToast({ message: '这次没删掉，再点一次就好', kind: 'poke' });
+          } finally {
+            if (mountedRef.current) {
+              setHighlightBusy(false);
+            }
+          }
+        })();
+      },
+      [highlightBusy, isPreview, onHighlightsChanged, panel, reloadChapterNotes, updatePanel],
+    );
+
+    /** 轻点 / 长按正文段落：只读查阅模式绝不打开编辑面板。 */
+    const handleOpenParagraph = useCallback(
+      (index: number, quote: string) => {
+        if (isPreview) {
+          return;
+        }
+        setParagraphTarget({
+          chapterIndex: chapterIndexRef.current,
+          paragraphIndex: index,
+          quote,
+          highlight: anchoredByParagraph.get(index) ?? null,
+        });
+        setPanel('paragraph');
+        setConfirmReset(false);
+        onPanelChange?.(true);
+      },
+      [anchoredByParagraph, isPreview, onPanelChange],
+    );
+
+    /** 打开本章批注面板（汇总 / 全部）。 */
+    const openChapterNotes = useCallback(
+      (scope: ChapterNotesScope) => {
+        setNotesScope(scope);
+        setParagraphTarget(null);
+        setPanel('chapter_summary');
+        setConfirmReset(false);
+        onPanelChange?.(true);
+      },
+      [onPanelChange],
+    );
 
     // 打开即把持久化纸色同步给宿主（StatusBar 联动），不等用户首次切换。
     useEffect(() => {
@@ -442,6 +791,10 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
     }, [chapters.length, session.bookId]);
 
     const scheduleScrollFlush = useCallback(() => {
+      // 只读查阅：滚动只改内存偏移，绝不排队写库（数据库层也有硬拦截，这里是第一道）。
+      if (modeRef.current === 'evidence_preview') {
+        return;
+      }
       if (scrollTimerRef.current !== null) {
         clearTimeout(scrollTimerRef.current);
       }
@@ -472,6 +825,8 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
           nowMs: Date.now(),
         });
         state.known = result.activeSeconds;
+        // 当日已领奖：后续前台计时回到 5 秒批处理，不再每秒写库。
+        state.rewarded = result.clientEventId !== null;
         if (result.newlyRewarded) {
           showPillToast({ message: '今日有效阅读满三分钟', kind: 'score', points: '+2' });
         }
@@ -494,10 +849,11 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       let cancelled = false;
       const driver = getMobileDatabase();
       if (driver !== null) {
-        void readDailyReadingSeconds(driver, formatDeviceLocalDate())
-          .then((seconds) => {
+        void readDailyReadingState(driver, formatDeviceLocalDate())
+          .then((state) => {
             if (!cancelled) {
-              secondsRef.current.known = seconds;
+              secondsRef.current.known = state.activeSeconds;
+              secondsRef.current.rewarded = state.rewardClientEventId !== null;
             }
           })
           .catch(() => {
@@ -580,8 +936,14 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
         lastTick += elapsed * 1000;
         const state = secondsRef.current;
         state.pending += elapsed;
-        const knownTotal = state.known + state.pending;
-        if (state.pending >= SECONDS_FLUSH_EVERY || knownTotal >= REWARD_THRESHOLD_SECONDS) {
+        // 领奖前：跨过 180 秒门槛的那一秒立即 flush；已领奖：回到 5 秒批处理，绝不每秒写库。
+        if (
+          shouldFlushReadingSeconds({
+            pending: state.pending,
+            known: state.known,
+            rewarded: state.rewarded,
+          })
+        ) {
           void flushSeconds();
         }
       }, 1000);
@@ -589,23 +951,6 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
         clearInterval(interval);
       };
     }, [appActive, flushSeconds, mode]);
-
-    /* ---------------- 目录 / 外观面板开合 ---------------- */
-    const updatePanel = useCallback(
-      (next: ReaderPanel) => {
-        setPanel(next);
-        setConfirmReset(false);
-        onPanelChange?.(next !== 'none');
-      },
-      [onPanelChange],
-    );
-
-    const togglePanel = useCallback(
-      (next: Exclude<ReaderPanel, 'none'>) => {
-        updatePanel(panel === next ? 'none' : next);
-      },
-      [panel, updatePanel],
-    );
 
     /* ---------------- 退出 ---------------- */
     const requestExit = useCallback(() => {
@@ -721,6 +1066,10 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
 
     /* ---------------- 从头重读 ---------------- */
     const performReset = useCallback(() => {
+      // 只读查阅层绝不提供重置入口；这里再兜一层，防止未来接线误开。
+      if (modeRef.current === 'evidence_preview') {
+        return;
+      }
       const driver = getMobileDatabase();
       if (driver === null) {
         showPillToast({ message: '本地书房还没准备好，稍后再试一次', kind: 'poke' });
@@ -764,6 +1113,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       const paragraphs = chapter?.paragraphs ?? [];
       return paragraphs.map((text, index) => ({
         id: `${chapter?.id ?? 'chapter'}-${index}`,
+        index,
         text,
       }));
     }, [chapter]);
@@ -881,36 +1231,169 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
 
 
     const renderParagraph = useCallback(
-      ({ item }: ListRenderItemInfo<ParagraphItem>): ReactElement => (
-        <SansText
-          maxFontSizeMultiplier={0}
-          style={{
-            fontSize,
-            lineHeight,
-            color: paperTheme.ink,
-            marginBottom: PARAGRAPH_GAP,
-          }}
-        >
-          {item.text}
-        </SansText>
-      ),
-      [fontSize, lineHeight, paperTheme.ink],
+      ({ item }: ListRenderItemInfo<ParagraphItem>): ReactElement => {
+        // 只读查阅只呈现「原书依据」目标段，绝不把个人划线叠进依据视图。
+        const highlight = isPreview ? null : (anchoredByParagraph.get(item.index) ?? null);
+        const isEvidenceTarget =
+          isPreview &&
+          chapterIndex === initialChapterIndex &&
+          evidenceParagraphIndex === item.index;
+        const userNote =
+          highlight === null
+            ? ''
+            : (highlight.notes.find((note) => note.source === 'user')?.body ?? '');
+        const aiNote =
+          highlight === null
+            ? ''
+            : (highlight.notes.find((note) => note.source === 'ai_companion')?.body ?? '');
+        const well =
+          paperTheme.key === 'night' ? 'rgba(234,228,215,0.08)' : colors.wash;
+        const markerColor = paperTheme.key === 'night' ? paperTheme.ink2 : colors.done;
+
+        const body = (
+          <View style={styles.paragraphWrap}>
+            {highlight === null && !isEvidenceTarget ? null : (
+              <View
+                pointerEvents="none"
+                style={[
+                  styles.paragraphMarker,
+                  { backgroundColor: isEvidenceTarget ? colors.warning : markerColor },
+                ]}
+              />
+            )}
+            <View
+              style={[
+                styles.paragraphBody,
+                highlight === null && !isEvidenceTarget
+                  ? null
+                  : { backgroundColor: well, borderRadius: radii.well },
+              ]}
+            >
+              {isEvidenceTarget ? (
+                <SansText style={[styles.evidenceLabel, { color: colors.warning }]}>
+                  原书依据
+                </SansText>
+              ) : null}
+              <SansText
+                maxFontSizeMultiplier={0}
+                style={{
+                  fontSize,
+                  lineHeight,
+                  color: paperTheme.ink,
+                }}
+              >
+                {item.text}
+              </SansText>
+              {isEvidenceTarget && evidenceQuote !== undefined && evidenceQuote.trim().length > 0 ? (
+                <SansText
+                  style={[styles.evidenceQuote, { color: paperTheme.ink2 }]}
+                  numberOfLines={3}
+                >
+                  {`题目引文：${evidenceQuote.trim()}`}
+                </SansText>
+              ) : null}
+            </View>
+            {highlight === null ? null : (
+              <Pressable
+                onPress={() => {
+                  handleOpenParagraph(item.index, item.text);
+                }}
+                accessibilityRole="button"
+                accessibilityLabel={`编辑第 ${item.index + 1} 段的想法`}
+                style={({ pressed }) => [
+                  styles.noteBubble,
+                  { borderColor: paperTheme.hairline },
+                  pressed ? styles.pressed : null,
+                ]}
+              >
+                <SansText style={[styles.noteEyebrow, { color: paperTheme.ink2 }]}>
+                  {highlight.isFavorite ? '我的想法 · 已收藏' : '我的想法'}
+                  {highlight.sharedToClub ? ' · 已共享书院' : ''}
+                </SansText>
+                <SansText
+                  style={[styles.noteText, { color: paperTheme.ink }]}
+                  numberOfLines={3}
+                >
+                  {userNote.length > 0 ? userNote : aiNote.length > 0 ? aiNote : '还没有写下想法'}
+                </SansText>
+              </Pressable>
+            )}
+          </View>
+        );
+
+        if (isPreview) {
+          return <View style={styles.paragraphGap}>{body}</View>;
+        }
+        return (
+          <Pressable
+            onPress={() => {
+              handleOpenParagraph(item.index, item.text);
+            }}
+            onLongPress={() => {
+              handleOpenParagraph(item.index, item.text);
+            }}
+            accessibilityRole="button"
+            accessibilityLabel={`第 ${item.index + 1} 段，打开段落操作`}
+            style={({ pressed }) => [
+              styles.paragraphGap,
+              pressed ? styles.paragraphPressed : null,
+            ]}
+          >
+            {body}
+          </Pressable>
+        );
+      },
+      [
+        anchoredByParagraph,
+        chapterIndex,
+        evidenceParagraphIndex,
+        evidenceQuote,
+        fontSize,
+        handleOpenParagraph,
+        initialChapterIndex,
+        isPreview,
+        lineHeight,
+        paperTheme.hairline,
+        paperTheme.ink,
+        paperTheme.ink2,
+        paperTheme.key,
+      ],
     );
 
     const header = useMemo(
       () => (
         <View style={styles.chapterHead}>
-          <SansText
-            style={{
-              fontSize: 11,
-              lineHeight: 15,
-              fontWeight: '600',
-              letterSpacing: 1.2,
-              color: paperTheme.ink2,
-            }}
-          >
-            {`第 ${chapterIndex + 1} / ${chapters.length} 章`}
-          </SansText>
+          <View style={styles.chapterEyebrowRow}>
+            <SansText
+              style={{
+                fontSize: 11,
+                lineHeight: 15,
+                fontWeight: '600',
+                letterSpacing: 1.2,
+                color: paperTheme.ink2,
+              }}
+            >
+              {`第 ${chapterIndex + 1} / ${chapters.length} 章`}
+            </SansText>
+            {!isPreview && chapterNoteCount > 0 ? (
+              <Pressable
+                onPress={() => {
+                  openChapterNotes('all');
+                }}
+                accessibilityRole="button"
+                accessibilityLabel={`查看本章 ${chapterNoteCount} 条批注`}
+                hitSlop={10}
+                style={({ pressed }) => [
+                  styles.chapterNotesKey,
+                  pressed ? styles.pressed : null,
+                ]}
+              >
+                <SansText style={{ fontSize: 12, lineHeight: 16, color: paperTheme.ink2 }}>
+                  {`本章批注 ${chapterNoteCount}`}
+                </SansText>
+              </Pressable>
+            ) : null}
+          </View>
           <SerifText
             maxFontSizeMultiplier={0}
             style={{
@@ -922,17 +1405,69 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
           >
             {chapter?.title ?? session.title}
           </SerifText>
+          {chapterNotes !== null &&
+          !isPreview &&
+          chapterNotes.summary.length > 0 &&
+          !summaryHintDismissed ? (
+            <Pressable
+              onPress={() => {
+                openChapterNotes('summary');
+              }}
+              accessibilityRole="button"
+              accessibilityLabel={`本章有 ${chapterNotes.summary.length} 条更新前的历史批注，查看汇总`}
+              style={({ pressed }) => [
+                styles.summaryHint,
+                {
+                  borderColor: paperTheme.hairline,
+                  backgroundColor:
+                    paperTheme.key === 'night' ? 'rgba(234,228,215,0.08)' : colors.wash,
+                },
+                pressed ? styles.pressed : null,
+              ]}
+            >
+              <View style={styles.summaryHintBody}>
+                <SansText style={{ fontSize: 12.5, lineHeight: 18, color: paperTheme.ink }}>
+                  {`本章有 ${chapterNotes.summary.length} 条更新前的历史批注 · 查看汇总`}
+                </SansText>
+                <SansText style={{ fontSize: 11.5, lineHeight: 16, color: paperTheme.ink2 }}>
+                  原引文与想法都在，段落已改动所以不挂正文
+                </SansText>
+              </View>
+              <Pressable
+                onPress={() => {
+                  setSummaryHintDismissed(true);
+                }}
+                accessibilityRole="button"
+                accessibilityLabel="收起历史批注提示"
+                hitSlop={10}
+                style={({ pressed }) => [
+                  styles.summaryHintDismiss,
+                  pressed ? styles.pressed : null,
+                ]}
+              >
+                <SansText style={{ fontSize: 12, lineHeight: 16, color: paperTheme.ink2 }}>
+                  收起
+                </SansText>
+              </Pressable>
+            </Pressable>
+          ) : null}
           <View style={[styles.chapterHairline, { backgroundColor: paperTheme.hairline }]} />
         </View>
       ),
       [
         chapter?.title,
         chapterIndex,
+        chapterNoteCount,
+        chapterNotes,
         chapters.length,
+        isPreview,
+        openChapterNotes,
         paperTheme.hairline,
         paperTheme.ink,
         paperTheme.ink2,
+        paperTheme.key,
         session.title,
+        summaryHintDismissed,
         titleFontSize,
         titleLineHeight,
       ],
@@ -942,54 +1477,70 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       () => (
         <View style={styles.chapterFoot}>
           <View style={[styles.footHairline, { backgroundColor: paperTheme.hairline }]} />
-          <View style={styles.footActions}>
-            <Pressable
-              onPress={() => {
-                goToChapter(chapterIndex - 1);
-              }}
-              disabled={chapterIndex <= 0}
-              accessibilityRole="button"
-              accessibilityLabel="上一章"
-              accessibilityState={{ disabled: chapterIndex <= 0 }}
-              style={({ pressed }) => [
-                styles.footKey,
-                { borderColor: paperTheme.hairline },
-                chapterIndex <= 0 ? styles.disabled : null,
-                pressed && chapterIndex > 0 ? styles.pressed : null,
-              ]}
-            >
-              <ChevronLeft size={15} strokeWidth={1.9} color={paperTheme.ink2} />
-              <SansText style={{ fontSize: 13, lineHeight: 17, color: paperTheme.ink2 }}>
-                上一章
+          {isPreview ? (
+            // 查阅层不提供章节跳转：只让人看这一条依据，退出即回到原阅读位置。
+            <View style={styles.footPreviewRow}>
+              <SansText style={{ fontSize: 12.5, lineHeight: 18, color: paperTheme.ink2 }}>
+                此处只读 · 退出后回到上次阅读位置
               </SansText>
-            </Pressable>
-            {isLastChapter ? (
-              <SansText style={{ fontSize: 12.5, lineHeight: 17, color: paperTheme.ink2 }}>
-                已读至全书末尾
-              </SansText>
-            ) : (
+            </View>
+          ) : (
+            <View style={styles.footActions}>
               <Pressable
                 onPress={() => {
-                  goToChapter(chapterIndex + 1);
+                  goToChapter(chapterIndex - 1);
                 }}
+                disabled={chapterIndex <= 0}
                 accessibilityRole="button"
-                accessibilityLabel="下一章"
+                accessibilityLabel="上一章"
+                accessibilityState={{ disabled: chapterIndex <= 0 }}
                 style={({ pressed }) => [
                   styles.footKey,
                   { borderColor: paperTheme.hairline },
-                  pressed ? styles.pressed : null,
+                  chapterIndex <= 0 ? styles.disabled : null,
+                  pressed && chapterIndex > 0 ? styles.pressed : null,
                 ]}
               >
+                <ChevronLeft size={15} strokeWidth={1.9} color={paperTheme.ink2} />
                 <SansText style={{ fontSize: 13, lineHeight: 17, color: paperTheme.ink2 }}>
-                  下一章
+                  上一章
                 </SansText>
-                <ChevronRight size={15} strokeWidth={1.9} color={paperTheme.ink2} />
               </Pressable>
-            )}
-          </View>
+              {isLastChapter ? (
+                <SansText style={{ fontSize: 12.5, lineHeight: 17, color: paperTheme.ink2 }}>
+                  已读至全书末尾
+                </SansText>
+              ) : (
+                <Pressable
+                  onPress={() => {
+                    goToChapter(chapterIndex + 1);
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel="下一章"
+                  style={({ pressed }) => [
+                    styles.footKey,
+                    { borderColor: paperTheme.hairline },
+                    pressed ? styles.pressed : null,
+                  ]}
+                >
+                  <SansText style={{ fontSize: 13, lineHeight: 17, color: paperTheme.ink2 }}>
+                    下一章
+                  </SansText>
+                  <ChevronRight size={15} strokeWidth={1.9} color={paperTheme.ink2} />
+                </Pressable>
+              )}
+            </View>
+          )}
         </View>
       ),
-      [chapterIndex, goToChapter, isLastChapter, paperTheme.hairline, paperTheme.ink2, paperTheme.ink2],
+      [
+        chapterIndex,
+        goToChapter,
+        isLastChapter,
+        isPreview,
+        paperTheme.hairline,
+        paperTheme.ink2,
+      ],
     );
 
     /* ---------------- 渲染 ---------------- */
@@ -1005,13 +1556,16 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
           <View style={styles.topBarRow}>
             <ReaderIconKey
               icon={ArrowLeft}
-              label="退出阅读并保存进度"
+              label={isPreview ? '退出原书依据查阅' : '退出阅读并保存进度'}
               onPress={requestExit}
               theme={paperTheme}
             />
             <Pressable
               style={styles.topTitle}
               onPress={() => {
+                if (isPreview) {
+                  return;
+                }
                 togglePanel('toc');
               }}
               accessibilityRole="button"
@@ -1024,27 +1578,64 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
                 {chapter?.title ?? session.title}
               </SansText>
             </Pressable>
-            <ReaderTextKey
-              label="目录"
-              accessibilityLabel="打开章节目录"
-              active={panel === 'toc'}
-              onPress={() => {
-                togglePanel('toc');
-              }}
-              theme={paperTheme}
-            />
-            <ReaderTextKey
-              label="Aa"
-              accessibilityLabel="调整字号与纸色"
-              active={panel === 'appearance'}
-              onPress={() => {
-                togglePanel('appearance');
-              }}
-              theme={paperTheme}
-            />
+            {/* 只读查阅只保留返回条：不提供目录 / 字号入口，物理返回键必然直接退出查阅层。 */}
+            {isPreview ? null : (
+              <>
+                <ReaderTextKey
+                  label="目录"
+                  accessibilityLabel="打开章节目录"
+                  active={panel === 'toc'}
+                  onPress={() => {
+                    togglePanel('toc');
+                  }}
+                  theme={paperTheme}
+                />
+                <ReaderTextKey
+                  label="Aa"
+                  accessibilityLabel="调整字号与纸色"
+                  active={panel === 'appearance'}
+                  onPress={() => {
+                    togglePanel('appearance');
+                  }}
+                  theme={paperTheme}
+                />
+              </>
+            )}
           </View>
           <View style={[styles.topBarHairline, { backgroundColor: paperTheme.hairline }]} />
         </View>
+
+        {isPreview ? (
+          <Pressable
+            onPress={requestExit}
+            accessibilityRole="button"
+            accessibilityLabel="正在查看原书依据，返回上次阅读位置"
+            style={({ pressed }) => [
+              styles.evidenceBar,
+              {
+                backgroundColor:
+                  paperTheme.key === 'night' ? 'rgba(234,228,215,0.10)' : colors.wash,
+                borderBottomColor: paperTheme.hairline,
+              },
+              pressed ? styles.pressed : null,
+            ]}
+          >
+            <View style={styles.evidenceBarBody}>
+              <SansText style={[styles.evidenceBarTitle, { color: paperTheme.ink }]}>
+                正在查看原书依据 · 返回上次阅读位置
+              </SansText>
+              <SansText
+                numberOfLines={1}
+                style={[styles.evidenceBarMeta, { color: paperTheme.ink2 }]}
+              >
+                {evidenceReturnLabel !== undefined && evidenceReturnLabel.length > 0
+                  ? `${evidenceReturnLabel} · 退出不改动阅读进度`
+                  : '退出不会改动阅读进度与最远读到'}
+              </SansText>
+            </View>
+            <ChevronRight size={17} strokeWidth={1.9} color={paperTheme.ink2} />
+          </Pressable>
+        ) : null}
 
         {/* 正文：单份 FlatList，绝不复制两棵大列表。 */}
         <FlatList
@@ -1157,7 +1748,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
                   }}
                 />
               </PanelShell>
-            ) : (
+            ) : panel === 'appearance' ? (
               <PanelShell title="外观与纸色" theme={paperTheme} bottomInset={insets.bottom}>
                 <View style={styles.paperRow}>
                   {PAPER_OPTIONS.map((option) => {
@@ -1269,34 +1860,77 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
                     </Pressable>
                   </View>
                 </View>
-                <View style={[styles.panelHairlineInner, { backgroundColor: paperTheme.hairline }]} />
-                <Pressable
-                  onPress={() => {
-                    if (!confirmReset) {
-                      setConfirmReset(true);
-                      return;
-                    }
-                    performReset();
-                  }}
-                  accessibilityRole="button"
-                  accessibilityLabel={confirmReset ? '确认从头重读' : '从头重读'}
-                  style={({ pressed }) => [styles.resetRow, pressed ? styles.pressed : null]}
-                >
-                  <SansText
-                    style={{
-                      fontSize: 13.5,
-                      lineHeight: 18,
-                      fontWeight: confirmReset ? '600' : '400',
-                      color: confirmReset ? colors.warning : paperTheme.ink2,
-                    }}
-                  >
-                    {confirmReset ? '确认从头重读' : '从头重读'}
-                  </SansText>
-                  <SansText style={{ fontSize: 11.5, lineHeight: 15, color: paperTheme.ink2 }}>
-                    {confirmReset ? '再点一次即清零进度' : '回到第一章开头'}
-                  </SansText>
-                </Pressable>
+                {/* 只读查阅时隐藏「从头重读」：绝不让人在查阅层误重置阅读进度。 */}
+                {isPreview ? null : (
+                  <>
+                    <View style={[styles.panelHairlineInner, { backgroundColor: paperTheme.hairline }]} />
+                    <Pressable
+                      onPress={() => {
+                        if (!confirmReset) {
+                          setConfirmReset(true);
+                          return;
+                        }
+                        performReset();
+                      }}
+                      accessibilityRole="button"
+                      accessibilityLabel={confirmReset ? '确认从头重读' : '从头重读'}
+                      style={({ pressed }) => [styles.resetRow, pressed ? styles.pressed : null]}
+                    >
+                      <SansText
+                        style={{
+                          fontSize: 13.5,
+                          lineHeight: 18,
+                          fontWeight: confirmReset ? '600' : '400',
+                          color: confirmReset ? colors.warning : paperTheme.ink2,
+                        }}
+                      >
+                        {confirmReset ? '确认从头重读' : '从头重读'}
+                      </SansText>
+                      <SansText style={{ fontSize: 11.5, lineHeight: 15, color: paperTheme.ink2 }}>
+                        {confirmReset ? '再点一次即清零进度' : '回到第一章开头'}
+                      </SansText>
+                    </Pressable>
+                  </>
+                )}
               </PanelShell>
+            ) : panel === 'paragraph' && paragraphTarget !== null ? (
+              <ParagraphActionsPanel
+                key={`${chapterIndex}:${paragraphTarget.paragraphIndex}`}
+                theme={paperTheme}
+                insetsBottom={insets.bottom}
+                target={paragraphTarget}
+                busy={highlightBusy}
+                onToggleFavorite={handleToggleFavorite}
+                onToggleShared={handleToggleShared}
+                onSaveNote={handleSaveNote}
+                onDelete={() => {
+                  const active = paragraphTarget.highlight;
+                  if (active !== null) {
+                    handleDeleteHighlight(active.id);
+                  }
+                }}
+                {...(onAskAiCompanion === undefined
+                  ? {}
+                  : {
+                      onAskAiCompanion: () => {
+                        onAskAiCompanion({
+                          chapterIndex: paragraphTarget.chapterIndex,
+                          paragraphIndex: paragraphTarget.paragraphIndex,
+                          quote: paragraphTarget.quote,
+                          highlightId: paragraphTarget.highlight?.id ?? null,
+                        });
+                      },
+                    })}
+              />
+            ) : (
+              <ChapterNotesPanel
+                theme={paperTheme}
+                insetsBottom={insets.bottom}
+                title={notesScope === 'summary' ? '本章批注汇总' : '本章全部批注'}
+                records={notesPanelRecords}
+                readOnly={isPreview}
+                onDelete={handleDeleteHighlight}
+              />
             )}
           </View>
         )}
@@ -1385,6 +2019,12 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14,
     borderRadius: radii.full,
     borderWidth: 1,
+  },
+  footPreviewRow: {
+    minHeight: TOUCH,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 14,
   },
   scrim: {
     position: 'absolute',
@@ -1487,6 +2127,113 @@ const styles = StyleSheet.create({
     columnGap: 12,
     paddingHorizontal: 22,
     paddingBottom: 6,
+  },
+  evidenceBar: {
+    minHeight: TOUCH,
+    flexDirection: 'row',
+    alignItems: 'center',
+    columnGap: 12,
+    paddingHorizontal: BODY_PADDING_H,
+    paddingVertical: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  evidenceBarBody: {
+    flex: 1,
+    rowGap: 2,
+  },
+  evidenceBarTitle: {
+    fontSize: 13.5,
+    lineHeight: 19,
+    fontWeight: '600',
+  },
+  evidenceBarMeta: {
+    fontSize: 11.5,
+    lineHeight: 16,
+  },
+  paragraphGap: {
+    marginBottom: PARAGRAPH_GAP,
+  },
+  paragraphPressed: {
+    opacity: 0.86,
+  },
+  paragraphWrap: {
+    position: 'relative',
+  },
+  paragraphMarker: {
+    position: 'absolute',
+    left: -12,
+    top: 4,
+    bottom: 4,
+    width: 3,
+    borderRadius: 2,
+  },
+  paragraphBody: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    marginHorizontal: -10,
+  },
+  evidenceLabel: {
+    fontSize: 10.5,
+    lineHeight: 14,
+    fontWeight: '700',
+    letterSpacing: 1.1,
+    marginBottom: 6,
+  },
+  evidenceQuote: {
+    fontSize: 12.5,
+    lineHeight: 18,
+    marginTop: 8,
+  },
+  noteBubble: {
+    marginTop: 8,
+    borderWidth: 1,
+    borderRadius: radii.well,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    rowGap: 3,
+  },
+  noteEyebrow: {
+    fontSize: 10.5,
+    lineHeight: 14,
+    fontWeight: '600',
+    letterSpacing: 0.5,
+  },
+  noteText: {
+    fontSize: 13,
+    lineHeight: 19,
+  },
+  chapterEyebrowRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    columnGap: 12,
+  },
+  chapterNotesKey: {
+    minHeight: 32,
+    minWidth: TOUCH,
+    alignItems: 'flex-end',
+    justifyContent: 'center',
+  },
+  summaryHint: {
+    minHeight: TOUCH,
+    flexDirection: 'row',
+    alignItems: 'center',
+    columnGap: 10,
+    borderWidth: 1,
+    borderRadius: radii.well,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    marginTop: 14,
+  },
+  summaryHintBody: {
+    flex: 1,
+    rowGap: 2,
+  },
+  summaryHintDismiss: {
+    minHeight: 32,
+    minWidth: 40,
+    alignItems: 'flex-end',
+    justifyContent: 'center',
   },
   disabled: {
     opacity: 0.4,

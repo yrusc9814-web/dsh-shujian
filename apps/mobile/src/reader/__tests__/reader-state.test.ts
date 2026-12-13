@@ -13,6 +13,7 @@ import {
   clampReaderFontSize,
   resolvePersistParagraphIndex,
   resolveReaderEntry,
+  resolveReaderMode,
   stepReaderFontSize,
 } from '../reader-state';
 
@@ -147,6 +148,59 @@ describe('resolveReaderEntry：目录点击指定章', () => {
     expect(
       resolveReaderEntry({ kind: 'chapter', chapterIndex: -4 }, progress(), CHAPTERS).chapterIndex,
     ).toBe(0);
+  });
+});
+
+describe('resolveReaderEntry / resolveReaderMode：原书依据只读查阅', () => {
+  it('evidence 落到目标章节目标段落，永不恢复像素偏移', () => {
+    const target = resolveReaderEntry(
+      { kind: 'evidence', chapterIndex: 2, paragraphIndex: 5 },
+      progress({
+        resume: { resetEpoch: 0, chapterIndex: 1, paragraphIndex: 1 },
+        localScrollOffset: 260,
+      }),
+      CHAPTERS,
+    );
+    expect(target).toEqual({ chapterIndex: 2, paragraphIndex: 5, restoreScrollOffset: 0 });
+  });
+
+  it('省略段落时落章首；越界段落与章节都被钳制', () => {
+    expect(
+      resolveReaderEntry({ kind: 'evidence', chapterIndex: 1 }, progress(), CHAPTERS),
+    ).toEqual({ chapterIndex: 1, paragraphIndex: 0, restoreScrollOffset: 0 });
+    expect(
+      resolveReaderEntry(
+        { kind: 'evidence', chapterIndex: 99, paragraphIndex: 99 },
+        progress(),
+        CHAPTERS,
+      ),
+    ).toEqual({ chapterIndex: 2, paragraphIndex: 6, restoreScrollOffset: 0 });
+    expect(
+      resolveReaderEntry({ kind: 'evidence', chapterIndex: -3, paragraphIndex: -1 }, progress(), CHAPTERS),
+    ).toEqual({ chapterIndex: 0, paragraphIndex: 0, restoreScrollOffset: 0 });
+  });
+
+  it('evidence 请求与前序续读进度完全解耦：进度快照不变', () => {
+    const before = progress({
+      resume: { resetEpoch: 0, chapterIndex: 1, paragraphIndex: 1 },
+      furthest: { resetEpoch: 0, chapterIndex: 1, paragraphIndex: 1 },
+      localScrollOffset: 260,
+    });
+    const snapshot = JSON.stringify(before);
+    resolveReaderEntry({ kind: 'evidence', chapterIndex: 3, paragraphIndex: 2 }, before, CHAPTERS);
+    expect(JSON.stringify(before)).toBe(snapshot);
+    // 退出查阅后再续读，仍 100% 回到原章节与原像素偏移。
+    expect(resolveReaderEntry({ kind: 'continue' }, before, CHAPTERS)).toEqual({
+      chapterIndex: 1,
+      paragraphIndex: 1,
+      restoreScrollOffset: 260,
+    });
+  });
+
+  it('只有 evidence 请求进只读查阅模式', () => {
+    expect(resolveReaderMode({ kind: 'evidence', chapterIndex: 0 })).toBe('evidence_preview');
+    expect(resolveReaderMode({ kind: 'continue' })).toBe('reading');
+    expect(resolveReaderMode({ kind: 'chapter', chapterIndex: 1 })).toBe('reading');
   });
 });
 

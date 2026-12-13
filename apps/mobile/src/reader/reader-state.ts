@@ -1,10 +1,12 @@
 /**
- * 阅读器落点与进度语义纯函数（VAN-241）。
+ * 阅读器落点与进度语义纯函数（VAN-241 / VAN-242）。
  *
  * 与 UI 解耦，便于确定性单测：
  * - 字号常量与钳制直接复用 `db/app-meta` 的持久化口径（唯一真源，绝不重复定义）；
  * - `clampChapterIndex` / `clampParagraphIndex`：把持久化里的脏值钳到有效范围；
- * - `resolveReaderEntry`：继续阅读用 `resume` 落点并恢复本机像素偏移，目录点击直接章首；
+ * - `resolveReaderEntry`：继续阅读用 `resume` 落点并恢复本机像素偏移，目录点击直接章首，
+ *   原书依据查阅落到指定章节 / 段落且永不恢复偏移；
+ * - `resolveReaderMode`：打开请求决定只读查阅模式还是正常阅读模式；
  * - `resolvePersistParagraphIndex`：读到全书末尾时给出 100% 完读的落库口径。
  */
 import {
@@ -13,7 +15,7 @@ import {
   READER_FONT_SIZE_MIN,
   clampReaderFontSize,
 } from '../db/app-meta';
-import type { ReaderProgressState } from '../db/reader-store';
+import type { ReaderOpenMode, ReaderProgressState } from '../db/reader-store';
 
 export {
   READER_FONT_SIZE_DEFAULT as READER_FONT_DEFAULT,
@@ -22,10 +24,25 @@ export {
   clampReaderFontSize,
 };
 
-/** 阅读器打开请求：继续阅读 / 指定章节。 */
+/**
+ * 阅读器打开请求。
+ *
+ * - `continue`：从 `resume` 续读（详情页「继续阅读」）；
+ * - `chapter`：目录直跳章首；
+ * - `evidence`：刷题 / 知识卡的「查看原书依据」只读查阅，永不改写阅读进度。
+ */
 export type ReaderOpenRequest =
   | { readonly kind: 'continue' }
-  | { readonly kind: 'chapter'; readonly chapterIndex: number };
+  | { readonly kind: 'chapter'; readonly chapterIndex: number }
+  | {
+      readonly kind: 'evidence';
+      readonly chapterIndex: number;
+      readonly paragraphIndex?: number;
+      /** 题包里的原引文，供查阅层展示 / 需精确落段时参考。 */
+      readonly evidenceQuote?: string;
+      /** 返回条的来源文案（如「返回刚才那道题」）。 */
+      readonly returnLabel?: string;
+    };
 
 /** 章节的最小结构（只需要索引与段数）。 */
 export interface ReaderChapterLike {
@@ -76,7 +93,8 @@ export function clampParagraphIndex(paragraphIndex: number, paragraphCount: numb
  * - 继续阅读：章节取 `resume.chapterIndex`（越界钳到有效章），段落取
  *   `resume.paragraphIndex`（越界钳到该章最后一段）；只有「续读章正好是恢复章」时
  *   才恢复本机像素偏移，跨章恢复时从章首开始以免错位；
- * - 目录点击：直接章首，不恢复偏移。
+ * - 目录点击：直接章首，不恢复偏移；
+ * - 原书依据：落到目标章节的目标段落（缺省段首、越界钳制），永不恢复偏移。
  */
 export function resolveReaderEntry(
   request: ReaderOpenRequest,
@@ -89,6 +107,15 @@ export function resolveReaderEntry(
   if (request.kind === 'chapter') {
     const chapterIndex = clampChapterIndex(request.chapterIndex, chapters.length);
     return { chapterIndex, paragraphIndex: 0, restoreScrollOffset: 0 };
+  }
+  if (request.kind === 'evidence') {
+    const chapterIndex = clampChapterIndex(request.chapterIndex, chapters.length);
+    const chapter = chapters[chapterIndex];
+    const paragraphIndex = clampParagraphIndex(
+      request.paragraphIndex ?? 0,
+      chapter?.paragraphCount ?? 0,
+    );
+    return { chapterIndex, paragraphIndex, restoreScrollOffset: 0 };
   }
   const resume = progress.resume;
   const chapterIndex = clampChapterIndex(resume.chapterIndex, chapters.length);
@@ -103,6 +130,16 @@ export function resolveReaderEntry(
     restoreScrollOffset:
       chapterIndex === resume.chapterIndex ? Math.max(0, progress.localScrollOffset) : 0,
   };
+}
+
+/**
+ * 打开请求 → 阅读器模式。
+ *
+ * `evidence` 一律进 `evidence_preview`（只读查阅，绝不写进度）；
+ * 其余请求都是正常阅读。
+ */
+export function resolveReaderMode(request: ReaderOpenRequest): ReaderOpenMode {
+  return request.kind === 'evidence' ? 'evidence_preview' : 'reading';
 }
 
 /**

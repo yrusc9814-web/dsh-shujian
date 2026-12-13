@@ -603,6 +603,29 @@ export async function readDailyReadingSeconds(
   return Math.max(0, Math.floor(row?.active_seconds ?? 0));
 }
 
+/** 当日计时状态：累计秒数 + 已发出的积分事件 id（同日唯一）。 */
+export interface DailyReadingState {
+  readonly activeSeconds: number;
+  readonly rewardClientEventId: string | null;
+}
+
+/**
+ * 只读当日计时与领奖状态（不写库）。
+ *
+ * 阅读器用它决定前台计时刷库节奏：已领奖后回到 5 秒批处理，
+ * 未领奖时才按每秒判定是否跨过门槛。
+ */
+export async function readDailyReadingState(
+  driver: SqliteDriver,
+  localDate: string,
+): Promise<DailyReadingState> {
+  const row = await readDailyRow(driver, localDateSchema.parse(localDate));
+  return {
+    activeSeconds: Math.max(0, Math.floor(row?.active_seconds ?? 0)),
+    rewardClientEventId: row?.reward_client_event_id ?? null,
+  };
+}
+
 /**
  * 累计前台有效阅读秒数。
  *

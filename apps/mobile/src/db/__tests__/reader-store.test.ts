@@ -21,6 +21,7 @@ import {
 } from '../reader-store';
 import type { SqliteDriver } from '../driver';
 import { openNodeSqliteTestDriver } from './node-sqlite-driver';
+import { resolveReaderEntry, resolveReaderMode } from '../../reader/reader-state';
 
 const BOOK_ID = 'reader-book';
 const LOCAL_DATE = '2026-12-13';
@@ -380,6 +381,74 @@ describe('双进度锚点：resume 可回翻，furthest 只进不退', () => {
       });
       expect(await readOutbox(driver)).toHaveLength(0);
       expect((await listLibraryBooks(driver))[0]?.progress).toBe(0);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('证据查阅闭环：跨章 evidence 不污染，退出后 continue 精准回到第 2 章第 3 段', async () => {
+    const driver = await openReaderFixture();
+    try {
+      // 1) 正常阅读到第 2 章（chapterIndex = 1）第 3 段，滚动偏移 260。
+      await saveReaderProgress(driver, {
+        bookId: BOOK_ID,
+        chapterIndex: 1,
+        paragraphIndex: 3,
+        localScrollOffset: 260,
+        localDate: LOCAL_DATE,
+        nowMs: 2_000,
+      });
+      const pctBefore = (await getBookDetail(driver, BOOK_ID))?.progress ?? -1;
+      const countBefore = (await readOutbox(driver)).length;
+      const rowBefore = await readProgressRow(driver);
+
+      // 2) 用 evidence 请求跨到第 3 章第 2 段查阅，并在只读模式下尝试写进度。
+      const request = {
+        kind: 'evidence' as const,
+        chapterIndex: 3,
+        paragraphIndex: 2,
+      };
+      const session = await loadReaderSession(driver, BOOK_ID);
+      expect(session).not.toBeNull();
+      const entry = resolveReaderEntry(
+        request,
+        session!.progress,
+        session!.chapters.map((chapter) => ({
+          chapterIndex: chapter.chapterIndex,
+          paragraphCount: chapter.paragraphCount,
+        })),
+      );
+      expect(entry).toEqual({ chapterIndex: 3, paragraphIndex: 1, restoreScrollOffset: 0 });
+      expect(resolveReaderMode(request)).toBe('evidence_preview');
+
+      const previewed = await saveReaderProgress(driver, {
+        bookId: BOOK_ID,
+        chapterIndex: entry.chapterIndex,
+        paragraphIndex: entry.paragraphIndex,
+        localScrollOffset: 480,
+        localDate: LOCAL_DATE,
+        mode: resolveReaderMode(request),
+        nowMs: 3_000,
+      });
+      expect(previewed.applied).toBe(false);
+
+      // 3) 退出查阅后再 continue：仍然 100% 落在第 2 章第 3 段 + 260 像素。
+      const afterSession = await loadReaderSession(driver, BOOK_ID);
+      expect(afterSession).not.toBeNull();
+      const resumed = resolveReaderEntry(
+        { kind: 'continue' },
+        afterSession!.progress,
+        afterSession!.chapters.map((chapter) => ({
+          chapterIndex: chapter.chapterIndex,
+          paragraphCount: chapter.paragraphCount,
+        })),
+      );
+      expect(resumed).toEqual({ chapterIndex: 1, paragraphIndex: 3, restoreScrollOffset: 260 });
+
+      const rowAfter = await readProgressRow(driver);
+      expect(rowAfter).toEqual(rowBefore);
+      expect((await getBookDetail(driver, BOOK_ID))?.progress).toBe(pctBefore);
+      expect((await readOutbox(driver)).length).toBe(countBefore);
     } finally {
       await driver.close();
     }

@@ -1,0 +1,586 @@
+/**
+ * 阅读器内两张批注面板（VAN-242）。
+ *
+ * - `ParagraphActionsPanel`：段落操作与想法面板（收藏 / 共享 / 写想法 / 删除 / AI 预留位），
+ *   完整监听软键盘高度，把「保存想法」永远垫在输入法上方；
+ * - `ChapterNotesPanel`：本章批注汇总 / 本章全部批注，逐条列出原引文、想法与删除入口。
+ *
+ * 工艺红线：
+ * - 衬线文本一律 `<SerifText>` 且不传 fontWeight，描述文字用 `<SansText>`；
+ * - 圆角卡片不设 `overflow: 'hidden'`，描边宽度恒定，只换颜色；
+ * - 零阴影、零渐变、零模糊，颜色全部取自 `readerPaperThemes`。
+ */
+import { useCallback, useEffect, useState } from 'react';
+import type { ReactElement } from 'react';
+import { Keyboard, Pressable, ScrollView, StyleSheet, TextInput, View } from 'react-native';
+import type { ViewStyle } from 'react-native';
+import { Sparkles } from 'lucide-react-native';
+
+import { colors, radii, SansText, SerifText } from '../theme';
+import type { ReaderPaperTheme } from '../theme';
+import type { ChapterHighlightRecord, HighlightNoteRecord } from '../db/highlight-store';
+import {
+  READER_PANEL_MIN_TOUCH,
+  resolveInputHeight,
+  resolvePanelBottomPadding,
+} from './reader-panel-metrics';
+
+export {
+  READER_INPUT_COMPACT_HEIGHT,
+  READER_INPUT_MIN_HEIGHT,
+  READER_PANEL_MIN_TOUCH,
+  resolveInputHeight,
+  resolvePanelBottomPadding,
+} from './reader-panel-metrics';
+
+/** 面板最小触控热区。 */
+const TOUCH = READER_PANEL_MIN_TOUCH;
+
+/** 面板外壳：底部实底纸色 + 顶部大圆角 + 发丝线，底部内边距可被键盘抬高。 */
+function ReaderSheet({
+  theme,
+  insetsBottom,
+  keyboardHeight,
+  maxHeight,
+  children,
+}: {
+  readonly theme: ReaderPaperTheme;
+  readonly insetsBottom: number;
+  readonly keyboardHeight: number;
+  readonly maxHeight: ViewStyle['maxHeight'];
+  readonly children: ReactElement | readonly ReactElement[];
+}): ReactElement {
+  return (
+    <View
+      style={[
+        styles.sheet,
+        {
+          backgroundColor: theme.paper,
+          maxHeight,
+          paddingBottom: resolvePanelBottomPadding(insetsBottom, keyboardHeight),
+        },
+      ]}
+    >
+      <View style={[styles.hairline, { backgroundColor: theme.hairline }]} />
+      {children}
+    </View>
+  );
+}
+
+/** 键盘高度监听（Android 15 edge-to-edge 下必须动态垫高面板）。 */
+function useKeyboardHeight(): number {
+  const [height, setHeight] = useState(0);
+  useEffect(() => {
+    const show = Keyboard.addListener('keyboardDidShow', (event) => {
+      setHeight(Math.max(0, Math.round(event.endCoordinates.height)));
+    });
+    const hide = Keyboard.addListener('keyboardDidHide', () => {
+      setHeight(0);
+    });
+    return () => {
+      show.remove();
+      hide.remove();
+    };
+  }, []);
+  return height;
+}
+
+/** 取某来源的第一条批注正文。 */
+function noteBody(notes: readonly HighlightNoteRecord[], source: HighlightNoteRecord['source']): string {
+  return notes.find((note) => note.source === source)?.body ?? '';
+}
+
+/** 段落操作面板的选中目标。 */
+export interface ReaderParagraphTarget {
+  readonly chapterIndex: number;
+  readonly paragraphIndex: number;
+  readonly quote: string;
+  readonly highlight: ChapterHighlightRecord | null;
+}
+
+/** 段落操作与想法面板 props。 */
+export interface ParagraphActionsPanelProps {
+  readonly theme: ReaderPaperTheme;
+  readonly insetsBottom: number;
+  readonly target: ReaderParagraphTarget;
+  readonly busy: boolean;
+  readonly onToggleFavorite: () => void;
+  readonly onToggleShared: () => void;
+  readonly onSaveNote: (note: string) => void;
+  readonly onDelete: () => void;
+  /** VAN-243 预留：只有宿主传入时才渲染「问 AI 伴读」。 */
+  readonly onAskAiCompanion?: () => void;
+}
+
+/** 段落操作与想法面板。 */
+export function ParagraphActionsPanel({
+  theme,
+  insetsBottom,
+  target,
+  busy,
+  onToggleFavorite,
+  onToggleShared,
+  onSaveNote,
+  onDelete,
+  onAskAiCompanion,
+}: ParagraphActionsPanelProps): ReactElement {
+  const keyboardHeight = useKeyboardHeight();
+  const highlight = target.highlight;
+  const userNote = highlight === null ? '' : noteBody(highlight.notes, 'user');
+  const aiNotes =
+    highlight === null
+      ? []
+      : highlight.notes.filter((note) => note.source === 'ai_companion');
+  const [note, setNote] = useState(userNote);
+  const favorite = highlight?.isFavorite ?? false;
+  const shared = highlight?.sharedToClub ?? false;
+  const wellBackground =
+    theme.key === 'night' ? 'rgba(234,228,215,0.08)' : colors.wash;
+
+  const handleSave = useCallback(() => {
+    if (busy) {
+      return;
+    }
+    onSaveNote(note);
+  }, [busy, note, onSaveNote]);
+
+  return (
+    <ReaderSheet
+      theme={theme}
+      insetsBottom={insetsBottom}
+      keyboardHeight={keyboardHeight}
+      // 键盘弹起时收紧面板高度：360×800 dp 上「输入框 + 保存想法」完整露在键盘上方。
+      maxHeight={keyboardHeight > 0 ? '58%' : '88%'}
+    >
+      <ScrollView
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+        contentContainerStyle={styles.sheetContent}
+      >
+        <View style={styles.headRow}>
+          <SansText style={[styles.eyebrow, { color: theme.ink2 }]}>
+            {`第 ${target.chapterIndex + 1} 章 · 第 ${target.paragraphIndex + 1} 段`}
+          </SansText>
+          <SansText style={[styles.eyebrow, { color: theme.ink2 }]}>段落操作</SansText>
+        </View>
+        <SerifText
+          numberOfLines={keyboardHeight > 0 ? 1 : 3}
+          style={[styles.quote, { color: theme.ink }]}
+        >
+          {target.quote}
+        </SerifText>
+
+        {/* 键盘弹起时收起快捷动作与伴读块，把输入框和「保存想法」完整让到键盘上方。 */}
+        {keyboardHeight > 0 ? null : (
+          <View style={styles.quickRow}>
+            <Pressable
+              onPress={onToggleFavorite}
+              disabled={busy}
+              accessibilityRole="button"
+              accessibilityLabel={favorite ? '取消收藏这句金句' : '收藏这句金句'}
+              accessibilityState={{ selected: favorite, disabled: busy }}
+              style={({ pressed }) => [
+                styles.quickKey,
+                {
+                  borderColor: favorite ? theme.ink : theme.hairline,
+                  backgroundColor: favorite ? theme.hairline : 'transparent',
+                },
+                busy ? styles.disabled : null,
+                pressed ? styles.pressed : null,
+              ]}
+            >
+              <SansText
+                style={{
+                  fontSize: 13,
+                  lineHeight: 18,
+                  fontWeight: '600',
+                  color: favorite ? theme.ink : theme.ink2,
+                }}
+              >
+                {favorite ? '已收藏' : '收藏金句'}
+              </SansText>
+            </Pressable>
+            <Pressable
+              onPress={onToggleShared}
+              disabled={busy}
+              accessibilityRole="switch"
+              accessibilityLabel="共享到书院亲友圈"
+              accessibilityState={{ checked: shared, disabled: busy }}
+              style={({ pressed }) => [
+                styles.quickKey,
+                {
+                  borderColor: shared ? theme.ink : theme.hairline,
+                  backgroundColor: shared ? theme.hairline : 'transparent',
+                },
+                busy ? styles.disabled : null,
+                pressed ? styles.pressed : null,
+              ]}
+            >
+              <SansText
+                style={{
+                  fontSize: 13,
+                  lineHeight: 18,
+                  fontWeight: '600',
+                  color: shared ? theme.ink : theme.ink2,
+                }}
+              >
+                {shared ? '已共享到亲友圈' : '共享到亲友圈'}
+              </SansText>
+            </Pressable>
+            {onAskAiCompanion === undefined ? null : (
+              <Pressable
+                onPress={onAskAiCompanion}
+                accessibilityRole="button"
+                accessibilityLabel="问 AI 伴读"
+                style={({ pressed }) => [
+                  styles.quickKey,
+                  { borderColor: theme.hairline },
+                  pressed ? styles.pressed : null,
+                ]}
+              >
+                <Sparkles size={13} strokeWidth={1.9} color={theme.ink2} />
+                <SansText style={{ fontSize: 13, lineHeight: 18, color: theme.ink2 }}>
+                  问 AI 伴读
+                </SansText>
+              </Pressable>
+            )}
+          </View>
+        )}
+
+        {aiNotes.length === 0 || keyboardHeight > 0 ? null : (
+          <View style={[styles.aiBlock, { borderColor: theme.hairline }]}>
+            <SansText style={[styles.eyebrow, { color: theme.ink2 }]}>伴读回应</SansText>
+            {aiNotes.map((item) => (
+              <SansText key={item.id} style={[styles.aiBody, { color: theme.ink }]}>
+                {item.body}
+              </SansText>
+            ))}
+          </View>
+        )}
+
+        <SansText style={[styles.fieldLabel, { color: theme.ink2 }]}>
+          写下这一段的想法
+        </SansText>
+        <TextInput
+          value={note}
+          onChangeText={setNote}
+          multiline
+          placeholder="留空保存会清空这段想法"
+          placeholderTextColor={theme.ink2}
+          accessibilityLabel="写下这一段的读书想法"
+          maxFontSizeMultiplier={1}
+          style={[
+            styles.input,
+            {
+              backgroundColor: wellBackground,
+              borderColor: theme.hairline,
+              color: theme.ink,
+              height: resolveInputHeight(keyboardHeight),
+            },
+          ]}
+        />
+
+        <View style={styles.actionRow}>
+          <Pressable
+            onPress={handleSave}
+            disabled={busy}
+            accessibilityRole="button"
+            accessibilityLabel="保存想法"
+            accessibilityState={{ disabled: busy }}
+            style={({ pressed }) => [
+              styles.primaryKey,
+              { backgroundColor: theme.ink },
+              busy ? styles.disabled : null,
+              pressed ? styles.pressed : null,
+            ]}
+          >
+            <SansText style={[styles.primaryLabel, { color: theme.paper }]}>
+              {busy ? '正在保存…' : '保存想法'}
+            </SansText>
+          </Pressable>
+          {highlight === null ? null : (
+            <Pressable
+              onPress={onDelete}
+              disabled={busy}
+              accessibilityRole="button"
+              accessibilityLabel="删除这条划线与想法"
+              accessibilityState={{ disabled: busy }}
+              style={({ pressed }) => [
+                styles.deleteKey,
+                busy ? styles.disabled : null,
+                pressed ? styles.pressed : null,
+              ]}
+            >
+              <SansText style={[styles.deleteLabel, { color: colors.warning }]}>
+                删除划线
+              </SansText>
+            </Pressable>
+          )}
+        </View>
+      </ScrollView>
+    </ReaderSheet>
+  );
+}
+
+/** 本章批注面板 props。 */
+export interface ChapterNotesPanelProps {
+  readonly theme: ReaderPaperTheme;
+  readonly insetsBottom: number;
+  /** 面板标题（「本章批注汇总」/「本章全部批注」）。 */
+  readonly title: string;
+  readonly records: readonly ChapterHighlightRecord[];
+  readonly readOnly: boolean;
+  readonly onDelete: (highlightId: string) => void;
+}
+
+/** 本章批注汇总面板。 */
+export function ChapterNotesPanel({
+  theme,
+  insetsBottom,
+  title,
+  records,
+  readOnly,
+  onDelete,
+}: ChapterNotesPanelProps): ReactElement {
+  const keyboardHeight = 0;
+  return (
+    <ReaderSheet
+      theme={theme}
+      insetsBottom={insetsBottom}
+      keyboardHeight={keyboardHeight}
+      maxHeight="72%"
+    >
+      <View style={styles.headRow}>
+        <SansText style={[styles.eyebrow, { color: theme.ink2 }]}>
+          {`${records.length} 条批注`}
+        </SansText>
+        <SansText style={[styles.eyebrow, { color: theme.ink2 }]}>{title}</SansText>
+      </View>
+      {records.length === 0 ? (
+        <SansText style={[styles.empty, { color: theme.ink2 }]}>
+          这一章还没有历史批注。
+        </SansText>
+      ) : (
+        <ScrollView
+          style={styles.notesScroll}
+          showsVerticalScrollIndicator={false}
+          contentContainerStyle={styles.notesContent}
+        >
+          {records.map((record) => {
+            const userNote = noteBody(record.notes, 'user');
+            const aiNotes = record.notes.filter((item) => item.source === 'ai_companion');
+            return (
+              <View key={record.id} style={[styles.noteCard, { borderColor: theme.hairline }]}>
+                <SansText style={[styles.eyebrow, { color: theme.ink2 }]}>
+                  {record.detachedToChapterSummary
+                    ? `原第 ${record.paragraphIndex + 1} 段 · 更新前的批注`
+                    : `第 ${record.paragraphIndex + 1} 段`}
+                </SansText>
+                <SansText style={[styles.noteQuote, { color: theme.ink }]}>
+                  {record.quote}
+                </SansText>
+                {userNote.length === 0 ? null : (
+                  <SansText style={[styles.noteBody, { color: theme.ink }]}>
+                    {`我的想法：${userNote}`}
+                  </SansText>
+                )}
+                {aiNotes.map((item) => (
+                  <SansText key={item.id} style={[styles.noteBody, { color: theme.ink }]}>
+                    {`伴读：${item.body}`}
+                  </SansText>
+                ))}
+                <View style={styles.noteFoot}>
+                  <SansText style={[styles.eyebrow, { color: theme.ink2 }]}>
+                    {record.isFavorite ? '已收藏' : '未收藏'}
+                    {record.sharedToClub ? ' · 已共享到亲友圈' : ''}
+                  </SansText>
+                  {readOnly ? null : (
+                    <Pressable
+                      onPress={() => {
+                        onDelete(record.id);
+                      }}
+                      accessibilityRole="button"
+                      accessibilityLabel={`删除第 ${record.paragraphIndex + 1} 段的划线与想法`}
+                      hitSlop={8}
+                      style={({ pressed }) => [
+                        styles.noteDelete,
+                        pressed ? styles.pressed : null,
+                      ]}
+                    >
+                      <SansText style={[styles.deleteLabel, { color: colors.warning }]}>
+                        删除
+                      </SansText>
+                    </Pressable>
+                  )}
+                </View>
+              </View>
+            );
+          })}
+        </ScrollView>
+      )}
+    </ReaderSheet>
+  );
+}
+
+const styles = StyleSheet.create({
+  sheet: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    borderTopLeftRadius: radii.sheet,
+    borderTopRightRadius: radii.sheet,
+    paddingTop: 2,
+  },
+  hairline: {
+    height: StyleSheet.hairlineWidth,
+    marginHorizontal: 18,
+  },
+  sheetContent: {
+    paddingHorizontal: 22,
+    paddingTop: 14,
+    paddingBottom: 8,
+  },
+  headRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    columnGap: 12,
+  },
+  eyebrow: {
+    fontSize: 11,
+    lineHeight: 15,
+    fontWeight: '600',
+    letterSpacing: 0.6,
+  },
+  quote: {
+    fontSize: 15,
+    lineHeight: 23,
+    marginTop: 8,
+    marginBottom: 14,
+  },
+  quickRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    columnGap: 8,
+    rowGap: 8,
+    marginBottom: 14,
+  },
+  quickKey: {
+    minHeight: TOUCH,
+    flexDirection: 'row',
+    alignItems: 'center',
+    columnGap: 6,
+    paddingHorizontal: 14,
+    borderRadius: radii.full,
+    borderWidth: 1,
+  },
+  aiBlock: {
+    borderWidth: 1,
+    borderRadius: radii.well,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    marginBottom: 14,
+    rowGap: 6,
+  },
+  aiBody: {
+    fontSize: 14,
+    lineHeight: 22,
+  },
+  fieldLabel: {
+    fontSize: 12.5,
+    lineHeight: 17,
+    fontWeight: '600',
+    marginBottom: 8,
+  },
+  input: {
+    borderWidth: 1,
+    borderRadius: radii.well,
+    paddingHorizontal: 14,
+    paddingTop: 12,
+    paddingBottom: 12,
+    fontSize: 15,
+    lineHeight: 23,
+    textAlignVertical: 'top',
+  },
+  actionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    columnGap: 12,
+    marginTop: 14,
+  },
+  primaryKey: {
+    minHeight: TOUCH,
+    flexGrow: 1,
+    flexBasis: 160,
+    borderRadius: radii.full,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 20,
+  },
+  primaryLabel: {
+    fontSize: 14,
+    lineHeight: 19,
+    fontWeight: '600',
+  },
+  deleteKey: {
+    minHeight: TOUCH,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 12,
+  },
+  deleteLabel: {
+    fontSize: 13,
+    lineHeight: 18,
+    fontWeight: '600',
+  },
+  empty: {
+    fontSize: 13.5,
+    lineHeight: 21,
+    paddingHorizontal: 22,
+    paddingVertical: 18,
+  },
+  notesScroll: {
+    flexGrow: 0,
+  },
+  notesContent: {
+    paddingHorizontal: 18,
+    paddingTop: 6,
+    paddingBottom: 8,
+    rowGap: 10,
+  },
+  noteCard: {
+    borderWidth: 1,
+    borderRadius: radii.well,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    rowGap: 6,
+  },
+  noteQuote: {
+    fontSize: 14,
+    lineHeight: 22,
+  },
+  noteBody: {
+    fontSize: 13.5,
+    lineHeight: 21,
+  },
+  noteFoot: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    columnGap: 12,
+    minHeight: 32,
+  },
+  noteDelete: {
+    minHeight: 32,
+    minWidth: TOUCH,
+    alignItems: 'flex-end',
+    justifyContent: 'center',
+  },
+  disabled: {
+    opacity: 0.4,
+  },
+  pressed: {
+    opacity: 0.7,
+  },
+});

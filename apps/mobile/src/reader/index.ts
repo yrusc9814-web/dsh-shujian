@@ -17,6 +17,7 @@ export {
   READER_FONT_MIN,
   resolvePersistParagraphIndex,
   resolveReaderEntry,
+  resolveReaderMode,
   stepReaderFontSize,
 } from './reader-state';
 export type { ReaderChapterLike, ReaderEntryTarget, ReaderOpenRequest } from './reader-state';
