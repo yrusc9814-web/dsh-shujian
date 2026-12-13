@@ -160,8 +160,12 @@ export function AiCompanionSheet({
       enableDynamicSizing={false}
       enablePanDownToClose
       enableOverDrag={false}
-      keyboardBehavior="interactive"
-      android_keyboardInputMode="adjustResize"
+      // 与新建抽屉（MultiDetentSpringSheet）同一套已在真机验证过的参数：
+      // extend 把抽屉抬到最高吸附点，adjustPan 由系统平移；
+      // 360×800 dp 上输入框与「发送提问」不会被输入法遮挡。
+      keyboardBehavior="extend"
+      keyboardBlurBehavior="restore"
+      android_keyboardInputMode="adjustPan"
       backdropComponent={renderBackdrop}
       backgroundStyle={{ backgroundColor: theme.paper }}
       handleIndicatorStyle={{ backgroundColor: theme.ink2, width: 40 }}
