@@ -48,6 +48,16 @@ import Animated, {
 import { lockBootTiming, type BootTiming } from '../src/probe/boot-timing';
 import { runSqliteWalProbe, type SqliteProbeResult } from '../src/probe/sqlite';
 import { round1 } from '../src/probe/stats';
+import { pickImportFile } from '../src/library/file-picker';
+import { useLibrary } from '../src/library/use-library';
+import {
+  toBookDetailItem,
+  toShelfMorphBook,
+  toVinylShelfBook,
+  withBookDetail,
+} from '../src/library/view-model';
+import { getErrorCopy } from '@glint/core';
+import type { LibraryBookSummary } from '../src/db/library-store';
 import {
   BaizeTabBar,
   BookDetailContent,
@@ -63,6 +73,7 @@ import {
   GridToListLayoutMorph,
   GlyphTile,
   Hairline,
+  ImportProgressCard,
   InsetCover,
   KeyCapsule,
   MultiDetentSpringSheet,
@@ -83,7 +94,6 @@ import {
   ArcCardDeckFanPicker,
   Vinyl3dPerspectiveShelf,
   AnimatedLeaderboardScoreText,
-  DEFAULT_VINYL_SHELF_BOOKS,
   HeartParticleSprayBurst,
   MotionBlurRollingCounter,
   ObsidianMilestoneBadge3D,
@@ -95,6 +105,8 @@ import type {
   BaizeTabSlotKey,
   BookDetailItem,
   MultiDetentSpringSheetHandle,
+  SheetImportJob,
+  SheetImportKind,
   VinylShelfBook,
 } from '../src/components';
 import {
@@ -112,53 +124,6 @@ const SHEET_FEED_PADDING = 20;
 
 /** 模拟经典三键导航时的底部安全区高度（dp）。 */
 const THREE_KEY_NAV_INSET = 48;
-
-/** 20 册统一目录的分页数（确定性夹具，按 DEFAULT_VINYL_SHELF_BOOKS 下标对齐）。 */
-const CATALOG_PAGE_COUNTS = [210,186,168,152,240,296,178,204,232,190,224,160,172,148,258,280,196,266,320,208] as const;
-/** 20 册统一目录的笔记数。 */
-const CATALOG_NOTE_COUNTS = [4,7,2,5,3,6,1,8,3,2,4,5,2,3,6,1,4,2,5,3] as const;
-/** 20 册一试读节选（只用规范简体中文，GB2312 常用字）。 */
-const CATALOG_EXCERPTS: Readonly<Record<string, string>> = {
-  'shan-yue-ji': '我生怕自己并非明珠，故不敢刻苦琢磨；又半信自己是块美玉，故不肯与瓦砾为伍。',
-  'ren-jian-cao-mu': '如果你来访我，我不在，请和我门外的花坐一会儿。',
-  'bian-cheng': '这个人也许永远不回来了，也许明天回来！',
-  'bei-ying': '我与父亲不相见已二年余了，我最不能忘记的是他的背影。',
-  'ya-she-xiao-pin': '雅舍最宜月夜，地势较高，得月较先。',
-  'wei-cheng': '婚姻是一座围城，城外的人想进去，城里的人想出来。',
-  'yue-xia-xiao-jing': '月光如流水一般，静静地泻在这一片叶子和花上。',
-  'deng-xia-man-bi': '我们自古以来，就有埋头苦干的人，有拼命硬干的人。',
-  'zhao-hua-xi-shi': '我家的后面有一个很大的园，相传叫作百草园。',
-  'na-han': '希望是本无所谓有，无所谓无的。',
-  'luo-tuo-xiang-zi': '他没有什么模样，使他可爱的是脸上的精神。',
-  'gu-xiang': '其实地上本没有路，走的人多了，也便成了路。',
-  'xiao-ju-deng': '这盏小桔灯，实在照不了多远。',
-  'ji-xiao-du-zhe': '母亲，你是荷叶，我是红莲。',
-  'xiang-xing-san-ji': '我行过许多地方的桥，看过许多次数的云。',
-  'bai-yang-dian-ji-shi': '月亮升起来，院子里凉爽得很。',
-  'shou-jie': '明海出家已经四年了。',
-  'qi-wang': '棋呆子下棋的时候，眼里没有别人。',
-  'ping-fan-de-shi-jie': '生活不能等待别人来安排。',
-  'hu-lan-he-chuan': '祖父戴一个大草帽，我戴一个小草帽。',
-};
-/** 统一 20 册书籍目录：今日 / 书房 / 详情三处共用同一份数据。 */
-const CATALOG_BOOKS: readonly BookDetailItem[] = DEFAULT_VINYL_SHELF_BOOKS.map((book, index) => {
-  const totalPages = CATALOG_PAGE_COUNTS[index] ?? 210;
-  const notesCount = CATALOG_NOTE_COUNTS[index] ?? 3;
-  const percent = Math.round(book.progress * 100);
-  return {
-    bookId: book.bookId,
-    title: book.title,
-    author: book.author,
-    progress: book.progress,
-    caption: percent >= 100 ? '已读完' : `读了 ${Math.round(book.progress * totalPages)} 页`,
-    totalPages,
-    notesCount,
-    intro: book.intro,
-    excerpt: CATALOG_EXCERPTS[book.bookId] ?? CATALOG_EXCERPTS['shan-yue-ji'] ?? '',
-    hue: book.hue,
-    motif: book.motif,
-  };
-});
 
 /** 今日待办夹具：done 决定勾环初始状态。 */
 interface TodoFixture {
@@ -428,9 +393,15 @@ function TodayTab({
           }
         />
         <Hairline style={styles.sectionDivider} />
-        <SectionHead title="书架" count="四册" />
+        <SectionHead title="书架" count={`${books.length} 册`} />
         <View style={styles.sectionGap}>
-          <ShelfGrid books={books} onSelect={onOpenBook} />
+          {books.length === 0 ? (
+            <SansText variant="meta" style={styles.shelfEmpty}>
+              书架还空着。导入第一本书后，这里会同步显示。
+            </SansText>
+          ) : (
+            <ShelfGrid books={books} onSelect={onOpenBook} />
+          )}
         </View>
         <Hairline style={styles.sectionDivider} />
         <SectionHead title="今日待办" count={`${doneIds.length} / ${TODOS.length}`} />
@@ -462,49 +433,61 @@ function TodayTab({
   );
 }
 
-/** 书房页：SheetBar + 3D 透视书架（二十册）+ 网格到列表形变（前八册），点选进详情覆盖层。 */
+/** 书房页：真实藏书 3D 透视书架 + 海报架/详单形变 + 非阻塞导入进度卡。 */
 function LibraryTab({
   books,
   onOpenBook,
+  importJob,
+  onCancelImport,
 }: {
-  readonly books: readonly BookDetailItem[];
-  readonly onOpenBook: (book: BookDetailItem) => void;
+  readonly books: readonly LibraryBookSummary[];
+  readonly onOpenBook: (bookId: string) => void;
+  readonly importJob: SheetImportJob | null;
+  readonly onCancelImport: () => void;
 }): React.JSX.Element {
-  const [focusedId, setFocusedId] = useState<string>(() => books[0]?.bookId ?? '');
-  const focusedBook = books.find((b) => b.bookId === focusedId) ?? books[0];
+  const [focusedId, setFocusedId] = useState<string>(() => books[0]?.id ?? '');
+  const focusedBook = books.find((b) => b.id === focusedId) ?? books[0];
+
+  // 藏书动态增删时把焦点钳制回真实存在的书，避免 3D 书架越界。
+  useEffect(() => {
+    if (books.length === 0) {
+      setFocusedId('');
+      return;
+    }
+    if (!books.some((book) => book.id === focusedId)) {
+      setFocusedId(books[0]?.id ?? '');
+    }
+  }, [books, focusedId]);
+
+  const vinylBooks = useMemo(() => books.map(toVinylShelfBook), [books]);
+  const morphBooks = useMemo(() => books.map(toShelfMorphBook), [books]);
 
   /** 3D 书架焦点跨册：只记录当前居中书目，供 SheetBar 的详情入口使用。 */
   const handleVinylFocus = useCallback((book: VinylShelfBook) => {
     setFocusedId(book.bookId);
   }, []);
 
-  /** 3D 书架点按：按 bookId 找回目录书目后打开详情覆盖层。 */
+  /** 3D 书架点按：直接按 bookId 打开详情覆盖层。 */
   const handleVinylSelect = useCallback(
     (book: VinylShelfBook) => {
-      const matched = books.find((b) => b.bookId === book.bookId);
-      if (matched !== undefined) {
-        onOpenBook(matched);
-      }
+      onOpenBook(book.bookId);
     },
-    [books, onOpenBook],
+    [onOpenBook],
   );
 
   /** SheetBar 圆键：打开当前居中书目的详情覆盖层。 */
   const handleOpenFocused = useCallback(() => {
     if (focusedBook !== undefined) {
-      onOpenBook(focusedBook);
+      onOpenBook(focusedBook.id);
     }
   }, [focusedBook, onOpenBook]);
 
-  /** 详单架点选：按 bookId 找回目录书目后交给统一打开回调。 */
+  /** 详单架点选：把 bookId 交给统一打开回调。 */
   const handleSelectMorphBook = useCallback(
     (bookId: string) => {
-      const matched = books.find((b) => b.bookId === bookId);
-      if (matched !== undefined) {
-        onOpenBook(matched);
-      }
+      onOpenBook(bookId);
     },
-    [books, onOpenBook],
+    [onOpenBook],
   );
 
   return (
@@ -526,21 +509,40 @@ function LibraryTab({
       }
     >
       <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollBody}>
-        <SectionHead title="最近在读" count="二十册" />
+        {/* 导入 / 题包对齐期间：书房顶部常驻紧凑进度卡，可自由滚动、可一键取消。 */}
+        {importJob === null ? null : (
+          <View style={styles.importBanner}>
+            <ImportProgressCard job={importJob} onCancel={onCancelImport} />
+          </View>
+        )}
+        <SectionHead title="最近在读" count={`${books.length} 册`} />
         <View style={styles.shelfSectionGap}>
-          <Vinyl3dPerspectiveShelf
-            initialIndex={0}
-            onFocusChange={handleVinylFocus}
-            onSelectBook={handleVinylSelect}
-          />
+          {books.length === 0 ? (
+            <SansText variant="meta" style={styles.shelfEmpty}>
+              书架还空着。点底栏中间的「+」，导入一本电子书或粘贴一段长文。
+            </SansText>
+          ) : (
+            <Vinyl3dPerspectiveShelf
+              books={vinylBooks}
+              initialIndex={0}
+              onFocusChange={handleVinylFocus}
+              onSelectBook={handleVinylSelect}
+            />
+          )}
         </View>
         <Hairline style={styles.sectionDivider} />
-        <SectionHead title="全部藏书" count="八册" />
+        <SectionHead title="全部藏书" count={`${books.length} 册`} />
         <View style={styles.sectionGap}>
-          <GridToListLayoutMorph
-            books={books.slice(0, 8)}
-            onSelectBook={handleSelectMorphBook}
-          />
+          {books.length === 0 ? (
+            <SansText variant="meta" style={styles.shelfEmpty}>
+              导入后会在这里按海报架或详单两种方式排开。
+            </SansText>
+          ) : (
+            <GridToListLayoutMorph
+              books={morphBooks}
+              onSelectBook={handleSelectMorphBook}
+            />
+          )}
         </View>
       </ScrollView>
     </SheetLedScreen>
@@ -1178,12 +1180,16 @@ function BookDetailOverlay({
   onStartReading,
   onStartPractice,
   onPaperThemeChange,
+  onSelectChapter,
+  onRequestPack,
 }: {
   readonly book: BookDetailItem;
   readonly onClose: () => void;
   readonly onStartReading: (book: BookDetailItem) => void;
   readonly onStartPractice: (book: BookDetailItem) => void;
   readonly onPaperThemeChange: (key: ReaderPaperKey) => void;
+  readonly onSelectChapter?: (book: BookDetailItem, chapterIndex: number) => void;
+  readonly onRequestPack?: (book: BookDetailItem) => void;
 }): React.JSX.Element {
   const opacity = useSharedValue(0);
   const closingRef = useRef(false);
@@ -1218,6 +1224,8 @@ function BookDetailOverlay({
         onStartReading={onStartReading}
         onStartPractice={onStartPractice}
         onPaperThemeChange={onPaperThemeChange}
+        onSelectChapter={onSelectChapter}
+        onRequestPack={onRequestPack}
       />
     </Animated.View>
   );
@@ -1239,6 +1247,71 @@ export default function ShowcaseScreen(): React.JSX.Element {
   const [boot, setBoot] = useState<BootTiming | null>(null);
   const [sqlite, setSqlite] = useState<SqliteProbeResult | null>(null);
   const [sqliteRunning, setSqliteRunning] = useState(true);
+  // 真实 SQLite 藏书 + 统一导入编排（非阻塞、可取消）。
+  const library = useLibrary();
+  /** 详情页题包绑定进行中（用于防止重复点按与展示胶囊）。 */
+  const [packBinding, setPackBinding] = useState(false);
+
+  /** 点开单书：先用汇总数据即时打开，再在后台补齐章节与题包状态。 */
+  const handleOpenBook = useCallback(
+    (bookId: string) => {
+      const summary = library.books.find((candidate) => candidate.id === bookId);
+      if (summary === undefined) {
+        return;
+      }
+      setDetailBook(toBookDetailItem(summary));
+      void library.readBookDetail(bookId).then((detail) => {
+        if (detail === null) {
+          return;
+        }
+        setDetailBook((previous) =>
+          previous !== null && previous.bookId === detail.id ? withBookDetail(detail) : previous,
+        );
+      });
+    },
+    [library],
+  );
+
+  // 章节点击：阅读器（VAN-241）尚未落地，先给清晰的回调入口与灵动胶囊提示。
+  const handleSelectChapter = useCallback((book: BookDetailItem, chapterIndex: number) => {
+    showPillToast({
+      message: `《${book.title}》第 ${chapterIndex + 1} 章已就位，阅读器下一单就接上`,
+      kind: 'checkin',
+    });
+  }, []);
+
+  // 详情页「绑定题包 / 更新题包」：调起 `.glint.json` 选择并直接绑定到这本书。
+  const handleRequestPack = useCallback(
+    (book: BookDetailItem) => {
+      if (packBinding) {
+        return;
+      }
+      void (async () => {
+        const picked = await pickImportFile('pack');
+        if (picked.kind === 'cancelled') {
+          return;
+        }
+        if (picked.kind === 'too_large') {
+          showPillToast({ message: getErrorCopy('import.file_too_large').message, kind: 'poke' });
+          return;
+        }
+        setPackBinding(true);
+        await library.importPackBytesForBook(book.bookId, {
+          fileName: picked.fileName,
+          bytes: picked.bytes,
+        });
+        setPackBinding(false);
+        // 绑定完成后补齐详情（题目数 / 知识卡数即时更新）。
+        const detail = await library.readBookDetail(book.bookId);
+        if (detail !== null) {
+          setDetailBook((previous) =>
+            previous !== null && previous.bookId === detail.id ? withBookDetail(detail) : previous,
+          );
+        }
+      })();
+    },
+    [library, packBinding],
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -1270,10 +1343,6 @@ export default function ShowcaseScreen(): React.JSX.Element {
 
   const bottomInset = threeKeyNav ? THREE_KEY_NAV_INSET : insets.bottom;
   const tabBarVariant = activeTab === 'club' && clubWelcome ? 'dark' : 'light';
-
-  const handleOpenBook = useCallback((book: BookDetailItem) => {
-    setDetailBook(book);
-  }, []);
 
   const handleCloseDetail = useCallback(() => {
     setDetailBook(null);
@@ -1351,25 +1420,56 @@ export default function ShowcaseScreen(): React.JSX.Element {
     });
   }, []);
 
-  /** 抽屉保存打卡：联动顶部灵动胶囊。 */
-  const handleCheckinNote = useCallback((note: string) => {
-    showPillToast({
-      message:
-        note.length === 0
-          ? '已记下今日书见于行 · 空白的也算数'
-          : `已记下今日书见于行：${note}`,
-      kind: 'checkin',
-      points: '+5',
-    });
-  }, []);
+  /** 抽屉保存打卡：真落库（action_checkins + sync_outbox 原子写）。 */
+  const handleCheckinNote = useCallback(
+    (note: string) => {
+      void library.saveCheckin(note);
+    },
+    [library],
+  );
 
-  /** 抽屉导入条目：统一给出「已开始准备」的胶囊反馈。 */
-  const handleImportItemPress = useCallback((label: string) => {
-    showPillToast({
-      message: `已选择：${label}，正在等你放入内容`,
-      kind: 'score',
-    });
-  }, []);
+  /** 抽屉导入条目：按 kind 打开系统文件选择器，导入在后台非阻塞进行。 */
+  const handleImportItemPress = useCallback(
+    (kind: SheetImportKind, label: string) => {
+      if (kind === 'article') {
+        // 粘贴长文由抽屉内联表单处理，不弹系统选择器。
+        return;
+      }
+      void (async () => {
+        const picked = await pickImportFile(kind);
+        if (picked.kind === 'cancelled') {
+          return;
+        }
+        if (picked.kind === 'too_large') {
+          showPillToast({ message: getErrorCopy('import.file_too_large').message, kind: 'poke' });
+          return;
+        }
+        if (kind === 'epub') {
+          await library.importEpubBytes({ fileName: picked.fileName, bytes: picked.bytes });
+        } else if (kind === 'txt') {
+          await library.importTxtBytes({ fileName: picked.fileName, bytes: picked.bytes });
+        } else {
+          await library.importPackBytes({ fileName: picked.fileName, bytes: picked.bytes });
+        }
+        void label;
+      })();
+    },
+    [library],
+  );
+
+  /** 抽屉「粘贴长文」：落库成功后返回 true，表单自动收起。 */
+  const handlePasteArticle = useCallback(
+    (input: { readonly title: string; readonly content: string }) => library.importArticle(input),
+    [library],
+  );
+
+  // 纯题包需要选书时：自动把抽屉打开到导入模式，让用户在列表里点一本书完成绑定。
+  useEffect(() => {
+    if (library.pendingBinding === null) {
+      return;
+    }
+    sheetRef.current?.openImport(1);
+  }, [library.pendingBinding]);
 
   // 衬线字体预载：等首帧 onLayout 之后的空闲窗口再做，避免挤占冷启动。
   useEffect(() => {
@@ -1400,6 +1500,34 @@ export default function ShowcaseScreen(): React.JSX.Element {
 
   const clubActive = activeTab === 'club' && !clubWelcome && detailBook === null;
 
+  /** 今日书架：真实藏书前 4 本。 */
+  const todayBooks = useMemo(
+    () => library.books.slice(0, 4).map(toBookDetailItem),
+    [library.books],
+  );
+
+  /** 抽屉里的纯题包绑定候选（含默认文案）。 */
+  const pendingBindingForSheet = useMemo(() => {
+    const pending = library.pendingBinding;
+    if (pending === null) {
+      return null;
+    }
+    return {
+      packTitle: pending.outcome.packTitle,
+      packVersion: pending.outcome.packVersion,
+      fileName: pending.fileName,
+      candidates: pending.outcome.candidates.map((candidate) => ({
+        bookId: candidate.id,
+        title: candidate.title,
+        author: candidate.author,
+        summary:
+          candidate.chapterCount > 0
+            ? `${candidate.chapterCount} 章 · ${candidate.paragraphCount} 段`
+            : `纯题包 · ${candidate.questionCount} 题`,
+      })),
+    };
+  }, [library.pendingBinding]);
+
   return (
     <ReducedMotionOverrideProvider forceReducedMotion={forceReducedMotion}>
       <View style={styles.root} onLayout={handleLayout}>
@@ -1409,14 +1537,21 @@ export default function ShowcaseScreen(): React.JSX.Element {
           {visitedTabs.has('today') ? (
             <TabPane active={activeTab === 'today'}>
               <TodayTab
-                books={CATALOG_BOOKS.slice(0, 4)}
-                onOpenBook={handleOpenBook}
+                books={todayBooks}
+                onOpenBook={(book) => {
+                  handleOpenBook(book.bookId);
+                }}
               />
             </TabPane>
           ) : null}
           {visitedTabs.has('library') ? (
             <TabPane active={activeTab === 'library'}>
-              <LibraryTab books={CATALOG_BOOKS} onOpenBook={handleOpenBook} />
+              <LibraryTab
+                books={library.books}
+                onOpenBook={handleOpenBook}
+                importJob={library.importJob}
+                onCancelImport={library.cancelImport}
+              />
             </TabPane>
           ) : null}
           {visitedTabs.has('practice') ? (
@@ -1465,6 +1600,8 @@ export default function ShowcaseScreen(): React.JSX.Element {
             onStartReading={handleStartReading}
             onStartPractice={handleStartPractice}
             onPaperThemeChange={handlePaperThemeChange}
+            onSelectChapter={handleSelectChapter}
+            onRequestPack={handleRequestPack}
           />
         )}
         {/* 抽屉挂在底栏之后：打开时遮罩盖住整页含底栏，关闭时 box-none 不挡触摸。 */}
@@ -1472,6 +1609,14 @@ export default function ShowcaseScreen(): React.JSX.Element {
           ref={sheetRef}
           onCheckinNote={handleCheckinNote}
           onImportItemPress={handleImportItemPress}
+          onPasteArticle={handlePasteArticle}
+          importJob={library.importJob}
+          onCancelImport={library.cancelImport}
+          pendingBinding={pendingBindingForSheet}
+          onBindPendingPackTo={(bookId) => {
+            void library.bindPendingPackTo(bookId);
+          }}
+          onDismissPendingBinding={library.dismissPendingBinding}
           onSheetIndexChange={(index) => {
             setCreateSheetOpen(index >= 0);
           }}
@@ -1496,6 +1641,14 @@ const styles = StyleSheet.create({
   },
   scrollBody: {
     paddingBottom: 24,
+  },
+  importBanner: {
+    marginBottom: 12,
+  },
+  shelfEmpty: {
+    paddingHorizontal: 4,
+    paddingVertical: 10,
+    color: colors.ink3,
   },
   sectionGap: {
     paddingTop: 10,

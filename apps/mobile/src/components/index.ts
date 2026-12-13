@@ -68,7 +68,12 @@ export { PosterCover, InsetCover } from './PosterCover';
 export type { PosterCoverProps, InsetCoverProps } from './PosterCover';
 
 export { BookDetailContent } from './BookDetailContent';
-export type { BookDetailContentProps, BookDetailItem } from './BookDetailContent';
+export type {
+  BookDetailContentProps,
+  BookDetailItem,
+  BookDetailChapter,
+  BookDetailPack,
+} from './BookDetailContent';
 
 export { ShelfItem } from './ShelfItem';
 export type { ShelfItemProps } from './ShelfItem';
@@ -113,7 +118,10 @@ export type {
   PillToastPayload,
   MultiDetentSpringSheetHandle,
   MultiDetentSpringSheetProps,
+  SheetBindingCandidate,
   SheetComposeMode,
+  SheetImportJob,
+  SheetImportKind,
   ArcCardDeckFanPickerHandle,
   ArcCardDeckFanPickerProps,
   KnowledgeCardTemplate,
@@ -126,3 +134,6 @@ export type {
   ObsidianMilestoneBadge3DProps,
   InkDropThemeFlipProps,
 } from './motion';
+
+export { ImportProgressCard } from './ImportProgressCard';
+export type { ImportProgressCardProps } from './ImportProgressCard';

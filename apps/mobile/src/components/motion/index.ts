@@ -43,7 +43,10 @@ export { MultiDetentSpringSheet } from './MultiDetentSpringSheet';
 export type {
   MultiDetentSpringSheetHandle,
   MultiDetentSpringSheetProps,
+  SheetBindingCandidate,
   SheetComposeMode,
+  SheetImportJob,
+  SheetImportKind,
 } from './MultiDetentSpringSheet';
 
 export { ArcCardDeckFanPicker, DEFAULT_KNOWLEDGE_DECK } from './ArcCardDeckFanPicker';

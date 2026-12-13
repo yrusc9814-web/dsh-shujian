@@ -41,6 +41,11 @@ const config: ExpoConfig = {
     因此这里只需要让插件参与 prebuild 顺序，不嵌入额外原生字体。
     */
     'expo-font',
+    /*
+    expo-document-picker 的 config plugin 只声明 iOS 文档类型（iCloud / Files 可见性），
+    Android 侧为空操作；预先挂上可保证将来云端双 ABI 构建时文件选择器行为一致。
+    */
+    'expo-document-picker',
   ],
   experiments: {
     typedRoutes: true,

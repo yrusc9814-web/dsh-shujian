@@ -1,0 +1,620 @@
+/**
+ * 书房数据与统一导入编排（VAN-240）。
+ *
+ * 责任边界：
+ * - 数据库就绪（`initMobileLocalDatabase`）后加载真实藏书，每次导入 / 绑定 /
+ *   打卡完成后刷新；
+ * - 统一非阻塞导入任务：EPUB / TXT / `.glint.json` / 粘贴长文共用一条
+ *   `importJob` 状态（文件名、阶段、百分比、「取消」）；
+ * - 取消：单个 `AbortController`，用户点「取消」后立即 `abort()`，解析器与
+ *   对齐器逐让出点检查，1 秒内停止且数据库 0 脏记录；
+ * - 纯题包需要选择绑定目标时，把候选列表与原始 JSON 交给抽屉展示，用户在
+ *   抽屉里点一本书即完成绑定；
+ * - 所有用户可见反馈统一走 `DynamicPillToast`（中文可读文案，绝不外露堆栈）。
+ *
+ * 本文件不直接写 SQL，也不依赖任何原生模块：文件读取由 UI 层
+ * （`src/library/file-picker.ts`）完成，这里只消费 `Uint8Array`。
+ */
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+
+import { getErrorCopy, type ErrorCode } from '@glint/core';
+
+import { showPillToast } from '../components';
+import {
+  bindQuestionPackToLocalBook,
+  importEpubFromBytes,
+  importGlintJsonPack,
+  importPastedArticle,
+  importTxtFromBytes,
+  parseGlintJsonBytes,
+  toImportFlowError,
+  ImportFlowError,
+  type GlintJsonImportOutcome,
+  type ImportProgress,
+  type PackNeedsBindingOutcome,
+} from '../db/book-importer';
+import { writeBookActionCheckin } from '../db/checkin-store';
+import type { SqliteDriver } from '../db/driver';
+import { getMobileDatabase, initMobileLocalDatabase } from '../db/init';
+import {
+  getBookDetail,
+  listLibraryBooks,
+  type LibraryBookDetail,
+  type LibraryBookSummary,
+} from '../db/library-store';
+import type { ImportFilePayload, ImportJob, ImportJobStage } from './types';
+
+export type { ImportFilePayload, ImportJob, ImportJobStage } from './types';
+
+/** 待选择绑定目标的纯题包。 */
+export interface PendingPackBinding {
+  readonly outcome: PackNeedsBindingOutcome;
+  /** 已读入的原始题包 JSON（选择目标后直接绑定，无需再选文件）。 */
+  readonly rawPack: unknown;
+  readonly fileName: string;
+}
+
+/** 数据库就绪状态。 */
+export type LibraryStatus = 'loading' | 'ready' | 'error';
+
+/** hook 返回值。 */
+export interface LibraryController {
+  readonly status: LibraryStatus;
+  readonly errorMessage: string | null;
+  readonly books: readonly LibraryBookSummary[];
+  readonly importJob: ImportJob | null;
+  readonly pendingBinding: PendingPackBinding | null;
+  /** 重新加载藏书（导入 / 绑定 / 打卡后调用）。 */
+  readonly refresh: () => Promise<void>;
+  readonly importEpubBytes: (payload: ImportFilePayload) => Promise<void>;
+  readonly importTxtBytes: (payload: ImportFilePayload) => Promise<void>;
+  readonly importPackBytes: (payload: ImportFilePayload) => Promise<void>;
+  /** 单书详情页「绑定 / 更新题包」：直接绑定到指定本地书。 */
+  readonly importPackBytesForBook: (
+    bookId: string,
+    payload: ImportFilePayload,
+  ) => Promise<void>;
+  /** 读取单书完整详情（章节 + 题包状态）。 */
+  readonly readBookDetail: (bookId: string) => Promise<LibraryBookDetail | null>;
+  readonly importArticle: (input: {
+    readonly title: string;
+    readonly content: string;
+  }) => Promise<boolean>;
+  /** 取消当前导入任务。 */
+  readonly cancelImport: () => void;
+  /** 为纯题包选择绑定目标。 */
+  readonly bindPendingPackTo: (bookId: string) => Promise<void>;
+  /** 放弃本次绑定选择。 */
+  readonly dismissPendingBinding: () => void;
+  /** 保存一次「书见于行」打卡（原子写 `action_checkins` + `sync_outbox`）。 */
+  readonly saveCheckin: (note: string) => Promise<void>;
+}
+
+/** 失败时展示错误文案的标准方式。 */
+function notifyImportFailure(code: ErrorCode): void {
+  const copy = getErrorCopy(code);
+  showPillToast({ message: `${copy.title}：${copy.message}`, kind: 'poke' });
+}
+
+/** 阶段文案。 */
+function stageLabel(stage: ImportJobStage, fallback: string): string {
+  switch (stage) {
+    case 'reading':
+      return '正在读取文件';
+    case 'parse':
+      return fallback.length > 0 ? fallback : '正在解析文件';
+    case 'align':
+      return '正在对齐原文段落';
+    case 'write':
+      return '正在写入本地书房';
+    case 'done':
+      return '已收入书房';
+    case 'cancelled':
+      return '已取消导入';
+    case 'failed':
+      return '导入失败';
+    default:
+      return fallback;
+  }
+}
+
+/** 去掉扩展名后的书名（提示文案用）。 */
+function baseName(fileName: string): string {
+  const base = fileName.replace(/\.[^.]+$/, '').trim();
+  return base.length > 0 ? base : fileName;
+}
+
+/**
+ * 书房控制器：数据库加载 + 四源导入 + 取消 + 绑定选择 + 打卡。
+ *
+ * 所有异步任务都做「组件卸载后不再 setState」保护（`mountedRef`）。
+ */
+export function useLibrary(): LibraryController {
+  const mountedRef = useRef(true);
+  const driverRef = useRef<SqliteDriver | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  /** 被新任务接管的旧任务 id：接管导致的 abort 不该弹「已取消」误导用户。 */
+  const supersededJobIdsRef = useRef<Set<number>>(new Set());
+  const jobIdRef = useRef(0);
+  const [status, setStatus] = useState<LibraryStatus>('loading');
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [books, setBooks] = useState<readonly LibraryBookSummary[]>([]);
+  const [importJob, setImportJob] = useState<ImportJob | null>(null);
+  const [pendingBinding, setPendingBinding] = useState<PendingPackBinding | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      abortRef.current?.abort();
+    };
+  }, []);
+
+  /** 拉取真实藏书；数据库尚未就绪时先等初始化（绝不阻塞首帧）。 */
+  const loadBooks = useCallback(async (): Promise<void> => {
+    const init = await initMobileLocalDatabase();
+    if (!mountedRef.current) {
+      return;
+    }
+    if (!init.ok) {
+      setStatus('error');
+      setErrorMessage('本地书房暂时打不开，重启后会再试一次。');
+      return;
+    }
+    driverRef.current = init.driver;
+    try {
+      const list = await listLibraryBooks(init.driver);
+      if (!mountedRef.current) {
+        return;
+      }
+      setBooks(list);
+      setStatus('ready');
+      setErrorMessage(null);
+    } catch {
+      if (!mountedRef.current) {
+        return;
+      }
+      setStatus('error');
+      setErrorMessage('本地书房读取失败，请稍后再试。');
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadBooks();
+  }, [loadBooks]);
+
+  const refresh = useCallback(async (): Promise<void> => {
+    const driver = driverRef.current ?? getMobileDatabase();
+    if (driver === null) {
+      await loadBooks();
+      return;
+    }
+    try {
+      const list = await listLibraryBooks(driver);
+      if (mountedRef.current) {
+        setBooks(list);
+        setStatus('ready');
+      }
+    } catch {
+      // 刷新失败不清空已有列表：宁可展示上一帧真实数据，也不闪白。
+    }
+  }, [loadBooks]);
+
+  /** 更新任务快照（卸载后丢弃）。 */
+  const updateJob = useCallback((patch: Partial<ImportJob> & { readonly id: number }): void => {
+    if (!mountedRef.current) {
+      return;
+    }
+    setImportJob((previous) => {
+      if (previous === null || previous.id !== patch.id) {
+        return previous;
+      }
+      return { ...previous, ...patch };
+    });
+  }, []);
+
+  /** 开始一次导入：创建 AbortController 与任务快照。 */
+  const beginJob = useCallback(
+    (kind: ImportJob['kind'], fileName: string): { readonly id: number; readonly controller: AbortController } => {
+      const previousController = abortRef.current;
+      if (previousController !== null) {
+        // 单任务语义：新任务接管旧的进行中任务，旧的静默结束（不弹「已取消」）。
+        supersededJobIdsRef.current.add(jobIdRef.current);
+        previousController.abort();
+      }
+      const controller = new AbortController();
+      abortRef.current = controller;
+      jobIdRef.current += 1;
+      const id = jobIdRef.current;
+      if (mountedRef.current) {
+        setImportJob({
+          id,
+          kind,
+          fileName,
+          stage: 'reading',
+          ratio: 0.02,
+          label: stageLabel('reading', ''),
+        });
+      }
+      return { id, controller };
+    },
+    [],
+  );
+
+  /** 结束态：done 停留 900ms 后收起，cancelled / failed 同理。 */
+  const finishJob = useCallback((id: number, stage: ImportJobStage, label?: string): void => {
+    supersededJobIdsRef.current.delete(id);
+    if (!mountedRef.current) {
+      return;
+    }
+    setImportJob((previous) => {
+      if (previous === null || previous.id !== id) {
+        return previous;
+      }
+      return {
+        ...previous,
+        stage,
+        ratio: stage === 'done' ? 1 : previous.ratio,
+        label: label ?? stageLabel(stage, previous.label),
+      };
+    });
+    setTimeout(() => {
+      if (!mountedRef.current) {
+        return;
+      }
+      setImportJob((previous) => (previous !== null && previous.id === id ? null : previous));
+    }, 900);
+  }, []);
+
+  /** 服务层进度 → 界面任务。 */
+  const makeProgressHandler = useCallback(
+    (id: number, fileName: string) => (progress: ImportProgress): void => {
+      if (progress.stage === 'parse') {
+        updateJob({
+          id,
+          stage: 'parse',
+          ratio: Math.max(0.03, progress.ratio),
+          label: `${stageLabel('parse', progress.label)} · ${Math.round(progress.ratio * 100)}%`,
+        });
+        return;
+      }
+      if (progress.stage === 'align') {
+        updateJob({ id, stage: 'align', ratio: 0.35, label: stageLabel('align', progress.label) });
+        return;
+      }
+      if (progress.stage === 'write') {
+        updateJob({ id, stage: 'write', ratio: 0.92, label: stageLabel('write', progress.label) });
+        return;
+      }
+      updateJob({
+        id,
+        stage: 'done',
+        ratio: 1,
+        label: `${baseName(fileName)} ${stageLabel('done', '')}`,
+      });
+    },
+    [updateJob],
+  );
+
+  /** 统一收尾：错误映射 + 胶囊反馈。 */
+  const handleImportError = useCallback(
+    (error: unknown, id: number): void => {
+      const flow = toImportFlowError(error);
+      if (flow.code === 'import.cancelled') {
+        const superseded = supersededJobIdsRef.current.delete(id);
+        if (superseded) {
+          // 被新任务接管：静默清理旧任务，不打扰用户。
+          if (mountedRef.current) {
+            setImportJob((previous) => (previous !== null && previous.id === id ? null : previous));
+          }
+          return;
+        }
+        finishJob(id, 'cancelled', '已取消这次导入');
+        showPillToast({ message: getErrorCopy('import.cancelled').message, kind: 'poke' });
+        return;
+      }
+      supersededJobIdsRef.current.delete(id);
+      finishJob(id, 'failed', getErrorCopy(flow.code).title);
+      notifyImportFailure(flow.code);
+    },
+    [finishJob],
+  );
+
+  const resolveDriver = useCallback(async (): Promise<SqliteDriver> => {
+    const existing = driverRef.current ?? getMobileDatabase();
+    if (existing !== null) {
+      return existing;
+    }
+    const init = await initMobileLocalDatabase();
+    if (!init.ok) {
+      throw new ImportFlowError(
+        'import.unsupported_format',
+        '本地书房还没准备好，稍等片刻再试一次。',
+      );
+    }
+    driverRef.current = init.driver;
+    return init.driver;
+  }, []);
+
+  /** 通用文件导入（EPUB / TXT）。 */
+  const runFileImport = useCallback(
+    async (kind: 'epub' | 'txt', payload: ImportFilePayload): Promise<void> => {
+      const { id, controller } = beginJob(kind, payload.fileName);
+      try {
+        const driver = await resolveDriver();
+        updateJob({
+          id,
+          stage: 'parse',
+          ratio: 0.02,
+          label: `${kind === 'epub' ? '正在解析电子书' : '正在解析纯文本'} · 准备中`,
+        });
+        const onProgress = makeProgressHandler(id, payload.fileName);
+        const input = { bytes: payload.bytes, fileName: payload.fileName };
+        if (kind === 'epub') {
+          await importEpubFromBytes(
+            driver,
+            input,
+            { signal: controller.signal, onProgress },
+          );
+        } else {
+          await importTxtFromBytes(
+            driver,
+            input,
+            { signal: controller.signal, onProgress },
+          );
+        }
+        finishJob(id, 'done', `${baseName(payload.fileName)} 已收入书房`);
+        showPillToast({
+          message: `《${baseName(payload.fileName)}》已收入书房`,
+          kind: 'checkin',
+          points: '+1 册',
+        });
+        await refresh();
+      } catch (error) {
+        handleImportError(error, id);
+      }
+    },
+    [beginJob, finishJob, handleImportError, makeProgressHandler, refresh, resolveDriver, updateJob],
+  );
+
+  const importEpubBytes = useCallback(
+    (payload: ImportFilePayload) => runFileImport('epub', payload),
+    [runFileImport],
+  );
+  const importTxtBytes = useCallback(
+    (payload: ImportFilePayload) => runFileImport('txt', payload),
+    [runFileImport],
+  );
+
+  /** `.glint.json`：完整书包 / 升级 / 纯题包绑定。 */
+  const importPackBytes = useCallback(
+    async (payload: ImportFilePayload): Promise<void> => {
+      const { id, controller } = beginJob('pack', payload.fileName);
+      try {
+        const driver = await resolveDriver();
+        updateJob({ id, stage: 'align', ratio: 0.15, label: '正在校验题包' });
+        let rawPack: unknown;
+        try {
+          rawPack = parseGlintJsonBytes(payload.bytes);
+        } catch (error) {
+          handleImportError(error, id);
+          return;
+        }
+        const outcome: GlintJsonImportOutcome = await importGlintJsonPack(driver, rawPack, {
+          signal: controller.signal,
+          onProgress: makeProgressHandler(id, payload.fileName),
+        });
+        if (outcome.kind === 'needs_binding') {
+          // 需要用户选书：任务正常结束，改为抽屉里的绑定列表。
+          finishJob(id, 'done', '题包已读入，请选择要绑定的本地书');
+          if (mountedRef.current) {
+            setPendingBinding({ outcome, rawPack, fileName: payload.fileName });
+          }
+          showPillToast({ message: '这份题包还没选定本地书，点一本书即可绑定', kind: 'score' });
+          return;
+        }
+        finishJob(id, 'done', `${baseName(payload.fileName)} 已处理`);
+        if (outcome.kind === 'bound') {
+          const { exact, chapterFallback, unmatched } = outcome.binding.alignment;
+          showPillToast({
+            message: `题包已绑定 · 精确对齐 ${exact} 题，章号兜底 ${chapterFallback} 题，未命中 ${unmatched} 题`,
+            kind: 'checkin',
+            points: '+1 包',
+          });
+        } else if (outcome.action === 'upgraded') {
+          showPillToast({ message: '题包已升级，历史作答与划线都保留着', kind: 'checkin' });
+        } else if (outcome.action === 'unchanged') {
+          showPillToast({ message: '这份题包与本地一致，无需重复导入', kind: 'score' });
+        } else {
+          showPillToast({
+            message: `《${baseName(payload.fileName)}》题包已收入书房`,
+            kind: 'checkin',
+          });
+        }
+        await refresh();
+      } catch (error) {
+        handleImportError(error, id);
+      }
+    },
+    [beginJob, finishJob, handleImportError, makeProgressHandler, refresh, resolveDriver, updateJob],
+  );
+
+  /** 单书详情页：把题包直接绑定到指定本地书（跳过书名匹配）。 */
+  const importPackBytesForBook = useCallback(
+    async (bookId: string, payload: ImportFilePayload): Promise<void> => {
+      const { id, controller } = beginJob('pack', payload.fileName);
+      try {
+        const driver = await resolveDriver();
+        updateJob({ id, stage: 'align', ratio: 0.15, label: '正在校验题包' });
+        const rawPack = parseGlintJsonBytes(payload.bytes);
+        const binding = await bindQuestionPackToLocalBook(driver, bookId, rawPack, {
+          signal: controller.signal,
+          onProgress: makeProgressHandler(id, payload.fileName),
+        });
+        finishJob(id, 'done', '题包已绑定');
+        const { exact, chapterFallback, unmatched } = binding.alignment;
+        showPillToast({
+          message: `题包已绑定 · 精确对齐 ${exact} 题，章号兜底 ${chapterFallback} 题，未命中 ${unmatched} 题`,
+          kind: 'checkin',
+        });
+        await refresh();
+      } catch (error) {
+        handleImportError(error, id);
+      }
+    },
+    [beginJob, finishJob, handleImportError, makeProgressHandler, refresh, resolveDriver, updateJob],
+  );
+
+  /** 读取单书完整详情；数据库未就绪时返回 null（界面保留汇总数据）。 */
+  const readBookDetail = useCallback(
+    async (bookId: string): Promise<LibraryBookDetail | null> => {
+      const driver = driverRef.current ?? getMobileDatabase();
+      if (driver === null) {
+        return null;
+      }
+      try {
+        return await getBookDetail(driver, bookId);
+      } catch {
+        return null;
+      }
+    },
+    [],
+  );
+
+  /** 粘贴长文：标题 / 正文由抽屉表单给出。 */  const importArticle = useCallback(
+    async (input: { readonly title: string; readonly content: string }): Promise<boolean> => {
+      const displayName = input.title.trim().length > 0 ? input.title.trim() : '粘贴长文';
+      const { id, controller } = beginJob('article', displayName);
+      try {
+        const driver = await resolveDriver();
+        updateJob({ id, stage: 'write', ratio: 0.4, label: '正在整理段落' });
+        await importPastedArticle(driver, input, {
+          signal: controller.signal,
+          onProgress: makeProgressHandler(id, displayName),
+        });
+        finishJob(id, 'done', `${displayName} 已收入书房`);
+        showPillToast({
+          message: `《${displayName}》已收入书房`,
+          kind: 'checkin',
+          points: '+1 册',
+        });
+        await refresh();
+        return true;
+      } catch (error) {
+        handleImportError(error, id);
+        return false;
+      }
+    },
+    [beginJob, finishJob, handleImportError, makeProgressHandler, refresh, resolveDriver, updateJob],
+  );
+
+  /** 取消当前导入：只负责 abort；提示由导入流程的取消分支统一给出（避免重复弹两条）。 */
+  const cancelImport = useCallback((): void => {
+    abortRef.current?.abort();
+  }, []);
+
+  /** 为「选择绑定目标」的书完成绑定。 */
+  const bindPendingPackTo = useCallback(
+    async (bookId: string): Promise<void> => {
+      const pending = pendingBinding;
+      if (pending === null) {
+        return;
+      }
+      const { id, controller } = beginJob('pack', pending.fileName);
+      try {
+        const driver = await resolveDriver();
+        const binding = await bindQuestionPackToLocalBook(driver, bookId, pending.rawPack, {
+          signal: controller.signal,
+          onProgress: makeProgressHandler(id, pending.fileName),
+        });
+        const { exact, chapterFallback, unmatched } = binding.alignment;
+        finishJob(id, 'done', '题包已绑定');
+        if (mountedRef.current) {
+          setPendingBinding(null);
+        }
+        showPillToast({
+          message: `题包已绑定 · 精确对齐 ${exact} 题，章号兜底 ${chapterFallback} 题，未命中 ${unmatched} 题`,
+          kind: 'checkin',
+        });
+        await refresh();
+      } catch (error) {
+        handleImportError(error, id);
+      }
+    },
+    [beginJob, finishJob, handleImportError, makeProgressHandler, pendingBinding, refresh, resolveDriver],
+  );
+
+  const dismissPendingBinding = useCallback((): void => {
+    setPendingBinding(null);
+  }, []);
+
+  /** 「书见于行」打卡：原子写业务行 + outbox。 */
+  const saveCheckin = useCallback(
+    async (note: string): Promise<void> => {
+      let driver: SqliteDriver | null = driverRef.current ?? getMobileDatabase();
+      if (driver === null) {
+        const init = await initMobileLocalDatabase();
+        driver = init.ok ? init.driver : null;
+      }
+      if (driver === null) {
+        showPillToast({ message: '本地书房还没准备好，稍等片刻再打卡', kind: 'poke' });
+        return;
+      }
+      const trimmed = note.trim();
+      try {
+        await writeBookActionCheckin(driver, trimmed);
+        showPillToast({
+          message:
+            trimmed.length === 0
+              ? '已记下今日书见于行 · 空白的也算数'
+              : `已记下今日书见于行：${trimmed}`,
+          kind: 'checkin',
+          points: '+5',
+        });
+        await refresh();
+      } catch {
+        showPillToast({ message: '这次打卡没写进去，再点一次就好', kind: 'poke' });
+      }
+    },
+    [refresh],
+  );
+
+  return useMemo<LibraryController>(
+    () => ({
+      status,
+      errorMessage,
+      books,
+      importJob,
+      pendingBinding,
+      refresh,
+      importEpubBytes,
+      importTxtBytes,
+      importPackBytes,
+      importPackBytesForBook,
+      readBookDetail,
+      importArticle,
+      cancelImport,
+      bindPendingPackTo,
+      dismissPendingBinding,
+      saveCheckin,
+    }),
+    [
+      bindPendingPackTo,
+      books,
+      cancelImport,
+      dismissPendingBinding,
+      errorMessage,
+      importArticle,
+      importEpubBytes,
+      importJob,
+      importPackBytes,
+      importPackBytesForBook,
+      importTxtBytes,
+      pendingBinding,
+      readBookDetail,
+      refresh,
+      saveCheckin,
+      status,
+    ],
+  );
+}

@@ -433,6 +433,43 @@ export function Vinyl3dPerspectiveShelf({
     }
   }, [books, windowCenterIndex]);
 
+  /**
+   * 藏书动态增删：保持焦点书不变，并把连续下标重新对齐到它的新位置；
+   * 原焦点书被删除时夹到 0..maxIndex，绝不越界。首次挂载不调整。
+   */
+  const bookIdsRef = useRef<readonly string[]>(books.map((book) => book.bookId));
+  useEffect(() => {
+    const previousIds = bookIdsRef.current;
+    const nextIds = books.map((book) => book.bookId);
+    if (
+      previousIds.length === nextIds.length &&
+      previousIds.every((bookId, index) => bookId === nextIds[index])
+    ) {
+      return;
+    }
+    bookIdsRef.current = nextIds;
+    if (previousIds.length === 0) {
+      return;
+    }
+    const focusedId = previousIds[windowCenterIndex];
+    const foundIndex =
+      focusedId === undefined ? -1 : nextIds.findIndex((bookId) => bookId === focusedId);
+    const target = foundIndex < 0 ? 0 : foundIndex;
+    const clamped = clamp(target, 0, maxIndex);
+    if (clamped !== windowCenterIndex) {
+      setWindowCenterIndex(clamped);
+    }
+    // 焦点书未变（只是位置变化）时不触发 onFocusChange，避免书架自己「报点」。
+    reportedIndexRef.current = clamped;
+    scrollIndex.value = reduceMotion
+      ? withTiming(clamped, {
+          duration: REDUCED_MOTION_DURATION_MS,
+          easing: Easing.out(Easing.quad),
+        })
+      : withSpring(clamped, SPRING_CONFIG);
+    lastWindowCenter.value = clamped;
+  }, [books, lastWindowCenter, maxIndex, reduceMotion, scrollIndex, windowCenterIndex]);
+
   /** 落定到指定下标：同步窗口中心（重复值由 React 自行去重）。 */
   const commitFocus = useCallback((target: number) => {
     setWindowCenterIndex(target);
