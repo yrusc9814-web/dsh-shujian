@@ -77,7 +77,11 @@ export function useBackPriority(
     });
     switch (action.kind) {
       case 'close_overlay_or_panel': {
-        // 阅读器内部面板优先用自己的关闭回调；其余交给宿主统一处理。
+        // 严格按层级关闭：新建抽屉 → 阅读器内部面板 → 书院欢迎层。
+        if (current.createSheetOpen) {
+          h.closeOverlayOrPanel();
+          return true;
+        }
         const closedByReader =
           current.readerPanelOpen && current.closeReaderPanel !== undefined
             ? current.closeReaderPanel()

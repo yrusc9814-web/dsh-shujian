@@ -266,8 +266,8 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
     const [fontSize, setFontSize] = useState(() => clampReaderFontSize(session.preferences.fontSize));
     const [confirmReset, setConfirmReset] = useState(false);
     const [departingPaper, setDepartingPaper] = useState<ReaderPaperTheme | null>(null);
-    /** 当前是否处于前台（AppState === 'active'）；只有前台才累计有效阅读秒数。 */
-    const [appActive, setAppActive] = useState(() => AppState.currentState === 'active');
+    /** 当前是否处于前台；只有前台才累计有效阅读秒数（'unknown' / 'inactive' 不阻塞启动）。 */
+    const [appActive, setAppActive] = useState(() => AppState.currentState !== 'background');
 
     const paperTheme = readerPaperThemes[paperKey];
     const chapter = chapters[chapterIndex];
@@ -282,6 +282,8 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
     const restoredRef = useRef(entry.restoreScrollOffset <= 0 && entry.paragraphIndex <= 0);
     /** 是否已滚动到全书底部（末章末尾）：决定 100% 完读的落库口径。 */
     const reachedEndRef = useRef(false);
+    /** 正文列表可视高度（用于判断「整章完全可见」的极短书）。 */
+    const listHeightRef = useRef(0);
     /** 首帧恢复保护窗口：期间不采信「比续读更靠前」的可视项，避免把落点写回首段。 */
     const restoreGuardUntilRef = useRef(Date.now() + 800);
     const scrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -780,19 +782,12 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
           const rewind =
             guardActive &&
             (nextIndex < paragraphIndexRef.current ||
-              (nextIndex === 0 && paragraphIndexRef.current === initialParagraphIndex && initialParagraphIndex > 0));
+              (nextIndex === 0 &&
+                paragraphIndexRef.current === initialParagraphIndex &&
+                initialParagraphIndex > 0));
           if (!rewind && nextIndex !== paragraphIndexRef.current) {
             paragraphIndexRef.current = nextIndex;
             setParagraphIndex(nextIndex);
-            void queueProgressSave();
-          }
-        }
-        // 末章最后一段进入可视区：整本书已读到末尾，按 100% 口径落库。
-        const lastIndex = (chapterRef.current?.paragraphCount ?? 0) - 1;
-        if (!reachedEndRef.current && chapterRef.current?.isLast === true && lastIndex >= 0) {
-          const showsLast = info.viewableItems.some((item) => item.index === lastIndex);
-          if (showsLast) {
-            reachedEndRef.current = true;
             void queueProgressSave();
           }
         }
@@ -803,6 +798,32 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       itemVisiblePercentThreshold: 12,
       minimumViewTime: 60,
     }).current;
+    /**
+     * 内容高度 / 视口高度测量完成后更新「是否已到全书末尾」。
+     *
+     * 不可滚动（`contentHeight <= viewportHeight`）时整章完全可见：
+     * 末章即视为读完（短书 1 章 1 段底部可见即 100%），非末章不算完读。
+     */
+    const updateEndReached = useCallback(
+      (contentHeight: number, viewportHeight: number, offsetY: number): void => {
+        const isLast = chapterRef.current.isLast;
+        if (!isLast || contentHeight <= 0 || viewportHeight <= 0) {
+          if (reachedEndRef.current) {
+            reachedEndRef.current = false;
+            void queueProgressSave();
+          }
+          return;
+        }
+        const atEnd =
+          contentHeight <= viewportHeight ||
+          offsetY + viewportHeight >= contentHeight - 24;
+        if (atEnd !== reachedEndRef.current) {
+          reachedEndRef.current = atEnd;
+          void queueProgressSave();
+        }
+      },
+      [queueProgressSave],
+    );
 
     const handleScroll = useCallback(
       (event: {
@@ -815,15 +836,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
         const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent;
         const y = Math.max(0, contentOffset.y);
         offsetRef.current = y;
-        // 距底部 24dp 内视为「读到全书末尾」，用于 100% 完读口径。
-        const atEnd =
-          isLastChapter &&
-          contentSize.height > 0 &&
-          y + layoutMeasurement.height >= contentSize.height - 24;
-        if (atEnd !== reachedEndRef.current) {
-          reachedEndRef.current = atEnd;
-          void queueProgressSave();
-        }
+        updateEndReached(contentSize.height, layoutMeasurement.height, y);
         if (!restoredRef.current) {
           // 首帧恢复期间的滚动事件可能来自恢复前的 0，绝不覆盖目标偏移。
           if (y === 0) {
@@ -832,7 +845,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
         }
         scheduleScrollFlush();
       },
-      [isLastChapter, queueProgressSave, scheduleScrollFlush],
+      [scheduleScrollFlush, updateEndReached],
     );
 
     const tryRestoreScroll = useCallback((contentHeight?: number) => {
@@ -865,6 +878,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       restoredRef.current = true;
       offsetRef.current = 0;
     }, []);
+
 
     const renderParagraph = useCallback(
       ({ item }: ListRenderItemInfo<ParagraphItem>): ReactElement => (
@@ -1001,19 +1015,13 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
                 togglePanel('toc');
               }}
               accessibilityRole="button"
-              accessibilityLabel="打开章节目录"
+              accessibilityLabel={`《${session.title}》${chapter?.title ?? ''}，打开章节目录`}
             >
               <SansText
                 numberOfLines={1}
-                style={{ fontSize: 13.5, lineHeight: 18, fontWeight: '600', color: paperTheme.ink }}
+                style={{ fontSize: 14, lineHeight: 19, fontWeight: '600', color: paperTheme.ink }}
               >
                 {chapter?.title ?? session.title}
-              </SansText>
-              <SansText
-                numberOfLines={1}
-                style={{ fontSize: 10, lineHeight: 13, color: paperTheme.ink2 }}
-              >
-                {session.title}
               </SansText>
             </Pressable>
             <ReaderTextKey
@@ -1052,11 +1060,14 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
           showsVerticalScrollIndicator={false}
           onScroll={handleScroll}
           scrollEventThrottle={16}
-          onLayout={() => {
+          onLayout={(event) => {
+            listHeightRef.current = event.nativeEvent.layout.height;
             tryRestoreScroll();
           }}
           onContentSizeChange={(_width, height) => {
             tryRestoreScroll(height);
+            // 内容高度足够后判断「不可滚动 / 已到底」，覆盖短书与首帧整章可见的情况。
+            updateEndReached(height, listHeightRef.current, offsetRef.current);
           }}
           initialNumToRender={12}
           maxToRenderPerBatch={10}
@@ -1193,7 +1204,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
                   <View style={styles.fontControls}>
                     <Pressable
                       onPress={() => {
-                        changeFontSize(fontSize - 1);
+                        changeFontSize(stepReaderFontSize(fontSize, -1));
                       }}
                       disabled={fontSize <= FONT_MIN}
                       accessibilityRole="button"
@@ -1222,7 +1233,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
                     </SansText>
                     <Pressable
                       onPress={() => {
-                        changeFontSize(fontSize + 1);
+                        changeFontSize(stepReaderFontSize(fontSize, 1));
                       }}
                       disabled={fontSize >= FONT_MAX}
                       accessibilityRole="button"
