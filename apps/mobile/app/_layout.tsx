@@ -7,7 +7,10 @@
  * 3. 用 expo-font 加载构建期裁剪的思源宋体 Regular 子集
  *    （assets/fonts/GlintSerifSC-Regular.ttf，约 3 MB），并保证 SplashScreen
  *    必定收起（字体失败 / 超时都走兜底，绝不卡死在启动页）；
- * 4. 台呢底色 #0E3B2C 铺满全屏，状态栏图标用浅色。
+ * 4. 台呢底色 #0E3B2C 铺满全屏，状态栏图标用浅色；
+ * 5. 首帧后 fire-and-forget 初始化本地 SQLite（WAL 建表 + install id +
+ *    3 本示范书包预置）：绝不 await、绝不阻塞 SplashScreen 收起，
+ *    失败只记录诊断快照，不白屏（VAN-239）。
  */
 import 'react-native-gesture-handler';
 // 冷启动时间戳必须最先求值，因此紧随 polyfill 之后（ESM 按 import 顺序求值）。
@@ -26,6 +29,7 @@ import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import GlintSerifSC from '../assets/fonts/GlintSerifSC-Regular.ttf';
+import { initMobileLocalDatabase } from '../src/db/init';
 import { SERIF_FONT_FAMILY } from '../src/probe/reader-font';
 
 /** 字体加载兜底：即使字体模块异常，也会在此时长后强制收起启动页。 */
@@ -77,6 +81,13 @@ export default function RootLayout(): React.JSX.Element {
       clearTimeout(hardTimer);
     };
   }, [hideSplashOnce]);
+
+  // 本地 SQLite 冷启初始化：fire-and-forget，绝不让启动页等待数据库。
+  // `initMobileLocalDatabase` 永不 reject；失败只落在诊断快照里，
+  // 页面照常渲染，用户可以在下一次冷启时自动重试。
+  useEffect(() => {
+    void initMobileLocalDatabase();
+  }, []);
 
   if (!shouldHide) {
     // 启动页仍在屏幕上；返回同底色空容器，避免闪出未上字体的标题。

@@ -1,0 +1,391 @@
+{
+  "schemaVersion": "1.0",
+  "packId": "demo-active-reading",
+  "packVersion": 1,
+  "book": {
+    "title": "主动阅读与卡片笔记精要",
+    "author": "白泽书院 编",
+    "kind": "methodology",
+    "subtitle": "把读过的书，变成能用的想法",
+    "summary": "一本写给自学者的方法论小册：先用提问把书读活，再用卡片把想法留下来，最后用间隔复习与输出把它变成自己的东西。三章、六个动作，读完就可以在今晚的书桌前试第一遍。",
+    "cover": {
+      "hue": "leaf",
+      "motif": "stacked_bars"
+    }
+  },
+  "chapters": [
+    {
+      "id": "ch-active-01",
+      "index": 0,
+      "title": "第一章 带着问题读",
+      "paragraphs": [
+        "很多人读书像在收集，读完一本又添一本，合上书却说不清它到底改变了什么。问题不在于读得少，而在于读之前没有给自己一个要回答的问题。",
+        "阅读之前，先用三分钟做一次预读：看目录、看序言、翻一遍标题与图表，然后写下三个问题。问题不必宏大，可以是「作者为什么反对这一步」，也可以是「这一章想解决谁的麻烦」。",
+        "带着问题读，眼睛会自动筛选。原本平均用力的一页，忽然有了主干和枝叶；你会发现自己开始向作者发问，而不是被动地接收结论。",
+        "读的过程中，允许自己停下来。遇到关键段落，先用自己的话复述一遍，再看下一段。复述不顺的地方，往往就是理解还没有到位的地方。",
+        "最后要诚实地承认：有些问题读完全书也没有答案。这并不失败，它只是告诉你，下一次该带着更准确的问题回来。"
+      ]
+    },
+    {
+      "id": "ch-active-02",
+      "index": 1,
+      "title": "第二章 卡片笔记怎么记",
+      "paragraphs": [
+        "好笔记的标准不是记得多，而是以后还能用。抄原文最省力，却最难复用；真正有用的笔记，是把作者的意思翻译成自己的话，再挂上一个未来能用到的钩子。",
+        "一张卡片只写一个想法。想法多了就拆成两张，宁可编号细一些，也不要让一张卡片同时承担三件事。卡片越小，日后组合的可能性越大。",
+        "每张卡片建议写三层：正面写触发场景，也就是什么情况下会用到它；背面写洞见，用两三句话讲清你的理解；底部写行动，说明下一次可以拿它做什么。",
+        "卡片之间要建立连接。新卡片写完，强迫自己回答一个问题：它和已有的哪一张卡片相关，是支持、补充还是反驳？把关系写下来，笔记就开始生长成网络。",
+        "不要追求一次写好。卡片是活的，读到新证据就回来修改，发现旧判断有误就明确标注修正。允许不完美，反而更容易坚持。",
+        "最后，给卡片配一条原文证据。证据不必长，一两句能在书里指回原处就够了。没有证据的洞见，很可能只是你当时的情绪。"
+      ]
+    },
+    {
+      "id": "ch-active-03",
+      "index": 2,
+      "title": "第三章 让想法长在记忆里",
+      "paragraphs": [
+        "笔记写完就束之高阁，是最常见的浪费。要让想法留下来，需要两道工序：间隔复习与主动输出。",
+        "间隔复习的关键不是重复阅读，而是尝试回忆。合上卡片，先问自己这张卡片讲的是什么，答不出来再看背面。回忆失败的那一次，才是真正长记性的起点。",
+        "复习节奏可以简单一些：当天晚上回顾一次，第二天再回顾一次，之后隔几天、隔一周各回顾一次。答错的卡片提前回来，答对的卡片往后放。",
+        "主动输出是把想法变成自己的最短路径。每周挑一张卡片，写一段两百字的短文，或者讲给一个完全不懂的人听。讲不清楚的地方，就是理解的缺口。",
+        "输出之后要回收反馈。别人的提问不一定正确，但它能暴露你的表达盲区。把提问记下来，回到卡片上补一句证据，卡片就厚了一层。",
+        "最后一点，别把系统当成目的。卡片、复习、输出都只是工具，真正要回答的问题是：这本书改变了我哪一个具体的做法？如果一年之后只能留下三张卡片，你会留下哪三张？"
+      ]
+    }
+  ],
+  "knowledgeCards": [
+    {
+      "id": "card-active-question",
+      "title": "三分钟预读",
+      "frontTrigger": "拿起一本新书，不知道从哪里读起时",
+      "backInsight": "先看目录、序言、标题与图表，写下三个要回答的问题，读的时候眼睛才有筛选标准。",
+      "commonPitfall": "从第一页开始逐字读，用平均用力换来平均遗忘。",
+      "actionStep": "今晚选一本书，只读目录与序言，写下三个具体问题再开始正文。",
+      "chapterIndex": 0,
+      "evidenceQuote": "写下三个问题",
+      "evidenceLocator": {
+        "chapterIndex": 0,
+        "paragraphIndex": 1
+      },
+      "relatedQuestionIds": ["q-active-01"]
+    },
+    {
+      "id": "card-active-retell",
+      "title": "停下来复述",
+      "frontTrigger": "读完一段觉得很顺，却说不出它讲了什么时",
+      "backInsight": "遇到关键段落先用自己的话复述再看下一段，复述不顺的地方就是理解缺口。",
+      "commonPitfall": "把「读得顺」误当成「读懂了」。",
+      "actionStep": "今天读书时至少停三次，每次合上书用一句话复述刚读的内容。",
+      "chapterIndex": 0,
+      "evidenceQuote": "复述不顺的地方，往往就是理解还没有到位的地方",
+      "evidenceLocator": {
+        "chapterIndex": 0,
+        "paragraphIndex": 3
+      },
+      "relatedQuestionIds": ["q-active-05"]
+    },
+    {
+      "id": "card-active-one",
+      "title": "一张卡片一个想法",
+      "frontTrigger": "写笔记时想把一整章塞进一张卡片",
+      "backInsight": "卡片越小，日后组合的可能性越大；想法多了就拆，不要让它同时承担三件事。",
+      "commonPitfall": "为了省事合并卡片，结果每张都找不到重点。",
+      "actionStep": "把最近一张臃肿的笔记拆成三张，每张只保留一个判断。",
+      "chapterIndex": 1,
+      "evidenceQuote": "一张卡片只写一个想法",
+      "evidenceLocator": {
+        "chapterIndex": 1,
+        "paragraphIndex": 1
+      },
+      "relatedQuestionIds": ["q-active-03"]
+    },
+    {
+      "id": "card-active-layer",
+      "title": "卡片三层结构",
+      "frontTrigger": "不知道一张卡片应该写哪些内容时",
+      "backInsight": "正面写触发场景，背面写洞见，底部写行动，再加一条可指回原书的证据。",
+      "commonPitfall": "只抄原文，没有触发场景，日后想不起什么时候用。",
+      "actionStep": "用三层结构重写一张旧卡片，补齐触发场景与行动。",
+      "chapterIndex": 1,
+      "evidenceQuote": "正面写触发场景",
+      "evidenceLocator": {
+        "chapterIndex": 1,
+        "paragraphIndex": 2
+      },
+      "relatedQuestionIds": ["q-active-04", "q-active-06"]
+    },
+    {
+      "id": "card-active-retrieval",
+      "title": "回忆优先于重读",
+      "frontTrigger": "复习时习惯重新把书翻一遍",
+      "backInsight": "先合上卡片尝试回忆，答不出来再看背面；失败那一次才是记忆真正生长的起点。",
+      "commonPitfall": "把复习等同于重读，产生虚假的熟悉感。",
+      "actionStep": "下次复习先不看答案，口头回答每一张卡片，再核对。",
+      "chapterIndex": 2,
+      "evidenceQuote": "回忆失败的那一次，才是真正长记性的起点",
+      "evidenceLocator": {
+        "chapterIndex": 2,
+        "paragraphIndex": 1
+      },
+      "relatedQuestionIds": ["q-active-07"]
+    },
+    {
+      "id": "card-active-output",
+      "title": "两百字输出",
+      "frontTrigger": "读完一本书，说不出它改变了什么",
+      "backInsight": "每周挑一张卡片写两百字，或讲给完全不懂的人听；讲不清楚的地方就是理解缺口。",
+      "commonPitfall": "只用收藏和划线代替输出，积累的是疲惫不是能力。",
+      "actionStep": "本周选一张卡片，写两百字短文并发给一位朋友请他提一个问题。",
+      "chapterIndex": 2,
+      "evidenceQuote": "讲给一个完全不懂的人听",
+      "evidenceLocator": {
+        "chapterIndex": 2,
+        "paragraphIndex": 3
+      },
+      "relatedQuestionIds": ["q-active-08", "q-active-09"]
+    }
+  ],
+  "questions": [
+    {
+      "id": "q-active-01",
+      "type": "single_choice",
+      "prompt": "预读阶段建议写几个问题再开始读正文？",
+      "options": ["一个问题", "三个问题", "十个问题", "不需要写问题"],
+      "correctOptionIndex": 1,
+      "referenceAnswer": "写三个问题。",
+      "explanation": "原文写「写下三个问题」，数量不多不少，足以让眼睛有筛选标准又不至于被问题压住。",
+      "evidenceQuote": "写下三个问题",
+      "chapterIndex": 0,
+      "evidenceLocator": {
+        "chapterIndex": 0,
+        "paragraphIndex": 1
+      }
+    },
+    {
+      "id": "q-active-02",
+      "type": "single_choice",
+      "prompt": "作者认为读完全书仍有一些问题没有答案，这意味着什么？",
+      "options": [
+        "这本书质量太差",
+        "读书方法失败了，应当换一种方式",
+        "下次该带着更准确的问题回来",
+        "说明问题提得太少"
+      ],
+      "correctOptionIndex": 2,
+      "referenceAnswer": "并不失败，它只是告诉你下一次该带着更准确的问题回来。",
+      "explanation": "作者明确把「问题没有答案」解释为问题需要更准确，而不是否定读书本身。",
+      "evidenceQuote": "下一次该带着更准确的问题回来",
+      "chapterIndex": 0,
+      "evidenceLocator": {
+        "chapterIndex": 0,
+        "paragraphIndex": 4
+      }
+    },
+    {
+      "id": "q-active-03",
+      "type": "single_choice",
+      "prompt": "一张卡片建议写哪三层？",
+      "options": [
+        "标题、作者、页码",
+        "触发场景、洞见、行动",
+        "摘要、关键词、参考文献",
+        "问题、答案、评分"
+      ],
+      "correctOptionIndex": 1,
+      "referenceAnswer": "正面写触发场景，背面写洞见，底部写行动。",
+      "explanation": "三层结构让卡片可检索、可理解、可执行，再配一条原文证据即可。",
+      "evidenceQuote": "正面写触发场景，也就是什么情况下会用到它",
+      "chapterIndex": 1,
+      "evidenceLocator": {
+        "chapterIndex": 1,
+        "paragraphIndex": 2
+      }
+    },
+    {
+      "id": "q-active-04",
+      "type": "single_choice",
+      "prompt": "给卡片配一条原文证据的主要目的是什么？",
+      "options": [
+        "让笔记看起来更专业",
+        "方便以后把原文再抄一遍",
+        "避免把当时的情绪误当成洞见",
+        "满足出版格式要求"
+      ],
+      "correctOptionIndex": 2,
+      "referenceAnswer": "没有证据的洞见，很可能只是你当时的情绪。",
+      "explanation": "证据能指回原书，是把个人判断与文本事实分开的最简单办法。",
+      "evidenceQuote": "没有证据的洞见，很可能只是你当时的情绪",
+      "chapterIndex": 1,
+      "evidenceLocator": {
+        "chapterIndex": 1,
+        "paragraphIndex": 5
+      }
+    },
+    {
+      "id": "q-active-05",
+      "type": "true_false",
+      "prompt": "读得顺畅就说明已经读懂，不必停下来复述。",
+      "correctAnswer": false,
+      "referenceAnswer": "错误。复述不顺的地方，往往就是理解还没有到位的地方。",
+      "explanation": "顺畅只说明文字不难，不代表你已经能用自己的话把它讲清楚。",
+      "evidenceQuote": "复述不顺的地方，往往就是理解还没有到位的地方",
+      "chapterIndex": 0,
+      "evidenceLocator": {
+        "chapterIndex": 0,
+        "paragraphIndex": 3
+      }
+    },
+    {
+      "id": "q-active-06",
+      "type": "true_false",
+      "prompt": "卡片之间不需要建立连接，各自独立即可。",
+      "correctAnswer": false,
+      "referenceAnswer": "错误。新卡片写完要回答它和已有卡片是支持、补充还是反驳。",
+      "explanation": "原文专门要求给卡片之间建立关系，这样笔记才会生长成网络。",
+      "evidenceQuote": "把关系写下来，笔记就开始生长成网络",
+      "chapterIndex": 1,
+      "evidenceLocator": {
+        "chapterIndex": 1,
+        "paragraphIndex": 3
+      }
+    },
+    {
+      "id": "q-active-07",
+      "type": "true_false",
+      "prompt": "间隔复习时应当先尝试回忆，答不出来再看卡片背面。",
+      "correctAnswer": true,
+      "referenceAnswer": "正确。回忆失败的那一次，才是真正长记性的起点。",
+      "explanation": "先回忆再核对，才能暴露真实的掌握程度；直接重读只会带来虚假的熟悉感。",
+      "evidenceQuote": "合上卡片，先问自己这张卡片讲的是什么",
+      "chapterIndex": 2,
+      "evidenceLocator": {
+        "chapterIndex": 2,
+        "paragraphIndex": 1
+      }
+    },
+    {
+      "id": "q-active-08",
+      "type": "subjective",
+      "prompt": "请用自己的话解释「先尝试回忆再核对」为什么比反复重读更有效。",
+      "rubric": [
+        "说明合上材料回忆能暴露真实掌握程度",
+        "指出重读带来虚假熟悉感",
+        "结合「真正长记性的起点」说明机制"
+      ],
+      "referenceAnswer": "反复重读会让文字变得眼熟，眼熟被误当成掌握。合上卡片先回忆，答不出来的地方立刻暴露，大脑被迫重新组织信息，这一次努力才是记忆真正长出来的时刻。",
+      "explanation": "答案应同时覆盖重读的假象与回忆的提取练习作用，不要求使用「测试效应」等术语。",
+      "evidenceQuote": "合上卡片，先问自己这张卡片讲的是什么",
+      "chapterIndex": 2,
+      "evidenceLocator": {
+        "chapterIndex": 2,
+        "paragraphIndex": 1
+      }
+    },
+    {
+      "id": "q-active-09",
+      "type": "subjective",
+      "prompt": "作者提出「每周挑一张卡片写两百字」，请你评估这个做法对自学者的价值。",
+      "rubric": [
+        "指出输出能暴露理解缺口",
+        "说明小体量、可坚持的设计",
+        "给出可以落地的执行建议"
+      ],
+      "referenceAnswer": "两百字足够短，降低了开始的阻力；又足够长，必须把想法组织成完整的论述。写作或讲述过程中卡住的地方就是理解缺口，朋友的提问会进一步暴露盲区。它真正的价值是把输入转化成可检验的输出，并让反馈有地方落。",
+      "explanation": "评估题需要同时看到「量小易坚持」与「强制组织语言」两个设计意图，并落到执行层面。",
+      "evidenceQuote": "每周挑一张卡片，写一段两百字的短文",
+      "chapterIndex": 2,
+      "evidenceLocator": {
+        "chapterIndex": 2,
+        "paragraphIndex": 3
+      }
+    },
+    {
+      "id": "q-active-10",
+      "type": "subjective",
+      "prompt": "如果一年之后只能留下三张卡片，你会按什么标准挑选？请写出你的标准与理由。",
+      "rubric": [
+        "标准具体且可操作",
+        "说明为什么这项标准与「改变具体做法」相关",
+        "体现对工具与目的关系的思考"
+      ],
+      "referenceAnswer": "我会按「是否真的改变过我的做法」来挑：一张改写了我日常决策的、一张是可以反复用来说明某类问题的、一张是至今仍让我不安、需要继续验证的。前两张证明知识已落地，后一张保留继续生长的空间。工具只服务于改变，不服务于收藏的整齐。",
+      "explanation": "没有唯一答案，重点在标准要可检验，并回应第三章「书改变了我哪一个具体的做法」的核心问题。",
+      "evidenceQuote": "这本书改变了我哪一个具体的做法",
+      "chapterIndex": 2,
+      "evidenceLocator": {
+        "chapterIndex": 2,
+        "paragraphIndex": 5
+      }
+    }
+  ],
+  "inspirations": [
+    {
+      "id": "insp-active-01",
+      "quote": "问题不在于读得少，而在于读之前没有给自己一个要回答的问题",
+      "note": "把「我读了多少」换成「我要回答什么」。",
+      "chapterIndex": 0,
+      "evidenceLocator": {
+        "chapterIndex": 0,
+        "paragraphIndex": 0
+      }
+    },
+    {
+      "id": "insp-active-02",
+      "quote": "允许不完美，反而更容易坚持",
+      "note": "系统要能承受真实生活的杂乱。",
+      "chapterIndex": 1,
+      "evidenceLocator": {
+        "chapterIndex": 1,
+        "paragraphIndex": 4
+      }
+    },
+    {
+      "id": "insp-active-03",
+      "quote": "回忆失败的那一次，才是真正长记性的起点",
+      "note": "难受的地方，往往正是学习发生的地方。",
+      "chapterIndex": 2,
+      "evidenceLocator": {
+        "chapterIndex": 2,
+        "paragraphIndex": 1
+      }
+    },
+    {
+      "id": "insp-active-04",
+      "quote": "真正要回答的问题是：这本书改变了我哪一个具体的做法",
+      "note": "检验阅读的最终标尺，是行动。",
+      "chapterIndex": 2,
+      "evidenceLocator": {
+        "chapterIndex": 2,
+        "paragraphIndex": 5
+      }
+    }
+  ],
+  "roleplayScenarios": [
+    {
+      "id": "rp-active-review",
+      "title": "说服自己复习",
+      "context": "你是自己的拖延面，正劝自己今晚跳过卡片复习，去看点轻松的。",
+      "opponentOpening": "今天太累了，复习明天再说吧，反正我记得住。",
+      "goal": "三轮之内和对方达成一个今晚就能开始的最小行动。",
+      "rubric": [
+        "先承认疲惫，不硬碰",
+        "指出「记得住」的假象",
+        "给出五分钟以内可完成的最小动作"
+      ],
+      "relatedCardId": "card-active-retrieval"
+    },
+    {
+      "id": "rp-active-explain",
+      "title": "讲给外行听",
+      "context": "你向一位从不做读书笔记的朋友介绍卡片笔记法，对方半信半疑。",
+      "opponentOpening": "听起来很麻烦，我读书就是图个自在，为什么还要写卡片？",
+      "goal": "三轮之内用一个具体例子让对方理解卡片笔记的用处，不堆术语。",
+      "rubric": [
+        "用生活化例子代替术语",
+        "说明卡片解决了什么具体麻烦",
+        "不贬低对方的阅读方式"
+      ],
+      "relatedCardId": "card-active-output"
+    }
+  ]
+}

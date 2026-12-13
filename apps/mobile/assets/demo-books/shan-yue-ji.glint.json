@@ -1,0 +1,408 @@
+{
+  "schemaVersion": "1.0",
+  "packId": "demo-shan-yue-ji",
+  "packVersion": 1,
+  "book": {
+    "title": "山月记",
+    "author": "中岛敦",
+    "kind": "literary",
+    "subtitle": "公版经典改写本 · 人虎之间",
+    "summary": "陇西才子李征自恃文名，不肯与寻常人为伍，最终在荒山月夜化为猛虎。故人袁傪途经此地，与虎相对，听他说完一生的骄傲与悔恨。故事写的是才华，也写的是人如何喂养自己心里的猛兽。",
+    "cover": {
+      "hue": "orange",
+      "motif": "overlapping_discs"
+    }
+  },
+  "chapters": [
+    {
+      "id": "ch-shan-yue-01",
+      "index": 0,
+      "title": "第一章 陇西李征",
+      "paragraphs": [
+        "陇西人李征，字少卿，性情孤高，博闻强记，少年时便以文名震动乡里。他自视甚高，常觉得同辈不过尔尔，连应试的文章也写得锋芒毕露。",
+        "天宝年间，他考中进士，被授了一个不大的官职。旁人看来已经体面，他却郁郁不乐，总觉得自己的才学应当换来更高的位置。",
+        "几年之后，他索性辞官归乡，闭门读书写诗，发誓要凭一部传世之作扬名天下。乡人劝他稳妥些，他只淡淡一笑，不肯回头。",
+        "日子一年年过去，诗稿堆得比人还高，声名却始终没有走出陇西。家中的积蓄渐渐见底，妻儿的目光也由期待变成沉默。",
+        "他并非不努力的人，只是把全部力气都用在证明自己上。每逢夜深，他对着孤灯反复推敲字句，越写越觉得世间无人识货。",
+        "这种骄傲与羞怯交织的心气，像一根绷得太紧的弦。他自己也隐约知道危险，却宁愿把弦再拧紧一圈，也不肯承认自己只是寻常。"
+      ]
+    },
+    {
+      "id": "ch-shan-yue-02",
+      "index": 1,
+      "title": "第二章 荒山月夜",
+      "paragraphs": [
+        "又是一年秋天，他奉命出行，夜宿荒山驿站。月色极亮，照得窗纸发白，他忽然生出一股难以名状的烦躁，仿佛胸腔里藏着一头野兽。",
+        "那晚他辗转难眠，听见远处有虎啸声，竟觉得十分亲切。他起身推门，山风扑面，月光下的身体一点点拉长、生毛，手指缩成利爪。",
+        "等他回过神，自己已经伏在岩石上，四足着地，喉咙里发出低沉的呜咽。人声说不出口，只有风声与兽息在山谷间来回。",
+        "他试着回想妻子与书稿，记忆像隔着一层薄冰，清清楚楚却再也触不到。从此他在山林里捕食野兽，偶尔遇见行人，便拼命躲开。",
+        "最难过的是每逢月夜。月色一照，人的心思便一点点回来，他就蹲在山脊上，听着自己的呼吸，悔恨得几乎要把骨头咬碎。"
+      ]
+    },
+    {
+      "id": "ch-shan-yue-03",
+      "index": 2,
+      "title": "第三章 故人重逢",
+      "paragraphs": [
+        "第二年春天，监察御史袁傪奉使南下，途经这片山地。随行的差役都劝他绕路，说山里有一只专吃行人的猛虎。",
+        "袁傪却仗着天色尚早，带人径入山道。行到林深处，草丛忽然一动，一只斑斓猛虎跃出，众人惊散，他却站在原地没有退。",
+        "那虎并不扑上来，反而伏低身体，眼中似有悲哀。片刻之后，草丛里传出人的声音，一字一顿，正是李征旧日的口音。",
+        "李征隔着草木告诉老友，自己如今已是虎身人心，白日受兽性驱使，夜里才恢复人念。他说完这些，声音低下去，仿佛怕被风听走。",
+        "袁傪先是惊骇，继而酸楚。他命人远远退开，自己在石上坐下，与那只虎隔着一段月光，像从前在长安酒肆里那样慢慢说话。"
+      ]
+    },
+    {
+      "id": "ch-shan-yue-04",
+      "index": 3,
+      "title": "第四章 诗稿与自省",
+      "paragraphs": [
+        "李征托付老友两件事：一是照看他的妻儿，二是把他的诗稿带出去，寻一位真正懂诗的人读一读。",
+        "袁傪打开抄本，就着月光读了数首。诗句清峻有力，却时时露出刻意争胜的痕迹。他诚实地说了自己的看法，没有一味奉承。",
+        "李征沉默良久，忽然笑了。他说自己一生最怕的不是穷困，而是被人看轻，正是这份恐惧把他一路推向了山林。",
+        "他说起年轻时那些藐视同辈的念头，如今想来，羞耻多过骄傲。人心里的猛兽，往往不是一日长成的，而是一年年被自己喂养。",
+        "天将破晓，虎影渐渐焦躁。李征最后嘱托老友不必为他悲伤，也勿向他人夸耀他的诗，便转身向山林深处走去。",
+        "袁傪在原地坐到天明。后来他照看李家的孩子，也把那些诗稿收进箱底。山月依旧明亮，只是再没有人提起陇西那个不肯低头的读书人。"
+      ]
+    }
+  ],
+  "knowledgeCards": [
+    {
+      "id": "card-shanyue-talent",
+      "title": "才华与位置",
+      "frontTrigger": "读到一个人明明有才，却迟迟不被看见时",
+      "backInsight": "李征把自我价值系在职位与声名上，于是每一次未获赏识，都被他解读成对整个人格的否定。",
+      "commonPitfall": "把外界评价当成自我价值的唯一刻度，越努力越焦虑。",
+      "actionStep": "写下最近一次因为没被看见而愤怒的时刻，把发生的事实与自己的评价分两栏记录。",
+      "chapterIndex": 0,
+      "evidenceQuote": "总觉得自己的才学应当换来更高的位置",
+      "evidenceLocator": {
+        "chapterIndex": 0,
+        "paragraphIndex": 1
+      },
+      "relatedQuestionIds": ["q-shanyue-01"]
+    },
+    {
+      "id": "card-shanyue-tension",
+      "title": "骄傲的绷弦",
+      "frontTrigger": "当骄傲与羞怯同时出现，越努力越害怕被看穿时",
+      "backInsight": "骄傲要求他必须胜过别人，羞怯又让他不敢承受比较，两种力量同时拉扯，心弦终有绷断的一刻。",
+      "commonPitfall": "以为再用力一点就能赢回尊重，于是不断加码。",
+      "actionStep": "列出一件你只在私下努力、羞于让人知道的事，试着向一位可信任的人描述它。",
+      "chapterIndex": 0,
+      "evidenceQuote": "他自己也隐约知道危险，却宁愿把弦再拧紧一圈，也不肯承认自己只是寻常",
+      "evidenceLocator": {
+        "chapterIndex": 0,
+        "paragraphIndex": 5
+      },
+      "relatedQuestionIds": ["q-shanyue-07"]
+    },
+    {
+      "id": "card-shanyue-memory",
+      "title": "隔着薄冰的记忆",
+      "frontTrigger": "当一个人失去原本身份，却仍记得自己曾是谁时",
+      "backInsight": "记忆还在，却再也触不到，这种清醒比彻底的遗忘更残忍，也正是李征悲剧的重量所在。",
+      "commonPitfall": "以为只要还记得，就还算没有失去。",
+      "actionStep": "回想一次你与重要的人渐渐疏远的经过，写下一句当时没有说出口的话。",
+      "chapterIndex": 1,
+      "evidenceQuote": "记忆像隔着一层薄冰，清清楚楚却再也触不到",
+      "evidenceLocator": {
+        "chapterIndex": 1,
+        "paragraphIndex": 3
+      },
+      "relatedQuestionIds": ["q-shanyue-08"]
+    },
+    {
+      "id": "card-shanyue-moon",
+      "title": "月夜的悔恨",
+      "frontTrigger": "当夜深人静，白天压住的念头重新浮上来时",
+      "backInsight": "月光让人恢复自省，也让人无处遁形。悔恨之所以可贵，是因为它还证明着人的部分没有完全消失。",
+      "commonPitfall": "把悔恨当成自我惩罚，而不是改变的起点。",
+      "actionStep": "在睡前写下今天最想重来的一次选择，并补上一句明天可以做的补救动作。",
+      "chapterIndex": 1,
+      "evidenceQuote": "月色一照，人的心思便一点点回来",
+      "evidenceLocator": {
+        "chapterIndex": 1,
+        "paragraphIndex": 4
+      },
+      "relatedQuestionIds": ["q-shanyue-08"]
+    },
+    {
+      "id": "card-shanyue-listen",
+      "title": "诚实的倾听",
+      "frontTrigger": "朋友把自己的作品交到你手上，等着你的评价时",
+      "backInsight": "袁傪没有奉承，而是就着月光说出真实的判断。尊重一个人，有时正是认真对待他的作品。",
+      "commonPitfall": "把鼓励与奉承混为一谈，用漂亮话回避真正的交流。",
+      "actionStep": "下次给朋友反馈时，先指出一处具体的好，再提出一处具体可改的地方。",
+      "chapterIndex": 3,
+      "evidenceQuote": "他诚实地说了自己的看法，没有一味奉承",
+      "evidenceLocator": {
+        "chapterIndex": 3,
+        "paragraphIndex": 1
+      },
+      "relatedQuestionIds": ["q-shanyue-09"]
+    },
+    {
+      "id": "card-shanyue-beast",
+      "title": "喂养心里的兽",
+      "frontTrigger": "当一种情绪反复出现，逐渐变成习惯性的反应时",
+      "backInsight": "猛兽不是一夜长成的。每一次纵容比较、每一次把挫折解释为羞辱，都是在给兽添一口食。",
+      "commonPitfall": "只看见爆发的那一刻，忽略此前千百次的默许。",
+      "actionStep": "找出一个最近频繁出现的负面念头，记录它第一次出现的时间和当时的选择。",
+      "chapterIndex": 3,
+      "evidenceQuote": "人心里的猛兽，往往不是一日长成的，而是一年年被自己喂养",
+      "evidenceLocator": {
+        "chapterIndex": 3,
+        "paragraphIndex": 3
+      },
+      "relatedQuestionIds": ["q-shanyue-07", "q-shanyue-09"]
+    }
+  ],
+  "questions": [
+    {
+      "id": "q-shanyue-01",
+      "type": "single_choice",
+      "prompt": "李征辞官归乡，最直接的动机是什么？",
+      "options": [
+        "他厌恶官场应酬，只想安心养家",
+        "他自认才学应得更高位置，决心以传世之作扬名",
+        "他身体多病，需要回到陇西静养",
+        "他受乡人排挤，被迫离开长安"
+      ],
+      "correctOptionIndex": 1,
+      "referenceAnswer": "他自认才学应得更高位置，决心以传世之作扬名。",
+      "explanation": "原文写他「总觉得自己的才学应当换来更高的位置」，随后辞官闭门写诗，发誓凭传世之作扬名，可见辞职的核心动力是证明自己。",
+      "evidenceQuote": "发誓要凭一部传世之作扬名天下",
+      "chapterIndex": 0,
+      "evidenceLocator": {
+        "chapterIndex": 0,
+        "paragraphIndex": 2
+      }
+    },
+    {
+      "id": "q-shanyue-02",
+      "type": "single_choice",
+      "prompt": "变虎的那个夜晚，李征最先把异常感受成什么？",
+      "options": [
+        "一场过于清晰的梦",
+        "胸腔里藏着一头野兽般的烦躁",
+        "老友袁傪在远处呼唤",
+        "山中猎人设下的圈套"
+      ],
+      "correctOptionIndex": 1,
+      "referenceAnswer": "一股难以名状的烦躁，仿佛胸腔里藏着一头野兽。",
+      "explanation": "原文把变异前兆写成「仿佛胸腔里藏着一头野兽」，这是对内在失控的预感，而不是外在威胁。",
+      "evidenceQuote": "仿佛胸腔里藏着一头野兽",
+      "chapterIndex": 1,
+      "evidenceLocator": {
+        "chapterIndex": 1,
+        "paragraphIndex": 0
+      }
+    },
+    {
+      "id": "q-shanyue-03",
+      "type": "single_choice",
+      "prompt": "袁傪面对猛虎时的反应是哪一种？",
+      "options": [
+        "立刻带人围捕，想为地方除害",
+        "转身逃走，回城报官",
+        "留在原地，与虎隔着月光交谈",
+        "用弓箭射伤猛虎，逼它退走"
+      ],
+      "correctOptionIndex": 2,
+      "referenceAnswer": "他没有退，命人远远退开，自己在石上坐下，与虎隔着月光交谈。",
+      "explanation": "原文写他「站在原地没有退」，又「与那只虎隔着一段月光，像从前在长安酒肆里那样慢慢说话」，显示的是故人之情而非敌意。",
+      "evidenceQuote": "与那只虎隔着一段月光，像从前在长安酒肆里那样慢慢说话",
+      "chapterIndex": 2,
+      "evidenceLocator": {
+        "chapterIndex": 2,
+        "paragraphIndex": 4
+      }
+    },
+    {
+      "id": "q-shanyue-04",
+      "type": "single_choice",
+      "prompt": "李征托付诗稿时，希望袁傪怎样处理？",
+      "options": [
+        "替他刊印，传遍长安",
+        "寻一位真正懂诗的人读一读",
+        "把诗稿全部焚毁",
+        "交给他的妻儿保管"
+      ],
+      "correctOptionIndex": 1,
+      "referenceAnswer": "把诗稿带出去，寻一位真正懂诗的人读一读。",
+      "explanation": "原文把托付分成照看妻儿与带出诗稿两件事，诗稿的去处是「寻一位真正懂诗的人读一读」，而不是求名或销毁。",
+      "evidenceQuote": "寻一位真正懂诗的人读一读",
+      "chapterIndex": 3,
+      "evidenceLocator": {
+        "chapterIndex": 3,
+        "paragraphIndex": 0
+      }
+    },
+    {
+      "id": "q-shanyue-05",
+      "type": "true_false",
+      "prompt": "李征在乡间日夜努力，诗稿越积越多，声名也很快传遍天下。",
+      "correctAnswer": false,
+      "referenceAnswer": "错误。诗稿越积越多，声名却始终没有走出陇西。",
+      "explanation": "原文明确写「诗稿堆得比人还高，声名却始终没有走出陇西」，与题干的「传遍天下」相反。",
+      "evidenceQuote": "声名却始终没有走出陇西",
+      "chapterIndex": 0,
+      "evidenceLocator": {
+        "chapterIndex": 0,
+        "paragraphIndex": 3
+      }
+    },
+    {
+      "id": "q-shanyue-06",
+      "type": "true_false",
+      "prompt": "变成虎之后，李征白天受兽性驱使，夜里才恢复人的心思。",
+      "correctAnswer": true,
+      "referenceAnswer": "正确。他自述「白日受兽性驱使，夜里才恢复人念」。",
+      "explanation": "原文借李征之口交代了虎身人心的交替规律，这也是他只能在月夜与故人交谈的原因。",
+      "evidenceQuote": "白日受兽性驱使，夜里才恢复人念",
+      "chapterIndex": 2,
+      "evidenceLocator": {
+        "chapterIndex": 2,
+        "paragraphIndex": 3
+      }
+    },
+    {
+      "id": "q-shanyue-07",
+      "type": "true_false",
+      "prompt": "袁傪读诗后一味奉承，认为李征的诗毫无瑕疵。",
+      "correctAnswer": false,
+      "referenceAnswer": "错误。他只诚实说出看法，没有一味奉承。",
+      "explanation": "原文写诗中有刻意争胜的痕迹，袁傪「诚实地说了自己的看法，没有一味奉承」，这是朋友之间真正的尊重。",
+      "evidenceQuote": "他诚实地说了自己的看法，没有一味奉承",
+      "chapterIndex": 3,
+      "evidenceLocator": {
+        "chapterIndex": 3,
+        "paragraphIndex": 1
+      }
+    },
+    {
+      "id": "q-shanyue-08",
+      "type": "subjective",
+      "prompt": "结合全文，谈谈李征的才华与他的自尊是如何互相放大的。",
+      "rubric": [
+        "点出才华带来的高期待与位置焦虑",
+        "说明自尊如何把普通挫折解释成羞辱",
+        "结合原文至少两处情节或句子作证据"
+      ],
+      "referenceAnswer": "李征少年成名，才华让他相信自己理应站在更高的位置；一旦现实不配合，自尊便把「未被赏识」解释为「被轻看」，于是他辞官、闭门、加码写作，把全部力气用在证明自己上。才华越被自己看重，自尊越脆弱，最终在荒山月夜彻底断裂。",
+      "explanation": "回答需要抓住「才华—期待—羞辱—加码」这条因果链，并能引用辞官、孤灯推敲、绷弦等细节。",
+      "evidenceQuote": "把全部力气都用在证明自己上",
+      "chapterIndex": 0,
+      "evidenceLocator": {
+        "chapterIndex": 0,
+        "paragraphIndex": 4
+      }
+    },
+    {
+      "id": "q-shanyue-09",
+      "type": "subjective",
+      "prompt": "作者为什么把李征恢复人心的时刻安排在月夜？这样写有什么效果？",
+      "rubric": [
+        "指出月夜的清冷与自省氛围",
+        "说明悔恨让兽身仍具人的悲剧性",
+        "结合原文「月色一照」等语句分析"
+      ],
+      "referenceAnswer": "月夜安静、明亮，最适合照见一个人不愿面对的部分。李征在月光下恢复人的心思，意味着他并没有彻底失去人性，于是悔恨才显得格外沉重：他清楚自己变成了什么，却再也回不去。这种清醒让猛虎的形象带上了人的悲剧性。",
+      "explanation": "要点在于环境氛围与人物处境的双重作用：月夜既是回忆的开关，也是审判的灯。",
+      "evidenceQuote": "最难过的是每逢月夜",
+      "chapterIndex": 1,
+      "evidenceLocator": {
+        "chapterIndex": 1,
+        "paragraphIndex": 4
+      }
+    },
+    {
+      "id": "q-shanyue-10",
+      "type": "subjective",
+      "prompt": "如果你是袁傪，会如何回应李征的诗？请写出你的评价思路。",
+      "rubric": [
+        "给出真实评价而非一味奉承",
+        "说明判断依据，至少指出一处具体优点",
+        "照顾朋友处境，语气克制"
+      ],
+      "referenceAnswer": "我会先肯定诗句清峻有力之处，再指出刻意争胜的痕迹，并说明这痕迹为什么削弱了诗的力量。评价要具体到句子，不空泛赞美，也不借机打击，因为此时的朋友最需要的是被认真对待。",
+      "explanation": "本题没有唯一答案，重点在于评价是否具体、诚实且有分寸，是否理解袁傪的处境。",
+      "evidenceQuote": "诗句清峻有力，却时时露出刻意争胜的痕迹",
+      "chapterIndex": 3,
+      "evidenceLocator": {
+        "chapterIndex": 3,
+        "paragraphIndex": 1
+      }
+    }
+  ],
+  "inspirations": [
+    {
+      "id": "insp-shanyue-01",
+      "quote": "他自己也隐约知道危险，却宁愿把弦再拧紧一圈",
+      "note": "骄傲的代价，常常是先对自己隐瞒。",
+      "chapterIndex": 0,
+      "evidenceLocator": {
+        "chapterIndex": 0,
+        "paragraphIndex": 5
+      }
+    },
+    {
+      "id": "insp-shanyue-02",
+      "quote": "月色一照，人的心思便一点点回来",
+      "note": "夜深时的清醒，既是安慰，也是审判。",
+      "chapterIndex": 1,
+      "evidenceLocator": {
+        "chapterIndex": 1,
+        "paragraphIndex": 4
+      }
+    },
+    {
+      "id": "insp-shanyue-03",
+      "quote": "人心里的猛兽，往往不是一日长成的，而是一年年被自己喂养",
+      "note": "情绪不是突然失控的，它有很长的日常。",
+      "chapterIndex": 3,
+      "evidenceLocator": {
+        "chapterIndex": 3,
+        "paragraphIndex": 3
+      }
+    },
+    {
+      "id": "insp-shanyue-04",
+      "quote": "山月依旧明亮，只是再没有人提起陇西那个不肯低头的读书人",
+      "note": "山月不变，人的执念却把一生走成了绝路。",
+      "chapterIndex": 3,
+      "evidenceLocator": {
+        "chapterIndex": 3,
+        "paragraphIndex": 5
+      }
+    }
+  ],
+  "roleplayScenarios": [
+    {
+      "id": "rp-shanyue-clerk",
+      "title": "劝御史绕路",
+      "context": "你是袁傪的随行差役，深知山中虎患，眼看御史要带人直入山道。",
+      "opponentOpening": "大人，前面就是虎患最凶的山道，天色再好也不该拿性命去赌。",
+      "goal": "在三轮对话里说服对方采取更稳妥的方案，同时给出行程不误的替代办法。",
+      "rubric": [
+        "先承认风险，再说明顾虑",
+        "提出可执行的替代路线或时间安排",
+        "保持对上级的尊重，不顶撞"
+      ],
+      "relatedCardId": "card-shanyue-listen"
+    },
+    {
+      "id": "rp-shanyue-poetry",
+      "title": "月下论诗",
+      "context": "你与一位多年未见的老友重逢，他把自己最看重的作品交给你评价。",
+      "opponentOpening": "这些年我什么都放下了，只有这些诗，还等着一个真正懂它的人。",
+      "goal": "三轮之内给出既诚实又不伤人的评价，并让对话回到他真正的处境。",
+      "rubric": [
+        "评价具体到句子，不空泛",
+        "既指出优点，也指出可改之处",
+        "把话题引向对方真正需要的东西"
+      ],
+      "relatedCardId": "card-shanyue-listen"
+    }
+  ]
+}
