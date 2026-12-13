@@ -1,0 +1,139 @@
+/**
+ * 阅读器落点与进度语义纯函数（VAN-241）。
+ *
+ * 与 UI 解耦，便于确定性单测：
+ * - 字号常量与钳制直接复用 `db/app-meta` 的持久化口径（唯一真源，绝不重复定义）；
+ * - `clampChapterIndex` / `clampParagraphIndex`：把持久化里的脏值钳到有效范围；
+ * - `resolveReaderEntry`：继续阅读用 `resume` 落点并恢复本机像素偏移，目录点击直接章首；
+ * - `resolvePersistParagraphIndex`：读到全书末尾时给出 100% 完读的落库口径。
+ */
+import {
+  READER_FONT_SIZE_DEFAULT,
+  READER_FONT_SIZE_MAX,
+  READER_FONT_SIZE_MIN,
+  clampReaderFontSize,
+} from '../db/app-meta';
+import type { ReaderProgressState } from '../db/reader-store';
+
+export {
+  READER_FONT_SIZE_DEFAULT as READER_FONT_DEFAULT,
+  READER_FONT_SIZE_MAX as READER_FONT_MAX,
+  READER_FONT_SIZE_MIN as READER_FONT_MIN,
+  clampReaderFontSize,
+};
+
+/** 阅读器打开请求：继续阅读 / 指定章节。 */
+export type ReaderOpenRequest =
+  | { readonly kind: 'continue' }
+  | { readonly kind: 'chapter'; readonly chapterIndex: number };
+
+/** 章节的最小结构（只需要索引与段数）。 */
+export interface ReaderChapterLike {
+  readonly chapterIndex: number;
+  readonly paragraphCount: number;
+}
+
+/** 打开落点。 */
+export interface ReaderEntryTarget {
+  readonly chapterIndex: number;
+  readonly paragraphIndex: number;
+  /** 首帧布局完成后要恢复的像素偏移（只对继续阅读生效）。 */
+  readonly restoreScrollOffset: number;
+}
+
+/** 字号步进（步长 1，边界处保持不变）。 */
+export function stepReaderFontSize(current: number, delta: number): number {
+  const base = clampReaderFontSize(current);
+  const step = Number.isFinite(delta) ? Math.trunc(delta) : 0;
+  return clampReaderFontSize(base + step);
+}
+
+/** 把章节索引钳到 `0..chapterCount-1`；空书返回 0。 */
+export function clampChapterIndex(chapterIndex: number, chapterCount: number): number {
+  if (chapterCount <= 0) {
+    return 0;
+  }
+  if (!Number.isFinite(chapterIndex)) {
+    return 0;
+  }
+  return Math.min(chapterCount - 1, Math.max(0, Math.floor(chapterIndex)));
+}
+
+/** 把段落索引钳到 `0..paragraphCount-1`；空章返回 0。 */
+export function clampParagraphIndex(paragraphIndex: number, paragraphCount: number): number {
+  if (paragraphCount <= 0) {
+    return 0;
+  }
+  if (!Number.isFinite(paragraphIndex)) {
+    return 0;
+  }
+  return Math.min(paragraphCount - 1, Math.max(0, Math.floor(paragraphIndex)));
+}
+
+/**
+ * 计算打开落点。
+ *
+ * - 继续阅读：章节取 `resume.chapterIndex`（越界钳到有效章），段落取
+ *   `resume.paragraphIndex`（越界钳到该章最后一段）；只有「续读章正好是恢复章」时
+ *   才恢复本机像素偏移，跨章恢复时从章首开始以免错位；
+ * - 目录点击：直接章首，不恢复偏移。
+ */
+export function resolveReaderEntry(
+  request: ReaderOpenRequest,
+  progress: ReaderProgressState,
+  chapters: readonly ReaderChapterLike[],
+): ReaderEntryTarget {
+  if (chapters.length === 0) {
+    return { chapterIndex: 0, paragraphIndex: 0, restoreScrollOffset: 0 };
+  }
+  if (request.kind === 'chapter') {
+    const chapterIndex = clampChapterIndex(request.chapterIndex, chapters.length);
+    return { chapterIndex, paragraphIndex: 0, restoreScrollOffset: 0 };
+  }
+  const resume = progress.resume;
+  const chapterIndex = clampChapterIndex(resume.chapterIndex, chapters.length);
+  const chapter = chapters[chapterIndex];
+  const paragraphIndex = clampParagraphIndex(
+    resume.paragraphIndex,
+    chapter?.paragraphCount ?? 0,
+  );
+  return {
+    chapterIndex,
+    paragraphIndex,
+    restoreScrollOffset:
+      chapterIndex === resume.chapterIndex ? Math.max(0, progress.localScrollOffset) : 0,
+  };
+}
+
+/**
+ * 计算要落库的段落索引。
+ *
+ * 语义：
+ * - 普通情况保存「当前可见首段索引」，供续读恢复；
+ * - 已滚动到全书底部（末章末尾）时仍保存末段索引（`paragraphCount - 1`），
+ *   配合聚合口径 `min(段数, 索引 + 1)` 准确得到 100%；
+ * - 「全书仅 1 章 1 段」的极短书：未到底部保存 0（0%），到底部保存 1，
+ *   这样才能把「已读完」与「尚未开卷」区分开。
+ */
+export function resolvePersistParagraphIndex(input: {
+  readonly chapterIndex: number;
+  readonly chapterCount: number;
+  readonly paragraphIndex: number;
+  readonly paragraphCount: number;
+  /** 是否已滚动到全书底部（末章末尾）。 */
+  readonly reachedBookEnd?: boolean;
+}): number {
+  const { chapterIndex, chapterCount, paragraphIndex, paragraphCount } = input;
+  if (paragraphCount <= 0) {
+    return 0;
+  }
+  const clamped = clampParagraphIndex(paragraphIndex, paragraphCount);
+  const isLastChapter = chapterIndex >= chapterCount - 1;
+  if (!isLastChapter || input.reachedBookEnd !== true) {
+    return clamped;
+  }
+  if (chapterCount === 1 && paragraphCount === 1) {
+    return 1;
+  }
+  return paragraphCount - 1;
+}

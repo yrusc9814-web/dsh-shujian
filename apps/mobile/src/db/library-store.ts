@@ -392,7 +392,18 @@ function collectCorrectQuestionIds(
   return correct;
 }
 
-/** 计算全书进度：furthest 之前各章总段数 + 当前章已读段数，除以全书总段数。 */
+/**
+ * 计算全书进度：furthest 之前各章总段数 + 当前章已读段数，除以全书总段数。
+ *
+ * 锚点语义（VAN-241 起与阅读器统一）：
+ * - `furthest_paragraph_index` 是「当前读到的段落索引」（0 起），不是已读段数；
+ * - 未开卷（或刚「从头重读」）时双锚点均为 `(0, 0)`，进度严格为 0；
+ * - 一旦任一锚点 > 0，当前最远章按 `min(paragraph_count, index + 1)` 计入已读，
+ *   因此读到末章最后一段（`index = count - 1`）即 `readParagraphs === totalParagraphs`，
+ *   进度准确达到 100%；
+ * - 「全书仅 1 章 1 段」的短文允许把 furthest 推进到 `1` 表达完读，
+ *   该值与 `min(1, 1 + 1)` 一致，仍是 100%。
+ */
 function computeReadingProgress(
   chapters: readonly ChapterRow[],
   progress: ProgressRow | undefined,
@@ -413,12 +424,19 @@ function computeReadingProgress(
   }
   const furthestChapter = Math.max(0, Math.floor(progress.furthest_chapter_index));
   const furthestParagraph = Math.max(0, Math.floor(progress.furthest_paragraph_index));
+  // 尚未开卷：双锚点都在起点，绝不显示非零进度。
+  if (furthestChapter === 0 && furthestParagraph === 0) {
+    return 0;
+  }
   let readParagraphs = 0;
   for (const chapter of sorted) {
     if (chapter.chapter_index < furthestChapter) {
       readParagraphs += Math.max(0, chapter.paragraph_count);
     } else if (chapter.chapter_index === furthestChapter) {
-      readParagraphs += Math.min(Math.max(0, chapter.paragraph_count), furthestParagraph);
+      readParagraphs += Math.min(
+        Math.max(0, chapter.paragraph_count),
+        furthestParagraph + 1,
+      );
     }
   }
   return clamp01(readParagraphs / totalParagraphs);
@@ -489,18 +507,19 @@ function toSummary(
     activeQuestionIds.size,
     union.size,
   );
-  // 已读完的章数：furthest 之前各章全部完成；当前章读满全部段落时也算完成。
+  // 已读完的章数：furthest 之前各章全部完成；当前章读到末段（index + 1 >= 段数）也算完成。
+  // 双锚点仍在起点视为未开卷，已读章数严格为 0（与 0% 进度一致）。
   const furthestChapter = Math.max(0, Math.floor(progressRow?.furthest_chapter_index ?? 0));
   const furthestParagraph = Math.max(0, Math.floor(progressRow?.furthest_paragraph_index ?? 0));
   let readChapterCount = 0;
-  if (progressRow !== undefined) {
+  if (progressRow !== undefined && !(furthestChapter === 0 && furthestParagraph === 0)) {
     for (const chapter of chapters) {
       if (chapter.chapter_index < furthestChapter) {
         readChapterCount += 1;
       } else if (
         chapter.chapter_index === furthestChapter &&
         chapter.paragraph_count > 0 &&
-        furthestParagraph >= chapter.paragraph_count
+        furthestParagraph + 1 >= chapter.paragraph_count
       ) {
         readChapterCount += 1;
       }

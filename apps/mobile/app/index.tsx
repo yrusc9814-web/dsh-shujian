@@ -50,6 +50,10 @@ import { runSqliteWalProbe, type SqliteProbeResult } from '../src/probe/sqlite';
 import { round1 } from '../src/probe/stats';
 import { pickImportFile } from '../src/library/file-picker';
 import { useLibrary } from '../src/library/use-library';
+import { BookReaderOverlay } from '../src/reader/BookReaderOverlay';
+import type { BookReaderOverlayHandle } from '../src/reader/BookReaderOverlay';
+import { useReader } from '../src/reader/use-reader';
+import { useBackPriority } from '../src/navigation/back-priority';
 import {
   toBookDetailItem,
   toShelfMorphBook,
@@ -112,6 +116,7 @@ import type {
 import {
   colors,
   radii,
+  readerPaperThemes,
   resolveResponsiveTypography,
   resolveShelfLayout,
   SansText,
@@ -1251,6 +1256,41 @@ export default function ShowcaseScreen(): React.JSX.Element {
   const library = useLibrary();
   /** 详情页题包绑定进行中（用于防止重复点按与展示胶囊）。 */
   const [packBinding, setPackBinding] = useState(false);
+  const detailBookRef = useRef<BookDetailItem | null>(null);
+  /** 阅读器会话 / 打开请求（null 表示未打开）。 */
+  const reader = useReader({
+    onClosed: () => {
+      // 回到单书详情：先刷新书架统计，再把这本书的最新进度补回详情卡。
+      void library.refresh();
+      const current = detailBookRef.current;
+      if (current === null) {
+        return;
+      }
+      void library.readBookDetail(current.bookId).then((detail) => {
+        if (detail === null) {
+          return;
+        }
+        setDetailBook((previous) => {
+          if (previous === null || previous.bookId !== detail.id) {
+            return previous;
+          }
+          const next = withBookDetail(detail);
+          detailBookRef.current = next;
+          return next;
+        });
+      });
+    },
+  });
+  const openReader = reader.open;
+  const readerRef = useRef<BookReaderOverlayHandle>(null);
+  /** 阅读器内部面板（目录 / 外观）是否展开，供返回键优先级使用。 */
+  const [readerPanelOpen, setReaderPanelOpen] = useState(false);
+  /** 当前阅读纸色（驱动根 StatusBar：white/warm 深色图标，night 浅色图标）。 */
+  const [readerPaperKey, setReaderPaperKey] = useState<ReaderPaperKey>('white');
+
+  useEffect(() => {
+    detailBookRef.current = detailBook;
+  }, [detailBook]);
 
   /** 点开单书：先用汇总数据即时打开，再在后台补齐章节与题包状态。 */
   const handleOpenBook = useCallback(
@@ -1259,26 +1299,33 @@ export default function ShowcaseScreen(): React.JSX.Element {
       if (summary === undefined) {
         return;
       }
-      setDetailBook(toBookDetailItem(summary));
+      const item = toBookDetailItem(summary);
+      setDetailBook(item);
+      detailBookRef.current = item;
       void library.readBookDetail(bookId).then((detail) => {
         if (detail === null) {
           return;
         }
-        setDetailBook((previous) =>
-          previous !== null && previous.bookId === detail.id ? withBookDetail(detail) : previous,
-        );
+        setDetailBook((previous) => {
+          if (previous === null || previous.bookId !== detail.id) {
+            return previous;
+          }
+          const next = withBookDetail(detail);
+          detailBookRef.current = next;
+          return next;
+        });
       });
     },
     [library],
   );
 
-  // 章节点击：阅读器（VAN-241）尚未落地，先给清晰的回调入口与灵动胶囊提示。
-  const handleSelectChapter = useCallback((book: BookDetailItem, chapterIndex: number) => {
-    showPillToast({
-      message: `《${book.title}》第 ${chapterIndex + 1} 章已就位，阅读器下一单就接上`,
-      kind: 'checkin',
-    });
-  }, []);
+  // 章节点击：接通真实阅读器，直接打开第 k 章章首。
+  const handleSelectChapter = useCallback(
+    (book: BookDetailItem, chapterIndex: number) => {
+      void openReader(book.bookId, { kind: 'chapter', chapterIndex });
+    },
+    [openReader],
+  );
 
   // 详情页「绑定题包 / 更新题包」：调起 `.glint.json` 选择并直接绑定到这本书。
   const handleRequestPack = useCallback(
@@ -1348,12 +1395,13 @@ export default function ShowcaseScreen(): React.JSX.Element {
     setDetailBook(null);
   }, []);
 
-  const handleStartReading = useCallback((book: BookDetailItem) => {
-    showPillToast({
-      message: `正在试读《${book.title}》，可在下方调节纸色与字号`,
-      kind: 'checkin',
-    });
-  }, []);
+  /** 详情页「继续阅读」：真正打开阅读器并落到上次续读位置。 */
+  const handleStartReading = useCallback(
+    (book: BookDetailItem) => {
+      void openReader(book.bookId, { kind: 'continue' });
+    },
+    [openReader],
+  );
 
   const handleStartPractice = useCallback((book: BookDetailItem) => {
     showPillToast({ message: `已切到刷题：${book.title}`, kind: 'score' });
@@ -1370,6 +1418,11 @@ export default function ShowcaseScreen(): React.JSX.Element {
       message: `阅读器纸色已切到${label}，只作用于这枚试读卡`,
       kind: 'checkin',
     });
+  }, []);
+
+  /** 阅读器内部切换纸色：只联动根 StatusBar，不再弹胶囊（避免打断沉浸）。 */
+  const handleReaderPaperThemeChange = useCallback((key: ReaderPaperKey) => {
+    setReaderPaperKey(key);
   }, []);
 
   const handleBackToday = useCallback(() => {
@@ -1484,19 +1537,50 @@ export default function ShowcaseScreen(): React.JSX.Element {
     };
   }, [boot]);
 
-  // 系统返回：详情覆盖层打开时先关覆盖层（抽屉打开时返回交给抽屉自身处理）。
-  useEffect(() => {
-    if (detailBook === null || createSheetOpen) {
-      return undefined;
-    }
-    const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
-      setDetailBook(null);
-      return true;
-    });
-    return () => {
-      subscription.remove();
-    };
-  }, [createSheetOpen, detailBook]);
+  // 4 级物理返回键：面板 → 阅读器 → 单书详情 / 回今日 → 双击退出。
+  useBackPriority(
+    {
+      createSheetOpen,
+      readerPanelOpen,
+      clubWelcomeOpen: clubWelcome,
+      readerOpen: reader.session !== null,
+      bookDetailOpen: detailBook !== null,
+      activeTab,
+      closeReaderPanel: () => readerRef.current?.closePanel() ?? false,
+    },
+    {
+      closeOverlayOrPanel: () => {
+        if (createSheetOpen) {
+          sheetRef.current?.close();
+          return true;
+        }
+        if (readerPanelOpen) {
+          setReaderPanelOpen(false);
+          return true;
+        }
+        if (clubWelcome) {
+          setClubWelcome(false);
+          return true;
+        }
+        return false;
+      },
+      exitReader: () => {
+        readerRef.current?.requestExit();
+      },
+      closeBookDetail: () => {
+        setDetailBook(null);
+      },
+      backToTodayTab: () => {
+        setActiveTab('today');
+      },
+      promptExitAgain: () => {
+        showPillToast({ message: '再按一次返回退出书见', kind: 'poke' });
+      },
+      exitApp: () => {
+        BackHandler.exitApp();
+      },
+    },
+  );
 
   const clubActive = activeTab === 'club' && !clubWelcome && detailBook === null;
 
@@ -1531,8 +1615,16 @@ export default function ShowcaseScreen(): React.JSX.Element {
   return (
     <ReducedMotionOverrideProvider forceReducedMotion={forceReducedMotion}>
       <View style={styles.root} onLayout={handleLayout}>
-        {/* 状态栏单一来源：四个页签姿态全部传 statusBarStyle={null}，只有这里挂 StatusBar。 */}
-        <StatusBar style="light" />
+        {/* 状态栏单一来源：四页签姿态全部传 statusBarStyle={null}。
+            阅读器打开期间随纸色联动（纸色主题自带 barStyle：white/warm → dark，night → light）；
+            退出阅读器回到 Baize Folio 立即切回 light。 */}
+        <StatusBar
+          style={
+            reader.session !== null
+              ? readerPaperThemes[readerPaperKey].barStyle
+              : 'light'
+          }
+        />
         <View style={styles.content}>
           {visitedTabs.has('today') ? (
             <TabPane active={activeTab === 'today'}>
@@ -1602,6 +1694,19 @@ export default function ShowcaseScreen(): React.JSX.Element {
             onPaperThemeChange={handlePaperThemeChange}
             onSelectChapter={handleSelectChapter}
             onRequestPack={handleRequestPack}
+          />
+        )}
+        {/* 阅读器：in-tree absoluteFill（非 Modal），位于单书详情之上、抽屉与胶囊之下。 */}
+        {reader.session === null || reader.request === null ? null : (
+          <BookReaderOverlay
+            key={`${reader.session.bookId}-${reader.request.kind === 'chapter' ? `ch-${reader.request.chapterIndex}` : 'continue'}`}
+            ref={readerRef}
+            session={reader.session}
+            request={reader.request}
+            mode="reading"
+            onClose={reader.close}
+            onPaperThemeChange={handleReaderPaperThemeChange}
+            onPanelChange={setReaderPanelOpen}
           />
         )}
         {/* 抽屉挂在底栏之后：打开时遮罩盖住整页含底栏，关闭时 box-none 不挡触摸。 */}

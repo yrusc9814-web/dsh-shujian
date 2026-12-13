@@ -1,0 +1,76 @@
+/**
+ * 4 级物理返回键优先级决策（VAN-241，纯函数，零 React / 零原生依赖）。
+ *
+ * 层级（从上到下，命中即返回）：
+ * 1. 关闭顶层抽屉 / 弹层：新建抽屉、阅读器内部面板（目录 / 外观）、书院欢迎层；
+ * 2. 退出全屏阅读器（保存进度 + 刷写前台秒数）；
+ * 3. 关闭单书详情；否则若不在「今日」Tab 则回到「今日」；
+ * 4. 「今日」Tab 双击退出：2 秒内二次按退出 App，否则弹「再按一次返回退出书见」。
+ *
+ * 拆成独立模块的原因：真机 Hook 需要 `BackHandler`（React Native），
+ * 而决策本身必须能在 Node 测试环境 100% 确定性覆盖，所以这里保持零依赖。
+ */
+
+/** 双击退出 App 的时间窗口（毫秒）。 */
+export const EXIT_CONFIRM_WINDOW_MS = 2000;
+
+/** 可停留页签。 */
+export type BackTabKey = 'today' | 'library' | 'practice' | 'club';
+
+/** 返回键决策输入快照。 */
+export interface BackPriorityState {
+  /** `+` 新建抽屉是否展开。 */
+  readonly createSheetOpen: boolean;
+  /** 阅读器内部面板（目录 / 外观设置）是否展开。 */
+  readonly readerPanelOpen: boolean;
+  /** 书院欢迎全屏层是否展开。 */
+  readonly clubWelcomeOpen: boolean;
+  /** 全屏阅读器是否打开。 */
+  readonly readerOpen: boolean;
+  /** 单书详情覆盖层是否打开。 */
+  readonly bookDetailOpen: boolean;
+  /** 当前停留的可停留页签。 */
+  readonly activeTab: BackTabKey;
+  /** 上一次「再按一次」提示的时刻；null 表示尚未提示过。 */
+  readonly lastExitPromptAtMs: number | null;
+  /** 本次按下返回键的时刻。 */
+  readonly nowMs: number;
+}
+
+/** 返回键动作。 */
+export type BackAction =
+  | { readonly kind: 'close_overlay_or_panel' }
+  | { readonly kind: 'exit_reader' }
+  | { readonly kind: 'close_book_detail' }
+  | { readonly kind: 'back_to_today_tab' }
+  | { readonly kind: 'prompt_exit_again'; readonly nextPromptAtMs: number }
+  | { readonly kind: 'exit_app' };
+
+/**
+ * 纯决策：返回键该做什么。
+ *
+ * 顺序即优先级；第 1 级内部不再细分抽屉与面板，调用方按自己最小开销的关闭路径执行，
+ * 因此这一级只给出统一动作 `close_overlay_or_panel`。
+ */
+export function resolveBackAction(state: BackPriorityState): BackAction {
+  if (state.createSheetOpen || state.readerPanelOpen || state.clubWelcomeOpen) {
+    return { kind: 'close_overlay_or_panel' };
+  }
+  if (state.readerOpen) {
+    return { kind: 'exit_reader' };
+  }
+  if (state.bookDetailOpen) {
+    return { kind: 'close_book_detail' };
+  }
+  if (state.activeTab !== 'today') {
+    return { kind: 'back_to_today_tab' };
+  }
+  if (
+    state.lastExitPromptAtMs !== null &&
+    state.nowMs - state.lastExitPromptAtMs >= 0 &&
+    state.nowMs - state.lastExitPromptAtMs < EXIT_CONFIRM_WINDOW_MS
+  ) {
+    return { kind: 'exit_app' };
+  }
+  return { kind: 'prompt_exit_again', nextPromptAtMs: state.nowMs };
+}

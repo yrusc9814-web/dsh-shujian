@@ -180,7 +180,7 @@ describe('VAN-240：书房聚合口径', () => {
       await driver.run(
         `INSERT INTO reading_progress (
            book_id, furthest_chapter_index, furthest_paragraph_index, updated_at_ms
-         ) VALUES ('book-a', 1, 1, 1)`,
+         ) VALUES ('book-a', 1, 0, 1)`,
       );
 
       const books = await listLibraryBooks(driver);
@@ -196,7 +196,7 @@ describe('VAN-240：书房聚合口径', () => {
       expect(first.questionCount).toBe(2);
       expect(first.highlightCount).toBe(2);
       expect(first.readChapterCount).toBe(1);
-      // 进度 =（第一章 3 段全部 + 第二章读到 1 段）/ 全书 5 段 = 0.8。
+      // 进度 =（第一章 3 段全部 + 第二章当前落在第 1 段，计入 1 段）/ 全书 5 段 = 0.8。
       expect(first.progress).toBeCloseTo(0.8, 6);
 
       const detail = await getBookDetail(driver, 'book-a');
