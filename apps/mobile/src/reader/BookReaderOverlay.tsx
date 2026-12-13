@@ -61,6 +61,16 @@ import {
   type ReaderPaperTheme,
 } from '../theme';
 import { showPillToast } from '../components';
+import { getErrorCopy, resolveHostAiFetch } from '@glint/core';
+import {
+  askReaderPassageCompanion,
+  buildSurroundingContext,
+  expoSecureSecretStore,
+  formatCompanionNoteBody,
+  readAiSettings,
+  type AiCompanionOutcome,
+} from '../ai';
+import { AiCompanionSheet } from './AiCompanionSheet';
 import {
   REDUCED_MOTION_DURATION_MS,
   useEffectiveReducedMotion,
@@ -150,13 +160,13 @@ export interface BookReaderOverlayProps {
   readonly onPanelChange?: (open: boolean) => void;
   /** 划线 / 想法变更后回调（宿主刷新单书主页「划线数」）。 */
   readonly onHighlightsChanged?: () => void;
-  /** VAN-243 预留：段落操作面板的「问 AI 伴读」；不传则不渲染该按钮。 */
-  readonly onAskAiCompanion?: (target: {
-    readonly chapterIndex: number;
-    readonly paragraphIndex: number;
-    readonly quote: string;
-    readonly highlightId: string | null;
-  }) => void;
+  /**
+   * VAN-243：伴读抽屉「去设置」的宿主承接口。
+   *
+   * 宿主传空实现/轻提示即可（`VAN-247` 会换成真实设置页，零重构对接）。
+   * 缺省时抽屉自己收起并提示。
+   */
+  readonly onNavigateToSettings?: () => void;
 }
 
 /** 面板种类。 */
@@ -165,7 +175,15 @@ type ReaderPanel =
   | 'toc'
   | 'appearance'
   | 'paragraph'
-  | 'chapter_summary';
+  | 'chapter_summary'
+  | 'ai_companion';
+
+/** AI 伴读的选中目标（与段落面板解耦：段落面板关闭后仍可继续问答）。 */
+interface CompanionTarget {
+  readonly chapterIndex: number;
+  readonly paragraphIndex: number;
+  readonly quote: string;
+}
 
 /** 批注汇总面板覆盖范围：仅「更新前的历史批注」或「本章全部批注」。 */
 type ChapterNotesScope = 'summary' | 'all';
@@ -286,7 +304,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       onPaperThemeChange,
       onPanelChange,
       onHighlightsChanged,
-      onAskAiCompanion,
+      onNavigateToSettings,
     },
     ref,
   ) {
@@ -327,6 +345,28 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
     const [highlightBusy, setHighlightBusy] = useState(false);
     /** 只看「更新前的历史批注」提示卡是否已手动收起。 */
     const [summaryHintDismissed, setSummaryHintDismissed] = useState(false);
+    /** AI 伴读目标（段落面板点「问 AI 伴读」后接管，独立于段落面板状态）。 */
+    const [companionTarget, setCompanionTarget] = useState<CompanionTarget | null>(null);
+    /** 是否已配置 AI Key（`null` = 正在异步读取）。 */
+    const [companionHasApiKey, setCompanionHasApiKey] = useState<boolean | null>(null);
+    /** 最近一次伴读结果（收起再开不丢）。 */
+    const [companionOutcome, setCompanionOutcome] = useState<AiCompanionOutcome | null>(null);
+    /** 最近一次提问文本。 */
+    const [companionQuestion, setCompanionQuestion] = useState('');
+    /** 是否有在飞请求。 */
+    const [companionAsking, setCompanionAsking] = useState(false);
+    /** 伴读结果是否已收藏为本章想法。 */
+    const [companionSaved, setCompanionSaved] = useState(false);
+
+    const companionAbortRef = useRef<AbortController | null>(null);
+    const companionRequestIdRef = useRef(0);
+    /** 卸载兜底：组件卸载时取消在飞请求，避免 setState after unmount。 */
+    useEffect(() => {
+      return () => {
+        companionAbortRef.current?.abort();
+        companionAbortRef.current = null;
+      };
+    }, []);
 
     const paperTheme = readerPaperThemes[paperKey];
     const chapter = chapters[chapterIndex];
@@ -664,9 +704,204 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       [anchoredByParagraph, isPreview, onPanelChange],
     );
 
+    /* ---------------- AI 伴读（按需抽屉，零网络请求读设置） ---------------- */
+
+    /** 收起伴读抽屉：先取消在飞请求，再收起面板（绝不让请求回写已卸载的 UI）。 */
+    const closeCompanion = useCallback(() => {
+      companionAbortRef.current?.abort();
+      companionAbortRef.current = null;
+      companionRequestIdRef.current += 1;
+      setCompanionAsking(false);
+      updatePanel('none');
+    }, [updatePanel]);
+
+    /**
+     * 打开伴读抽屉。
+     *
+     * 每次打开只做一次本地 `readAiSettings`（Keystore + app_meta，无网络），
+     * 顺手清掉上一次的问答结果，避免把旧段落的回答展示到新段落上。
+     */
+    const openCompanion = useCallback(
+      (target: CompanionTarget) => {
+        setParagraphTarget(null);
+        setCompanionTarget(target);
+        setCompanionOutcome(null);
+        setCompanionQuestion('');
+        setCompanionSaved(false);
+        setCompanionHasApiKey(null);
+        setCompanionAsking(false);
+        setConfirmReset(false);
+        setPanel('ai_companion');
+        onPanelChange?.(true);
+        const driver = getMobileDatabase();
+        if (driver === null) {
+          setCompanionHasApiKey(false);
+          return;
+        }
+        void readAiSettings(driver, expoSecureSecretStore)
+          .then((settings) => {
+            if (!mountedRef.current) {
+              return;
+            }
+            setCompanionHasApiKey(settings.hasApiKey);
+          })
+          .catch(() => {
+            if (mountedRef.current) {
+              // 读不到就按「未配置」处理：引导去设置，绝不阻断阅读。
+              setCompanionHasApiKey(false);
+            }
+          });
+      },
+      [onPanelChange],
+    );
+
+    /** 发起一次伴读提问（取消上一次在飞请求，保证结果永远来自最新一问）。 */
+    const askCompanion = useCallback(
+      async (question: string): Promise<AiCompanionOutcome> => {
+        const target = companionTarget;
+        const driver = getMobileDatabase();
+        if (target === null || driver === null) {
+          const copy = getErrorCopy('ai.network');
+          const outcome: AiCompanionOutcome = {
+            ok: false,
+            errorCode: 'ai.network',
+            copy,
+            retryable: true,
+          };
+          if (mountedRef.current) {
+            setCompanionQuestion(question);
+            setCompanionOutcome(outcome);
+          }
+          return outcome;
+        }
+
+        companionAbortRef.current?.abort();
+        const controller = new AbortController();
+        companionAbortRef.current = controller;
+        companionRequestIdRef.current += 1;
+        const requestId = companionRequestIdRef.current;
+
+        if (mountedRef.current) {
+          setCompanionQuestion(question);
+          setCompanionOutcome(null);
+          setCompanionSaved(false);
+          setCompanionAsking(true);
+        }
+
+        // 上下文只取当前章的前后相邻段（不进正文全文搜索，不跨章）。
+        const chapterParagraphs =
+          chapters[clampChapterIndex(target.chapterIndex, chapters.length)]?.paragraphs ?? [];
+        const chapterTitle =
+          chapters[clampChapterIndex(target.chapterIndex, chapters.length)]?.title ?? '';
+
+        let outcome: AiCompanionOutcome;
+        try {
+          outcome = await askReaderPassageCompanion({
+            driver,
+            secretStore: expoSecureSecretStore,
+            bookTitle: session.title,
+            chapterTitle,
+            selectedPassage: target.quote,
+            question,
+            surroundingContext: buildSurroundingContext(chapterParagraphs, target.paragraphIndex),
+            fetch: resolveHostAiFetch() ?? (async () => {
+              throw new Error('fetch unavailable');
+            }),
+            signal: controller.signal,
+          });
+        } catch {
+          // 服务层已兜底所有错误，这里只防极端宿主异常；绝不透传原始异常。
+          outcome = {
+            ok: false,
+            errorCode: 'ai.network',
+            copy: getErrorCopy('ai.network'),
+            retryable: true,
+          };
+        }
+
+        if (requestId !== companionRequestIdRef.current) {
+          // 已被更新的一问 / 收起抽屉取代：丢弃旧结果，绝不覆盖 UI。
+          return outcome;
+        }
+        if (companionAbortRef.current === controller) {
+          companionAbortRef.current = null;
+        }
+        if (mountedRef.current) {
+          setCompanionAsking(false);
+          setCompanionOutcome(outcome);
+        }
+        return outcome;
+      },
+      [chapters, companionTarget, session.title],
+    );
+
+    /** 收藏伴读结果为本章想法：走 `ai_companion` 槽位，绝不覆盖用户原想法。 */
+    const saveCompanionAsNote = useCallback(async (): Promise<boolean> => {
+      const target = companionTarget;
+      const outcome = companionOutcome;
+      if (target === null || outcome === null || !outcome.ok) {
+        return false;
+      }
+      const driver = getMobileDatabase();
+      if (driver === null) {
+        showPillToast({ message: '本地书房还没准备好，稍后再试一次', kind: 'poke' });
+        return false;
+      }
+      // 复用当前段落的既有划线：保留用户的收藏 / 共享状态与他自己写下的想法。
+      const existing =
+        anchoredByParagraph.get(target.paragraphIndex) ??
+        null;
+      const note = formatCompanionNoteBody(outcome, companionQuestion);
+      try {
+        await upsertParagraphHighlight(driver, {
+          bookId: session.bookId,
+          chapterIndex: target.chapterIndex,
+          paragraphIndex: target.paragraphIndex,
+          quote: target.quote,
+          note,
+          noteSource: 'ai_companion',
+          isFavorite: existing?.isFavorite ?? true,
+          sharedToClub: existing?.sharedToClub ?? false,
+          highlightId: existing?.id,
+          localDate: formatDeviceLocalDate(),
+          nowMs: Date.now(),
+        });
+        if (mountedRef.current) {
+          setCompanionSaved(true);
+        }
+        await reloadChapterNotes();
+        onHighlightsChanged?.();
+        showPillToast({ message: '已收藏到本章想法', kind: 'checkin' });
+        return true;
+      } catch {
+        showPillToast({ message: '这条伴读没存进去，再点一次就好', kind: 'poke' });
+        return false;
+      }
+    }, [
+      anchoredByParagraph,
+      companionOutcome,
+      companionQuestion,
+      companionTarget,
+      onHighlightsChanged,
+      reloadChapterNotes,
+      session.bookId,
+    ]);
+
+    /** 「去设置」：宿主承接时交回宿主；缺省收起抽屉并温和提示（VAN-247 接入真实设置页）。 */
+    const handleNavigateToSettings = useCallback(() => {
+      closeCompanion();
+      if (onNavigateToSettings !== undefined) {
+        onNavigateToSettings();
+        return;
+      }
+      showPillToast({
+        message: '设置页将在今日与设置模块开放密钥填写，当前离线阅读与练习照常可用',
+        kind: 'poke',
+      });
+    }, [closeCompanion, onNavigateToSettings]);
+
     /** 打开本章批注面板（汇总 / 全部）。 */
-    const openChapterNotes = useCallback(
-      (scope: ChapterNotesScope) => {
+    const openChapterNotes = useCallback(      (scope: ChapterNotesScope) => {
         setNotesScope(scope);
         setParagraphTarget(null);
         setPanel('chapter_summary');
@@ -958,6 +1193,10 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
         return;
       }
       closedRef.current = true;
+      // 退出即取消在飞伴读请求（不等待网络），随后再排空进度写入。
+      companionAbortRef.current?.abort();
+      companionAbortRef.current = null;
+      companionRequestIdRef.current += 1;
       if (scrollTimerRef.current !== null) {
         clearTimeout(scrollTimerRef.current);
         scrollTimerRef.current = null;
@@ -978,9 +1217,14 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       if (panel === 'none') {
         return false;
       }
+      if (panel === 'ai_companion') {
+        // 伴读抽屉是第 1 优先级：先取消在飞请求再收起，绝不直接退出阅读器。
+        closeCompanion();
+        return true;
+      }
       updatePanel('none');
       return true;
-    }, [panel, updatePanel]);
+    }, [closeCompanion, panel, updatePanel]);
 
     useImperativeHandle(ref, () => ({ requestExit, closePanel }), [closePanel, requestExit]);
 
@@ -1008,6 +1252,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
         setParagraphIndex(0);
         setPanel('none');
         setConfirmReset(false);
+        // 换章由下方 `chapterIndex` effect 统一取消在飞伴读请求并清空伴读态。
         onPanelChange?.(false);
         void queueProgressSave();
       },
@@ -1021,6 +1266,18 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       },
       [goToChapter],
     );
+
+    /* ---------------- AI 伴读：切章 / 关闭时清空 ---------------- */
+    useEffect(() => {
+      setCompanionTarget(null);
+      setCompanionOutcome(null);
+      setCompanionQuestion('');
+      setCompanionSaved(false);
+      setCompanionAsking(false);
+      companionAbortRef.current?.abort();
+      companionAbortRef.current = null;
+      companionRequestIdRef.current += 1;
+    }, [chapterIndex]);
 
     /* ---------------- 字号 ---------------- */
     const changeFontSize = useCallback((next: number) => {
@@ -1691,8 +1948,8 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
           />
         )}
 
-        {/* 面板：遮罩 + 底部实底纸色卡。 */}
-        {panel === 'none' ? null : (
+        {/* 面板：遮罩 + 底部实底纸色卡。AI 伴读抽屉自带 BottomSheet 遮罩，单独渲染。 */}
+        {panel === 'none' || panel === 'ai_companion' ? null : (
           <View style={StyleSheet.absoluteFill}>
             <Pressable
               accessibilityRole="button"
@@ -1909,18 +2166,13 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
                     handleDeleteHighlight(active.id);
                   }
                 }}
-                {...(onAskAiCompanion === undefined
-                  ? {}
-                  : {
-                      onAskAiCompanion: () => {
-                        onAskAiCompanion({
-                          chapterIndex: paragraphTarget.chapterIndex,
-                          paragraphIndex: paragraphTarget.paragraphIndex,
-                          quote: paragraphTarget.quote,
-                          highlightId: paragraphTarget.highlight?.id ?? null,
-                        });
-                      },
-                    })}
+                onAskAiCompanion={() => {
+                  openCompanion({
+                    chapterIndex: paragraphTarget.chapterIndex,
+                    paragraphIndex: paragraphTarget.paragraphIndex,
+                    quote: paragraphTarget.quote,
+                  });
+                }}
               />
             ) : (
               <ChapterNotesPanel
@@ -1934,6 +2186,29 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
             )}
           </View>
         )}
+
+        {/* AI 伴读抽屉：自带 BottomSheet 遮罩与吸附点，独立于上方通用面板层。
+            外层 absoluteFill + zIndex 保证遮罩盖住顶栏（顶栏自身 zIndex: 2）。 */}
+        {panel === 'ai_companion' && companionTarget !== null ? (
+          <View style={[StyleSheet.absoluteFill, styles.companionLayer]}>
+            <AiCompanionSheet
+              theme={paperTheme}
+              insetsBottom={insets.bottom}
+              chapterIndex={companionTarget.chapterIndex}
+              paragraphIndex={companionTarget.paragraphIndex}
+              quote={companionTarget.quote}
+              hasApiKey={companionHasApiKey}
+              onAsk={askCompanion}
+              asking={companionAsking}
+              outcome={companionOutcome}
+              lastQuestion={companionQuestion}
+              onClose={closeCompanion}
+              onNavigateToSettings={handleNavigateToSettings}
+              onSaveAsNote={saveCompanionAsNote}
+              savedAsNote={companionSaved}
+            />
+          </View>
+        ) : null}
       </View>
     );
   },
@@ -1942,6 +2217,9 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
 const styles = StyleSheet.create({
   root: {
     flex: 1,
+  },
+  companionLayer: {
+    zIndex: 3,
   },
   topBar: {
     zIndex: 2,

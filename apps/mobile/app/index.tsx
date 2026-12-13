@@ -1374,6 +1374,19 @@ export default function ShowcaseScreen(): React.JSX.Element {
     detailBookRef.current = detailBook;
   }, [detailBook]);
 
+  /**
+   * 伴读抽屉「去设置」的宿主承接（VAN-243）。
+   *
+   * 本单不实现完整设置页（VAN-247 负责）：只弹温和提示，
+   * 说明设置页即将开放、离线阅读照常。抽屉内部已先收起自身。
+   */
+  const handleNavigateToAiSettings = useCallback(() => {
+    showPillToast({
+      message: '设置页将在今日与设置模块开放密钥填写，当前离线阅读与练习照常可用',
+      kind: 'poke',
+    });
+  }, []);
+
   /** 点开单书：先用汇总数据即时打开，再在后台补齐章节与题包状态。 */
   const handleOpenBook = useCallback(
     (bookId: string) => {
@@ -1821,6 +1834,7 @@ export default function ShowcaseScreen(): React.JSX.Element {
             onPaperThemeChange={handleReaderPaperThemeChange}
             onPanelChange={setReaderPanelOpen}
             onHighlightsChanged={handleHighlightsChanged}
+            onNavigateToSettings={handleNavigateToAiSettings}
           />
         )}
         {/* 抽屉挂在底栏之后：打开时遮罩盖住整页含底栏，关闭时 box-none 不挡触摸。 */}

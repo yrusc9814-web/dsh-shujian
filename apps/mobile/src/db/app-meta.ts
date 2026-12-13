@@ -18,6 +18,12 @@ export const APP_META_KEYS = {
   demoBooksSeedVersion: 'demo_books_seed_version',
   readerPaperTheme: 'reader_paper_theme',
   readerFontSize: 'reader_font_size',
+  // ---- AI 非敏感配置（VAN-243）----
+  // 只存 provider / 基址 / 模型名；API Key 一律走 expo-secure-store，
+  // 绝不进入 SQLite 任何表（见 `src/ai/ai-config-store.ts`）。
+  aiProvider: 'ai_provider',
+  aiBaseUrl: 'ai_base_url',
+  aiModel: 'ai_model',
 } as const;
 
 /** 阅读器纸色档位（与阅读器三档护眼纸色一一对应：纯白 / 暖米 / 夜读墨绿）。 */

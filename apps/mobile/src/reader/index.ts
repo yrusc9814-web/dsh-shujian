@@ -6,6 +6,8 @@
  */
 export { BookReaderOverlay } from './BookReaderOverlay';
 export type { BookReaderOverlayHandle, BookReaderOverlayProps } from './BookReaderOverlay';
+export { AiCompanionSheet, COMPANION_QUICK_QUESTIONS } from './AiCompanionSheet';
+export type { AiCompanionSheetProps } from './AiCompanionSheet';
 export { useReader } from './use-reader';
 export type { ReaderController, UseReaderOptions } from './use-reader';
 export {
