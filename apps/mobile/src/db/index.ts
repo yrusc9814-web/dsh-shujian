@@ -19,3 +19,4 @@ export * from './reader-store';
 export * from './highlight-store';
 export * from './book-importer';
 export * from './checkin-store';
+export * from './practice-store';

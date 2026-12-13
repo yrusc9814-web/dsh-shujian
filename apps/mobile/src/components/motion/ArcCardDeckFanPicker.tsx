@@ -20,7 +20,7 @@
  * （全文件不出现 elevation / shadow* 属性）；颜色只取 `../../theme`；
  * 中文文案只用常见规范汉字（GB2312），装饰符号只用「·」。
  */
-import { forwardRef, useCallback, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import type { ReactElement } from 'react';
 import { Pressable, StyleSheet, View, useWindowDimensions } from 'react-native';
 import type { StyleProp, ViewStyle } from 'react-native';
@@ -88,6 +88,13 @@ export interface ArcCardDeckFanPickerProps {
 export interface ArcCardDeckFanPickerHandle {
   /** 切到下一张卡（到末尾后钳制在最后一张），并复位回正面。 */
   nextCard: () => void;
+  /**
+   * 切到指定卡（越界自动夹取），并复位回正面。
+   *
+   * 供宿主在卡组数据刷新（作用域切换 / 进度回写）后做编程式定位；
+   * 反向兼容：不调用时行为与既有版本完全一致。
+   */
+  goToIndex: (index: number) => void;
   /** 翻转当前居中卡；返回翻转后的状态。 */
   toggleFlip: () => boolean;
   /** 当前居中卡下标与翻面状态快照。 */
@@ -369,15 +376,29 @@ function FanCard({
 function CardFront({ card }: { readonly card: KnowledgeDeckCard }): ReactElement {
   const tags = card.tags;
   const tagLine = tags === undefined ? null : tags.join(' · ');
+  // 触发语：真实知识卡的 `front_trigger` 由宿主映射进 `body`。
+  // 既有默认卡组 literary 的 `body` 为空串，此时完全维持旧排版（4 行金句）。
+  const triggerText = card.body.trim();
   return (
     <View style={styles.faceContent}>
       <SansText variant="eyebrow" style={styles.faceEyebrow}>
         {card.eyebrow}
       </SansText>
       {card.template === 'literary' ? (
-        <SerifText variant="name" numberOfLines={4} style={styles.faceQuote}>
-          {card.title}
-        </SerifText>
+        <View>
+          <SerifText
+            variant="name"
+            numberOfLines={triggerText.length > 0 ? 3 : 4}
+            style={styles.faceQuote}
+          >
+            {card.title}
+          </SerifText>
+          {triggerText.length > 0 ? (
+            <SansText variant="body" numberOfLines={3} style={styles.faceTrigger}>
+              {triggerText}
+            </SansText>
+          ) : null}
+        </View>
       ) : (
         <View>
           <SerifText variant="name" numberOfLines={2} style={styles.faceTitle}>
@@ -490,6 +511,21 @@ export const ArcCardDeckFanPicker = forwardRef<
     Math.min(CARD_WIDTH_MAX, Math.min(280, windowWidth - 92)),
   );
 
+  // 卡组缩短（作用域切换 / 题包刷新后卡数变化）时把居中下标钳回有效范围，
+  // 避免出现「没有居中卡」的空舞台。卡数不变则完全不动，既有动画零影响。
+  useEffect(() => {
+    if (cardCount === 0 || activeIndex <= cardCount - 1) {
+      return;
+    }
+    const target = cardCount - 1;
+    setActiveIndex(target);
+    setWindowIndex(target);
+    continuousIndex.value = target;
+    flippedRef.current = false;
+    setFlipped(false);
+    flipProgress.value = 0;
+  }, [activeIndex, cardCount, continuousIndex, flipProgress]);
+
   /** 复位翻面回正面（150ms 平稳过渡），并同步通知宿主复位按钮文案。 */
   const resetFlip = useCallback(() => {
     const wasFlipped = flippedRef.current;
@@ -590,6 +626,10 @@ export const ArcCardDeckFanPicker = forwardRef<
       nextCard: () => {
         // 与左右 RoundKey 一致：末尾钳制在最后一张，不做长距离回卷。
         goToCard(clamp(activeIndex + 1, 0, Math.max(0, cardCount - 1)));
+      },
+      goToIndex: (index: number) => {
+        // 编程式定位：越界自动夹取，并复位回正面（与 RoundKey 切卡同一条路径）。
+        goToCard(clamp(Math.round(Number.isFinite(index) ? index : 0), 0, Math.max(0, cardCount - 1)));
       },
       toggleFlip: () => {
         const next = !flipped;
@@ -727,6 +767,12 @@ const styles = StyleSheet.create({
   faceQuote: {
     color: colors.ink,
     marginTop: 12,
+  },
+  faceTrigger: {
+    color: colors.ink2,
+    marginTop: 10,
+    fontSize: 12.5,
+    lineHeight: 18,
   },
   faceTitle: {
     color: colors.ink,

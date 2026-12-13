@@ -26,7 +26,6 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   Activity,
-  ArrowLeft,
   Bell,
   BookOpen,
   Clock,
@@ -34,9 +33,7 @@ import {
   Feather,
   HandHeart,
   NotebookPen,
-  Sparkles,
   Users,
-  X,
 } from 'lucide-react-native';
 import type { PosterHue } from '@glint/core';
 import Animated, {
@@ -54,12 +51,11 @@ import { BookReaderOverlay } from '../src/reader/BookReaderOverlay';
 import type { BookReaderOverlayHandle } from '../src/reader/BookReaderOverlay';
 import { useReader } from '../src/reader/use-reader';
 import { resolveReaderMode } from '../src/reader/reader-state';
+import type { PracticeEvidenceTarget } from '../src/reader/practice-evidence';
 import {
-  PRACTICE_BOOK_ID,
-  PRACTICE_BOOK_TITLE,
-  PRACTICE_EVIDENCE_TARGETS,
-  type PracticeEvidenceTarget,
-} from '../src/reader/practice-evidence';
+  PracticeTab,
+  type PracticeLaunchRequest,
+} from '../src/practice/practice-tab';
 import { useBackPriority } from '../src/navigation/back-priority';
 import {
   toBookDetailItem,
@@ -76,10 +72,8 @@ import {
   Chip,
   DateTile,
   DynamicPillToast,
-  FeltBar,
   FeltTitleBlock,
   FigureTrio,
-  FreeCard,
   FullBaizeScreen,
   GridToListLayoutMorph,
   GlyphTile,
@@ -98,11 +92,8 @@ import {
   ShelfItem,
   SplitScreen,
   StateRow,
-  TableScreen,
   TextLink,
-  WashWell,
   CalendarWeekMonthMorph,
-  ArcCardDeckFanPicker,
   Vinyl3dPerspectiveShelf,
   AnimatedLeaderboardScoreText,
   HeartParticleSprayBurst,
@@ -112,7 +103,6 @@ import {
   showPillToast,
 } from '../src/components';
 import type {
-  ArcCardDeckFanPickerHandle,
   BaizeTabSlotKey,
   BookDetailItem,
   MultiDetentSpringSheetHandle,
@@ -122,7 +112,6 @@ import type {
 } from '../src/components';
 import {
   colors,
-  radii,
   readerPaperThemes,
   resolveResponsiveTypography,
   resolveShelfLayout,
@@ -176,29 +165,6 @@ const LEADERBOARD_ROWS: readonly LeaderboardRow[] = [
   { name: '周宁', meta: '本周共读 2 次', score: 97, hue: 'leaf' },
   { name: '许知', meta: '本周共读 2 次', score: 91, hue: 'rose' },
   { name: '沈岸', meta: '本周共读 1 次', score: 84, hue: 'mint' },
-];
-
-/** 训练题库：answer 为正确项下标。 */
-interface QuestionFixture {
-  readonly prompt: string;
-  readonly hint: string;
-  readonly options: readonly string[];
-  readonly answer: number;
-}
-
-const QUESTIONS: readonly QuestionFixture[] = [
-  {
-    prompt: '翻开一本新书，预读阶段最该先做什么？',
-    hint: '想想三分钟能完成什么，又要留下什么。',
-    options: ['从第一页开始逐字读', '先用三分钟预读并写下三个问题', '先背下全书目录'],
-    answer: 1,
-  },
-  {
-    prompt: '一张卡片应该同时承担几个想法？',
-    hint: '卡片越小，日后组合的可能性越大。',
-    options: ['一个', '三个', '越多越好'],
-    answer: 0,
-  },
 ];
 
 /** 探针入口：保留 M0-4 的三个专项页。 */
@@ -558,245 +524,6 @@ function LibraryTab({
         </View>
       </ScrollView>
     </SheetLedScreen>
-  );
-}
-
-/** 训练页的两种模式：扇形知识卡组 / 随堂问答。 */
-type PracticeMode = 'deck' | 'quiz';
-
-/**
- * 训练页：FeltBar + 顶部双模 Chip + （扇形知识卡组 | PO-3 正误反馈题卡）+ 底部唯一实心键。
- *
- * 知识卡组是默认模式：底部主按钮联动「翻看解析 / 下一张卡」；
- * 切到随堂问答后完整保留原有 QUESTIONS 题卡与「下一题」。
- * 作答后与知识卡翻面后都提供「查看原书依据」：进入只读查阅模式，
- * 退出后 100% 回到训练页原题，阅读进度零改动。
- */
-function PracticeTab({
-  onBack,
-  onOpenEvidence,
-  hasEvidenceBook,
-}: {
-  readonly onBack: () => void;
-  readonly onOpenEvidence: (target: PracticeEvidenceTarget) => void;
-  /** 内置示范书是否已在本地书房（缺书时不显示入口，避免点了打不开）。 */
-  readonly hasEvidenceBook: boolean;
-}): React.JSX.Element {
-  const [mode, setMode] = useState<PracticeMode>('deck');
-  const [deckFlipped, setDeckFlipped] = useState(false);
-  const deckRef = useRef<ArcCardDeckFanPickerHandle>(null);
-  const [questionIndex, setQuestionIndex] = useState(0);
-  const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
-  const [hintVisible, setHintVisible] = useState(false);
-
-  const question = QUESTIONS[questionIndex % QUESTIONS.length] ?? QUESTIONS[0];
-  const evidenceTarget =
-    PRACTICE_EVIDENCE_TARGETS[questionIndex % PRACTICE_EVIDENCE_TARGETS.length];
-  const answered = selectedIndex !== null;
-  const isCorrect = answered && selectedIndex === question?.answer;
-
-  const handleNextQuestion = useCallback(() => {
-    setQuestionIndex((previous) => (previous + 1) % QUESTIONS.length);
-    setSelectedIndex(null);
-    setHintVisible(false);
-  }, []);
-
-  /** 主按钮：知识卡组先翻解析、翻面后再下一张；问答模式照旧下一题。 */
-  const handlePrimaryAction = useCallback(() => {
-    if (mode === 'deck') {
-      if (deckFlipped) {
-        deckRef.current?.nextCard();
-        setDeckFlipped(false);
-        return;
-      }
-      deckRef.current?.toggleFlip();
-      return;
-    }
-    handleNextQuestion();
-  }, [deckFlipped, handleNextQuestion, mode]);
-
-  const handleDeckFlipChange = useCallback((next: boolean) => {
-    setDeckFlipped(next);
-  }, []);
-
-  const handleSelectDeck = useCallback(() => {
-    setMode('deck');
-  }, []);
-  const handleSelectQuiz = useCallback(() => {
-    setMode('quiz');
-  }, []);
-
-  const isDeck = mode === 'deck';
-  const primaryLabel = isDeck
-    ? deckFlipped
-      ? '下一张卡'
-      : '翻看解析'
-    : '下一题';
-
-  /** 「查看原书依据」：把当前题 / 当前知识卡对应的真实段落交给宿主打开查阅层。 */
-  const handleOpenEvidence = useCallback(() => {
-    onOpenEvidence({
-      bookId: PRACTICE_BOOK_ID,
-      bookTitle: PRACTICE_BOOK_TITLE,
-      chapterIndex: evidenceTarget?.chapterIndex ?? 0,
-      paragraphIndex: evidenceTarget?.paragraphIndex ?? 0,
-      quote: evidenceTarget?.quote ?? '',
-      returnLabel: evidenceTarget?.returnLabel ?? '返回训练页',
-    });
-  }, [evidenceTarget, onOpenEvidence]);
-
-  const showEvidenceEntry = (isDeck ? deckFlipped : answered) && hasEvidenceBook;
-
-  if (question === undefined) {
-    return <View style={styles.blank} />;
-  }
-
-  return (
-    <TableScreen
-      bottomGap={0}
-      statusBarStyle={null}
-      bar={
-        <FeltBar
-          left={
-            <RoundKey
-              icon={ArrowLeft}
-              surface="felt"
-              accessibilityLabel="回到今日"
-              onPress={onBack}
-            />
-          }
-          label={
-            isDeck
-              ? '训练 · 知识卡组'
-              : `训练 · 第 ${(questionIndex % QUESTIONS.length) + 1} 题`
-          }
-          right={
-            isDeck ? undefined : (
-              <RoundKey
-                icon={Sparkles}
-                surface="felt"
-                accessibilityLabel="显示提示"
-                onPress={() => {
-                  setHintVisible((previous) => !previous);
-                }}
-              />
-            )
-          }
-        />
-      }
-      bottomPanel={
-        <View style={styles.practiceBottom}>
-          {showEvidenceEntry && evidenceTarget !== undefined ? (
-            <View style={styles.evidenceRow}>
-              <Pressable
-                onPress={handleOpenEvidence}
-                accessibilityRole="button"
-                accessibilityLabel="查看原书依据"
-                style={({ pressed }) => [
-                  styles.evidenceKey,
-                  pressed ? styles.evidenceKeyPressed : null,
-                ]}
-              >
-                <BookOpen size={15} strokeWidth={1.9} color={colors.onBaize} />
-                <SansText style={styles.evidenceKeyLabel}>查看原书依据</SansText>
-              </Pressable>
-              <SansText variant="meta" style={styles.evidenceHint} numberOfLines={1}>
-                {`《${evidenceTarget.bookTitle}》第 ${evidenceTarget.chapterIndex + 1} 章 · 只读查阅`}
-              </SansText>
-            </View>
-          ) : null}
-          <KeyCapsule label={primaryLabel} onPress={handlePrimaryAction} />
-        </View>
-      }
-    >
-      <View style={styles.modeRow}>
-        <Chip label="知识卡组" surface="felt" selected={isDeck} onPress={handleSelectDeck} />
-        <Chip
-          label="随堂问答"
-          surface="felt"
-          selected={!isDeck}
-          onPress={handleSelectQuiz}
-        />
-      </View>
-
-      {isDeck ? (
-        <ArcCardDeckFanPicker
-          ref={deckRef}
-          surface="felt"
-          onFlipChange={handleDeckFlipChange}
-        />
-      ) : (
-        <FreeCard>
-          <SansText variant="eyebrow" style={styles.cardEyebrow}>
-            KNOWLEDGE CARD
-          </SansText>
-          <SerifText style={styles.cardPrompt}>{question.prompt}</SerifText>
-          <Hairline style={styles.cardDivider} />
-          <View style={styles.optionList}>
-            {question.options.map((option, index) => {
-              const chosen = selectedIndex === index;
-              const correctOption = answered && index === question.answer;
-              const wrongOption = chosen && index !== question.answer;
-              return (
-                <Pressable
-                  key={`${question.prompt}-${index}`}
-                  disabled={answered}
-                  accessibilityRole="button"
-                  accessibilityLabel={option}
-                  accessibilityState={{ disabled: answered, selected: chosen }}
-                  onPress={() => {
-                    setSelectedIndex(index);
-                  }}
-                  style={[
-                    styles.option,
-                    correctOption ? styles.optionCorrect : null,
-                    wrongOption ? styles.optionWrong : null,
-                  ]}
-                >
-                  {correctOption ? (
-                    <CheckRing checked accessibilityLabel="选对" />
-                  ) : (
-                    <CheckRing checked={false} accessibilityLabel="待选" />
-                  )}
-                  <SansText
-                    style={[
-                      styles.optionLabel,
-                      correctOption ? styles.optionLabelCorrect : null,
-                      wrongOption ? styles.optionLabelWrong : null,
-                    ]}
-                  >
-                    {option}
-                  </SansText>
-                  {wrongOption ? <X size={18} strokeWidth={1.8} color={colors.warning} /> : null}
-                </Pressable>
-              );
-            })}
-          </View>
-          {hintVisible ? (
-            <WashWell style={styles.hintWell}>
-              <SansText variant="meta" style={styles.hintText}>
-                提示：{question.hint}
-              </SansText>
-            </WashWell>
-          ) : null}
-          {answered ? (
-            <SansText
-              variant="meta"
-              style={[styles.feedback, isCorrect ? styles.feedbackCorrect : styles.feedbackWrong]}
-            >
-              {isCorrect
-                ? '答对了。选对只做淡底与勾环，不做大面积填色。'
-                : '再想想：锈橙只做描边与这一行文字。'}
-            </SansText>
-          ) : null}
-          {answered && evidenceTarget !== undefined ? (
-            <SansText variant="meta" style={styles.evidenceInCardHint}>
-              {`可点下方「查看原书依据」，回看《${evidenceTarget.bookTitle}》第 ${evidenceTarget.chapterIndex + 1} 章原文。`}
-            </SansText>
-          ) : null}
-        </FreeCard>
-      )}
-    </TableScreen>
   );
 }
 
@@ -1314,6 +1041,11 @@ export default function ShowcaseScreen(): React.JSX.Element {
   const library = useLibrary();
   /** 详情页题包绑定进行中（用于防止重复点按与展示胶囊）。 */
   const [packBinding, setPackBinding] = useState(false);
+  /**
+   * 训练页「直接刷题」进站请求：单书详情页按 bookId 指定作用域；
+   * token 每次递增，保证同一本书重复进入也会重新对齐。
+   */
+  const [practiceLaunch, setPracticeLaunch] = useState<PracticeLaunchRequest | null>(null);
   const detailBookRef = useRef<BookDetailItem | null>(null);
   /** 阅读器会话 / 打开请求（null 表示未打开）。 */
   const reader = useReader({
@@ -1350,6 +1082,28 @@ export default function ShowcaseScreen(): React.JSX.Element {
 
   /** 划线 / 想法写入后：刷新书架「划线数」与当前详情卡统计。 */
   const handleHighlightsChanged = useCallback(() => {
+    void library.refresh();
+    const current = detailBookRef.current;
+    if (current === null) {
+      return;
+    }
+    void library.readBookDetail(current.bookId).then((detail) => {
+      if (detail === null) {
+        return;
+      }
+      setDetailBook((previous) => {
+        if (previous === null || previous.bookId !== detail.id) {
+          return previous;
+        }
+        const next = withBookDetail(detail);
+        detailBookRef.current = next;
+        return next;
+      });
+    });
+  }, [library]);
+
+  /** 训练页作答 / 卡进度落库后：刷新书架与当前详情卡统计（已掌握题实时同步）。 */
+  const handlePracticeDataChanged = useCallback(() => {
     void library.refresh();
     const current = detailBookRef.current;
     if (current === null) {
@@ -1499,8 +1253,13 @@ export default function ShowcaseScreen(): React.JSX.Element {
   );
 
   const handleStartPractice = useCallback((book: BookDetailItem) => {
-    showPillToast({ message: `已切到刷题：${book.title}`, kind: 'score' });
+    // 单书详情「直接刷题」：按该 bookId 打开训练页并切到问答模式；
+    // token 递增确保同一本书重复进入也会重新对齐作用域与组卷。
     setDetailBook(null);
+    setPracticeLaunch((previous) => ({
+      bookId: book.bookId,
+      token: (previous?.token ?? 0) + 1,
+    }));
     setActiveTab('practice');
     setVisitedTabs((previous) =>
       previous.has('practice') ? previous : new Set([...previous, 'practice']),
@@ -1542,6 +1301,14 @@ export default function ShowcaseScreen(): React.JSX.Element {
   const handleBackToday = useCallback(() => {
     setActiveTab('today');
     setClubWelcome(false);
+  }, []);
+
+  /** 训练页空状态的「回到书房」：切到书房页签并确保它已挂载。 */
+  const handleOpenLibraryTab = useCallback(() => {
+    setActiveTab('library');
+    setVisitedTabs((previous) =>
+      previous.has('library') ? previous : new Set([...previous, 'library']),
+    );
   }, []);
 
   const handlePressCreate = useCallback(() => {
@@ -1697,8 +1464,6 @@ export default function ShowcaseScreen(): React.JSX.Element {
   );
 
   const clubActive = activeTab === 'club' && !clubWelcome && detailBook === null;
-  /** 内置示范书是否已在本地书房：决定训练页是否显示「查看原书依据」。 */
-  const hasEvidenceBook = library.books.some((book) => book.id === PRACTICE_BOOK_ID);
 
   /** 今日书架：真实藏书前 4 本。 */
   const todayBooks = useMemo(
@@ -1766,8 +1531,10 @@ export default function ShowcaseScreen(): React.JSX.Element {
             <TabPane active={activeTab === 'practice'}>
               <PracticeTab
                 onBack={handleBackToday}
+                onOpenLibrary={handleOpenLibraryTab}
                 onOpenEvidence={handleOpenPracticeEvidence}
-                hasEvidenceBook={hasEvidenceBook}
+                onDataChanged={handlePracticeDataChanged}
+                launchRequest={practiceLaunch}
               />
             </TabPane>
           ) : null}
@@ -1950,112 +1717,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     paddingVertical: 4,
   },
-  cardEyebrow: {
-    color: colors.ink3,
-  },
-  modeRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    columnGap: 8,
-    paddingHorizontal: 16,
-    marginBottom: 6,
-  },
-  cardPrompt: {
-    marginTop: 8,
-    marginBottom: 16,
-    fontSize: 20,
-    lineHeight: 27,
-    color: colors.ink,
-  },
-  cardDivider: {
-    marginHorizontal: -20,
-  },
-  optionList: {
-    paddingTop: 6,
-    rowGap: 8,
-  },
-  option: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    columnGap: 12,
-    minHeight: 48,
-    paddingHorizontal: 14,
-    borderRadius: radii.well,
-    borderWidth: 1.5,
-    borderColor: 'transparent',
-  },
-  optionCorrect: {
-    backgroundColor: colors.correctOptionTint,
-  },
-  optionWrong: {
-    borderColor: colors.warning,
-  },
-  optionLabel: {
-    flex: 1,
-    fontSize: 14,
-    lineHeight: 20,
-    color: colors.ink2,
-  },
-  optionLabelCorrect: {
-    color: colors.ink,
-  },
-  optionLabelWrong: {
-    color: colors.warning,
-  },
-  hintWell: {
-    marginTop: 14,
-    paddingHorizontal: 14,
-    paddingVertical: 12,
-  },
-  hintText: {
-    color: colors.ink2,
-  },
-  feedback: {
-    marginTop: 14,
-    fontSize: 13.5,
-    lineHeight: 18,
-    fontWeight: '500',
-  },
-  feedbackCorrect: {
-    color: colors.done,
-  },
-  feedbackWrong: {
-    color: colors.warning,
-  },
-  practiceBottom: {
-    rowGap: 8,
-  },
-  evidenceRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    columnGap: 10,
-    paddingHorizontal: 16,
-  },
-  evidenceKey: {
-    minHeight: 48,
-    flexDirection: 'row',
-    alignItems: 'center',
-    columnGap: 6,
-    paddingHorizontal: 16,
-    borderRadius: radii.full,
-    backgroundColor: colors.ink,
-  },
-  evidenceKeyPressed: {
-    opacity: 0.76,
-  },
-  evidenceKeyLabel: {
-    fontSize: 13,
-    lineHeight: 18,
-    fontWeight: '600',
-    color: colors.onBaize,
-  },
-  evidenceHint: {
-    flex: 1,
-    color: colors.onBaize2,
-  },
-  evidenceInCardHint: {
-    marginTop: 10,
-  },
   probeRow: {
     minHeight: 64,
     flexDirection: 'row',
@@ -2105,9 +1766,5 @@ const styles = StyleSheet.create({
   welcomeLink: {
     marginTop: 14,
     alignItems: 'center',
-  },
-  blank: {
-    flex: 1,
-    backgroundColor: colors.baize,
   },
 });

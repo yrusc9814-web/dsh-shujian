@@ -24,6 +24,10 @@ export const APP_META_KEYS = {
   aiProvider: 'ai_provider',
   aiBaseUrl: 'ai_base_url',
   aiModel: 'ai_model',
+  // ---- 训练场微练断点续练（VAN-244）----
+  // 只存当前未完成微练会话快照（JSON），与 quiz_attempts 同事务落盘，
+  // 强杀重启后凭它恢复题序、游标与已答记录，绝不重复判分。
+  practiceActiveSession: 'practice_active_session',
 } as const;
 
 /** 阅读器纸色档位（与阅读器三档护眼纸色一一对应：纯白 / 暖米 / 夜读墨绿）。 */
