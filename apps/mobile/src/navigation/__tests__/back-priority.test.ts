@@ -14,6 +14,8 @@ import {
 /** 首页、无任何覆盖层、未提示过的基线快照。 */
 function baseState(patch: Partial<BackPriorityState> = {}): BackPriorityState {
   return {
+    settingsOpen: false,
+    favoritesOpen: false,
     createSheetOpen: false,
     readerPanelOpen: false,
     clubWelcomeOpen: false,
@@ -160,5 +162,58 @@ describe('完整逐级回归：一次连续按返回的过程', () => {
       'prompt_exit_again',
       'exit_app',
     ]);
+  });
+});
+
+describe('新增顶层覆盖层：设置页 / 收藏金句本（VAN-241 追加）', () => {
+  it('阅读器开着时先关设置页，关掉后下一次返回才退出阅读器', () => {
+    expect(
+      resolveBackAction(baseState({ readerOpen: true, settingsOpen: true })),
+    ).toEqual({ kind: 'close_overlay_or_panel' });
+    // 关掉设置页后的同一状态（settingsOpen 归零）→ 纯函数证据：
+    // 第一次返回只关设置，第二次才退阅读器。
+    expect(resolveBackAction(baseState({ readerOpen: true }))).toEqual({
+      kind: 'exit_reader',
+    });
+  });
+
+  it('阅读器 + 阅读器面板 + 设置页同时开 → 只关最上层（设置页）', () => {
+    // 纯函数只返回统一动作；Hook 的关闭分支按「设置 > 金句本 > 新建抽屉 >
+    // 阅读器面板 > 书院欢迎」先关设置页，面板留到后续返回。
+    expect(
+      resolveBackAction(
+        baseState({ readerOpen: true, readerPanelOpen: true, settingsOpen: true }),
+      ),
+    ).toEqual({ kind: 'close_overlay_or_panel' });
+  });
+
+  it('金句本打开 → close_overlay_or_panel；金句本 + 阅读器 + 单书详情同开亦然', () => {
+    expect(resolveBackAction(baseState({ favoritesOpen: true }))).toEqual({
+      kind: 'close_overlay_or_panel',
+    });
+    expect(
+      resolveBackAction(
+        baseState({ favoritesOpen: true, readerOpen: true, bookDetailOpen: true }),
+      ),
+    ).toEqual({ kind: 'close_overlay_or_panel' });
+  });
+
+  it('设置页 / 金句本开着时即使处于双击窗口内也绝不 exit_app', () => {
+    expect(
+      resolveBackAction(
+        baseState({ settingsOpen: true, lastExitPromptAtMs: 5_000, nowMs: 5_400 }),
+      ),
+    ).toEqual({ kind: 'close_overlay_or_panel' });
+    expect(
+      resolveBackAction(
+        baseState({ favoritesOpen: true, lastExitPromptAtMs: 5_000, nowMs: 5_400 }),
+      ),
+    ).toEqual({ kind: 'close_overlay_or_panel' });
+  });
+
+  it('两个覆盖层都关、回到今日 Tab 双击窗口内 → exit_app 保持不变', () => {
+    expect(
+      resolveBackAction(baseState({ lastExitPromptAtMs: 5_000, nowMs: 5_400 })),
+    ).toEqual({ kind: 'exit_app' });
   });
 });

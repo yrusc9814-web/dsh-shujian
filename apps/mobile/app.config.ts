@@ -46,6 +46,17 @@ const config: ExpoConfig = {
     Android 侧为空操作；预先挂上可保证将来云端双 ABI 构建时文件选择器行为一致。
     */
     'expo-document-picker',
+    /*
+    expo-notifications（VAN-247）只用于**本机、非精确定时**的每日学习提醒：
+    - 不传 icon / color / defaultChannel / sounds 等 FCM 相关 props，
+      也绝不放置 google-services.json，不调用 getExpoPushTokenAsync /
+      getDevicePushTokenAsync；
+    - Android 13+ 的 POST_NOTIFICATIONS 权限由系统在首次 requestPermissionsAsync 时
+      弹出，拒绝后设置页展示温和引导 + 「打开系统通知设置」；
+    - 插件不声明 SCHEDULE_EXACT_ALARM / USE_EXACT_ALARM，触发器固定为
+      SchedulableTriggerInputTypes.DAILY（非精确）。
+    */
+    'expo-notifications',
   ],
   experiments: {
     typedRoutes: true,

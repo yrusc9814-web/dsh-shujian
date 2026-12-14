@@ -55,7 +55,11 @@ import {
   PracticeTab,
   type PracticeEvidenceTargetLike,
   type PracticeLaunchRequest,
+  type PracticeTabHandle,
 } from '../src/practice/practice-tab';
+import { TodayTab } from '../src/today';
+import { FavoriteQuotesOverlay } from '../src/favorites';
+import { SettingsOverlay } from '../src/settings';
 import { useBackPriority } from '../src/navigation/back-priority';
 import {
   toBookDetailItem,
@@ -68,8 +72,6 @@ import type { LibraryBookSummary } from '../src/db/library-store';
 import {
   BaizeTabBar,
   BookDetailContent,
-  CheckRing,
-  Chip,
   DateTile,
   DynamicPillToast,
   FeltTitleBlock,
@@ -79,6 +81,7 @@ import {
   GlyphTile,
   Hairline,
   ImportProgressCard,
+  Chip,
   InsetCover,
   KeyCapsule,
   MultiDetentSpringSheet,
@@ -86,10 +89,8 @@ import {
   ReducedMotionOverrideProvider,
   RoundKey,
   SectionHead,
-  SharedElementCardExpand,
   SheetBar,
   SheetLedScreen,
-  ShelfItem,
   SplitScreen,
   StateRow,
   TextLink,
@@ -114,31 +115,13 @@ import {
   colors,
   readerPaperThemes,
   resolveResponsiveTypography,
-  resolveShelfLayout,
   SansText,
   SerifText,
 } from '../src/theme';
 import type { ReaderPaperKey } from '../src/theme';
 
-/** FolioSheet 的 feed 内边距：书架负边距由它反推屏幕级边距。 */
-const SHEET_FEED_PADDING = 20;
-
 /** 模拟经典三键导航时的底部安全区高度（dp）。 */
 const THREE_KEY_NAV_INSET = 48;
-
-/** 今日待办夹具：done 决定勾环初始状态。 */
-interface TodoFixture {
-  readonly id: string;
-  readonly title: string;
-  readonly meta: string;
-  readonly done: boolean;
-}
-
-const TODOS: readonly TodoFixture[] = [
-  { id: 'todo-1', title: '读《边城》第三章', meta: '今日 · 二十页', done: true },
-  { id: 'todo-2', title: '记下三句喜欢的句子', meta: '今日 · 随手记', done: false },
-  { id: 'todo-3', title: '给书友回一条短评', meta: '今晚 · 书院', done: true },
-];
 
 /** 亲友夹具：名字首字即头像上的衬线字。 */
 const FRIENDS: readonly { readonly name: string; readonly meta: string; readonly hue: PosterHue }[] = [
@@ -196,64 +179,6 @@ const PROBE_ENTRIES: readonly ProbeEntry[] = [
   },
 ];
 
-/** 4 列书架：按窗口宽解析列宽，用负边距把屏幕级边距对齐到 sheet 内。 */
-function ShelfGrid({
-  books,
-  onSelect,
-}: {
-  readonly books: readonly BookDetailItem[];
-  readonly onSelect: (book: BookDetailItem) => void;
-}): React.JSX.Element {
-  const { width } = useWindowDimensions();
-  const shelf = resolveShelfLayout(width);
-  const rows = useMemo(() => {
-    const chunks: BookDetailItem[][] = [];
-    for (let index = 0; index < books.length; index += shelf.columns) {
-      chunks.push(books.slice(index, index + shelf.columns));
-    }
-    return chunks;
-  }, [books, shelf.columns]);
-
-  return (
-    <View style={{ marginHorizontal: shelf.edgeInset - SHEET_FEED_PADDING }}>
-      {rows.map((row, rowIndex) => (
-        <View
-          key={`shelf-row-${rowIndex}`}
-          style={{
-            flexDirection: 'row',
-            columnGap: shelf.columnGap,
-            marginBottom: rowIndex === rows.length - 1 ? 0 : 18,
-          }}
-        >
-          {row.map((book) => (
-            <ShelfItem
-              key={book.bookId}
-              bookId={book.bookId}
-              title={book.title}
-              coverWidth={shelf.coverWidth}
-              progress={book.progress}
-              caption={book.caption}
-              hue={book.hue}
-              motif={book.motif}
-              onPress={() => {
-                onSelect(book);
-              }}
-            />
-          ))}
-        </View>
-      ))}
-    </View>
-  );
-}
-
-/** 今日书见灵感卡夹具：常态紧凑卡，展开后是完整金句与原文感悟。 */
-const DAILY_INSIGHT = {
-  quote: '我生怕自己并非明珠，故不敢刻苦琢磨。',
-  bookTitle: '山月记',
-  bookId: 'shan-yue-ji',
-  insightBody:
-    '读到这一句时，正逢夜里收灯。写书的人怕自己不是明珠，于是连打磨也不敢——这份迟疑，我竟也熟悉。',
-} as const;
 
 /** 亲友头像行：44dp 圆形海报色头像 + 衬线名字 + 无衬线副行。 */
 function FriendRow(): React.JSX.Element {
@@ -271,143 +196,6 @@ function FriendRow(): React.JSX.Element {
         </View>
       ))}
     </View>
-  );
-}
-
-/** 今日页：台呢标题 + 三列数字 + 每日书见卡 + 白纸书架与可勾选待办。 */
-function TodayTab({
-  books,
-  onOpenBook,
-}: {
-  readonly books: readonly BookDetailItem[];
-  readonly onOpenBook: (book: BookDetailItem) => void;
-}): React.JSX.Element {
-  const [doneIds, setDoneIds] = useState<readonly string[]>(() =>
-    TODOS.filter((todo) => todo.done).map((todo) => todo.id),
-  );
-
-  const toggleTodo = useCallback((id: string) => {
-    setDoneIds((previous) =>
-      previous.includes(id) ? previous.filter((item) => item !== id) : [...previous, id],
-    );
-  }, []);
-
-  /** 勾选待办：联动顶部灵动胶囊提示。 */
-  const handleToggleTodo = useCallback(
-    (todo: TodoFixture) => {
-      const wasDone = doneIds.includes(todo.id);
-      toggleTodo(todo.id);
-      showPillToast({
-        message: wasDone ? `已取消：${todo.title}` : `待办已完成：${todo.title}`,
-        kind: 'checkin',
-        points: wasDone ? undefined : '+1',
-      });
-    },
-    [doneIds, toggleTodo],
-  );
-
-  /** 收藏金句：灵动胶囊确认，卡片自行收起。 */
-  const handleFavoriteInsight = useCallback((quote: string) => {
-    showPillToast({
-      message: `已收藏这句灵感：${quote}`,
-      kind: 'score',
-      points: '+5',
-    });
-  }, []);
-
-  // 每日书见的红心收藏：与灵感卡的收藏回执共用同一条灵动胶囊。
-  const [insightLiked, setInsightLiked] = useState(false);
-
-  /** 红心收藏切换：激活时弹出胶囊并迸发 600ms 橙黄粒子，取消时只回调胶囊。 */
-  const handleToggleInsightLike = useCallback(
-    (nextActive: boolean) => {
-      setInsightLiked(nextActive);
-      showPillToast({
-        message: nextActive
-          ? `已把「${DAILY_INSIGHT.quote}」收进喜欢的句子`
-          : '已从喜欢的句子里移出这一句',
-        kind: 'score',
-        points: nextActive ? '+5' : undefined,
-      });
-    },
-    [],
-  );
-
-  return (
-    <SplitScreen
-      bottomGap={0}
-      contentPadding="feed"
-      statusBarStyle={null}
-      title={
-        <FeltTitleBlock
-          title="今日"
-          subtitle="十二月十一日 · 周五 · 第二册在读"
-          trailing={<Chip label="本周" surface="felt" selected />}
-        />
-      }
-      figures={
-        <FigureTrio
-          items={[
-            { value: '12', unit: '天', label: '连续打卡' },
-            { value: '86', unit: '页', label: '今日阅读' },
-            { value: '4', unit: '册', label: '本月读完' },
-          ]}
-        />
-      }
-    >
-      <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollBody}>
-        <SharedElementCardExpand
-          quote={DAILY_INSIGHT.quote}
-          bookTitle={DAILY_INSIGHT.bookTitle}
-          bookId={DAILY_INSIGHT.bookId}
-          insightBody={DAILY_INSIGHT.insightBody}
-          onFavorite={handleFavoriteInsight}
-          trailingAction={
-            <HeartParticleSprayBurst
-              active={insightLiked}
-              label={insightLiked ? '取消喜欢这句' : '喜欢这句'}
-              onToggle={handleToggleInsightLike}
-            />
-          }
-        />
-        <Hairline style={styles.sectionDivider} />
-        <SectionHead title="书架" count={`${books.length} 册`} />
-        <View style={styles.sectionGap}>
-          {books.length === 0 ? (
-            <SansText variant="meta" style={styles.shelfEmpty}>
-              书架还空着。导入第一本书后，这里会同步显示。
-            </SansText>
-          ) : (
-            <ShelfGrid books={books} onSelect={onOpenBook} />
-          )}
-        </View>
-        <Hairline style={styles.sectionDivider} />
-        <SectionHead title="今日待办" count={`${doneIds.length} / ${TODOS.length}`} />
-        <View style={styles.rowGroup}>
-          {TODOS.map((todo) => {
-            const done = doneIds.includes(todo.id);
-            return (
-              <StateRow
-                key={todo.id}
-                title={todo.title}
-                meta={todo.meta}
-                done={done}
-                leadingWidth={28}
-                leading={
-                  <CheckRing
-                    checked={done}
-                    accessibilityLabel={`${done ? '取消完成' : '标记完成'}：${todo.title}`}
-                    onPress={() => {
-                      handleToggleTodo(todo);
-                    }}
-                  />
-                }
-              />
-            );
-          })}
-        </View>
-      </ScrollView>
-    </SplitScreen>
   );
 }
 
@@ -1046,11 +834,46 @@ export default function ShowcaseScreen(): React.JSX.Element {
    * token 每次递增，保证同一本书重复进入也会重新对齐。
    */
   const [practiceLaunch, setPracticeLaunch] = useState<PracticeLaunchRequest | null>(null);
+  /** 训练场命令式句柄：设置页保存/清除 AI Key 后立即刷新 key 状态（无需重启）。 */
+  const practiceRef = useRef<PracticeTabHandle>(null);
+  /** 今日页刷新令牌：收藏 / 打卡 / 阅读进度变化后递增，驱动 TodayTab 重读本机快照。 */
+  const [todayRefreshToken, setTodayRefreshToken] = useState(0);
+  /** 设置页覆盖层（层级高于阅读器与单书详情，返回键只关它）。 */
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  /** 收藏金句本覆盖层（层级同上）。 */
+  const [favoritesOpen, setFavoritesOpen] = useState(false);
+  /** 阅读器伴读抽屉「去设置」承接：收起抽屉后顶层打开设置，返回即回到当前页。 */
+  const handleOpenSettings = useCallback(() => {
+    setSettingsOpen(true);
+  }, []);
+  const handleOpenFavorites = useCallback(() => {
+    setFavoritesOpen(true);
+  }, []);
+  /** AI 配置变化（保存 / 清除密钥）：训练场立即重读安全存储。 */
+  const handleAiSettingsChanged = useCallback(() => {
+    void practiceRef.current?.refreshAiKeyState();
+  }, []);
+  /** 数据变化（来自金句本等外部写入）：今日页与书架统计都需要重取。 */
+  const handleLocalDataChanged = useCallback(() => {
+    setTodayRefreshToken((previous) => previous + 1);
+    void library.refresh();
+  }, [library]);
+  /**
+   * 今日页自身动作落库后的宿主回调：只刷新书架 / 详情统计。
+   *
+   * 不再递增 `todayRefreshToken`——今日页在写成功后已经自己重读过一次快照，
+   * 这里再触发会白白多查一次库。
+   */
+  const handleTodayDataChanged = useCallback(() => {
+    void library.refresh();
+  }, [library]);
   const detailBookRef = useRef<BookDetailItem | null>(null);
   /** 阅读器会话 / 打开请求（null 表示未打开）。 */
   const reader = useReader({
     onClosed: () => {
-      // 回到单书详情：先刷新书架统计，再把这本书的最新进度补回详情卡。
+      // 回到单书详情：先刷新书架统计，再把这本书的最新进度补回详情卡；
+      // 同时让今日页重算「今日已读 / 连击 / 累计收藏」。
+      setTodayRefreshToken((previous) => previous + 1);
       void library.refresh();
       const current = detailBookRef.current;
       if (current === null) {
@@ -1080,8 +903,9 @@ export default function ShowcaseScreen(): React.JSX.Element {
   /** 阅读器打开模式：由打开请求唯一决定（evidence → 只读查阅）。 */
   const readerMode = reader.request === null ? 'reading' : resolveReaderMode(reader.request);
 
-  /** 划线 / 想法写入后：刷新书架「划线数」与当前详情卡统计。 */
+  /** 划线 / 想法写入后：刷新书架「划线数」与当前详情卡统计（同时让今日页重算累计收藏）。 */
   const handleHighlightsChanged = useCallback(() => {
+    setTodayRefreshToken((previous) => previous + 1);
     void library.refresh();
     const current = detailBookRef.current;
     if (current === null) {
@@ -1102,8 +926,9 @@ export default function ShowcaseScreen(): React.JSX.Element {
     });
   }, [library]);
 
-  /** 训练页作答 / 卡进度落库后：刷新书架与当前详情卡统计（已掌握题实时同步）。 */
+  /** 训练页作答 / 卡进度落库后：刷新书架与详情统计，并让今日页重算积分与轻行动。 */
   const handlePracticeDataChanged = useCallback(() => {
+    setTodayRefreshToken((previous) => previous + 1);
     void library.refresh();
     const current = detailBookRef.current;
     if (current === null) {
@@ -1129,16 +954,13 @@ export default function ShowcaseScreen(): React.JSX.Element {
   }, [detailBook]);
 
   /**
-   * 伴读抽屉「去设置」的宿主承接（VAN-243）。
+   * 伴读抽屉「去设置」的宿主承接（VAN-247）。
    *
-   * 本单不实现完整设置页（VAN-247 负责）：只弹温和提示，
-   * 说明设置页即将开放、离线阅读照常。抽屉内部已先收起自身。
+   * 抽屉内部已先收起自身；这里把设置页作为**最顶层覆盖层**打开：
+   * 阅读器会话与当前页位置全部保留，返回键只关设置页，填完密钥即可回到原来那一页。
    */
   const handleNavigateToAiSettings = useCallback(() => {
-    showPillToast({
-      message: '设置页将在今日与设置模块开放密钥填写，当前离线阅读与练习照常可用',
-      kind: 'poke',
-    });
+    setSettingsOpen(true);
   }, []);
 
   /** 点开单书：先用汇总数据即时打开，再在后台补齐章节与题包状态。 */
@@ -1354,10 +1176,11 @@ export default function ShowcaseScreen(): React.JSX.Element {
     });
   }, []);
 
-  /** 抽屉保存打卡：真落库（action_checkins + sync_outbox 原子写）。 */
+  /** 抽屉保存打卡：真落库（action_checkins + sync_outbox 原子写），并让今日页立即重算连击与轻行动。 */
   const handleCheckinNote = useCallback(
     (note: string) => {
       void library.saveCheckin(note);
+      setTodayRefreshToken((previous) => previous + 1);
     },
     [library],
   );
@@ -1418,12 +1241,17 @@ export default function ShowcaseScreen(): React.JSX.Element {
     };
   }, [boot]);
 
-  // 4 级物理返回键：面板 → 阅读器 → 单书详情 / 回今日 → 双击退出。
+  // 物理返回键与覆盖层优先级：
+  // 设置 / 金句本（顶层覆盖层）→ 新建抽屉 / 阅读器面板 → 阅读器 → 单书详情 / 回今日 → 双击退出。
   useBackPriority(
     {
       createSheetOpen,
       readerPanelOpen,
       clubWelcomeOpen: clubWelcome,
+      settingsOpen,
+      // 金句本可能通过「跳原文查阅」在其上方再叠一层阅读器：
+      // 阅读器开着时它才是视觉最上层，返回先退阅读器、再关金句本（金句本保持挂载）。
+      favoritesOpen: favoritesOpen && reader.session === null,
       readerOpen: reader.session !== null,
       bookDetailOpen: detailBook !== null,
       activeTab,
@@ -1445,6 +1273,12 @@ export default function ShowcaseScreen(): React.JSX.Element {
         }
         return false;
       },
+      closeSettings: () => {
+        setSettingsOpen(false);
+      },
+      closeFavorites: () => {
+        setFavoritesOpen(false);
+      },
       exitReader: () => {
         readerRef.current?.requestExit();
       },
@@ -1465,11 +1299,53 @@ export default function ShowcaseScreen(): React.JSX.Element {
 
   const clubActive = activeTab === 'club' && !clubWelcome && detailBook === null;
 
-  /** 今日书架：真实藏书前 4 本。 */
-  const todayBooks = useMemo(
-    () => library.books.slice(0, 4).map(toBookDetailItem),
-    [library.books],
+  /** 阅读器「继续 / 章首」进站：今日页与主线卡共用同一入口。 */
+  const handleOpenReaderFromToday = useCallback(
+    (request: {
+      readonly bookId: string;
+      readonly kind: 'continue' | 'chapter' | 'evidence';
+      readonly chapterIndex?: number;
+      readonly paragraphIndex?: number;
+      readonly quote?: string;
+      readonly returnLabel?: string;
+    }) => {
+      if (request.kind === 'evidence') {
+        void openReader(request.bookId, {
+          kind: 'evidence',
+          chapterIndex: request.chapterIndex ?? 0,
+          ...(request.paragraphIndex === undefined
+            ? {}
+            : { paragraphIndex: request.paragraphIndex }),
+          ...(request.quote === undefined ? {} : { evidenceQuote: request.quote }),
+          ...(request.returnLabel === undefined ? {} : { returnLabel: request.returnLabel }),
+        });
+        return;
+      }
+      if (request.kind === 'chapter' && request.chapterIndex !== undefined) {
+        void openReader(request.bookId, { kind: 'chapter', chapterIndex: request.chapterIndex });
+        return;
+      }
+      void openReader(request.bookId, { kind: 'continue' });
+    },
+    [openReader],
   );
+
+  /**
+   * 今日页 → 训练场：切到训练页签并给出动作提示。
+   *
+   * 「复习到期错题」与「5 题随堂微练」都由训练场内部的真实队列与组卷入口承接，
+   * 今日页不重复造第二套组卷逻辑，也不伪造 `PracticeLaunchRequest`（那需要真实 bookId）。
+   */
+  const handleOpenPracticeFromToday = useCallback((mode: 'quick' | 'review') => {
+    setActiveTab('practice');
+    setVisitedTabs((previous) =>
+      previous.has('practice') ? previous : new Set([...previous, 'practice']),
+    );
+    showPillToast({
+      message: mode === 'review' ? '已切到训练场，去复习到期错题' : '已切到训练场，做一组随堂微练',
+      kind: 'checkin',
+    });
+  }, []);
 
   /** 抽屉里的纯题包绑定候选（含默认文案）。 */
   const pendingBindingForSheet = useMemo(() => {
@@ -1510,10 +1386,13 @@ export default function ShowcaseScreen(): React.JSX.Element {
           {visitedTabs.has('today') ? (
             <TabPane active={activeTab === 'today'}>
               <TodayTab
-                books={todayBooks}
-                onOpenBook={(book) => {
-                  handleOpenBook(book.bookId);
-                }}
+                refreshToken={todayRefreshToken}
+                onDataChanged={handleTodayDataChanged}
+                onOpenBook={handleOpenBook}
+                onOpenReader={handleOpenReaderFromToday}
+                onOpenPractice={handleOpenPracticeFromToday}
+                onOpenFavorites={handleOpenFavorites}
+                onOpenSettings={handleOpenSettings}
               />
             </TabPane>
           ) : null}
@@ -1530,11 +1409,13 @@ export default function ShowcaseScreen(): React.JSX.Element {
           {visitedTabs.has('practice') ? (
             <TabPane active={activeTab === 'practice'}>
               <PracticeTab
+                ref={practiceRef}
                 onBack={handleBackToday}
                 onOpenLibrary={handleOpenLibraryTab}
                 onOpenEvidence={handleOpenPracticeEvidence}
                 onDataChanged={handlePracticeDataChanged}
                 launchRequest={practiceLaunch}
+                onOpenSettings={handleOpenSettings}
               />
             </TabPane>
           ) : null}
@@ -1583,6 +1464,28 @@ export default function ShowcaseScreen(): React.JSX.Element {
             onRequestPack={handleRequestPack}
           />
         )}
+        {/* 收藏金句本覆盖层：挂载在阅读器之前，因此「跳原文查阅」打开的阅读器天然盖住它。
+            金句本保持挂载（筛选、滚动位置、已读数据全部保留），退出阅读器即原样回到金句本；
+            物理返回键由 back-priority 保证「阅读器开着时先退阅读器、再关金句本」。 */}
+        {favoritesOpen ? (
+          <View style={StyleSheet.absoluteFill}>
+            <FavoriteQuotesOverlay
+              onClose={() => {
+                setFavoritesOpen(false);
+              }}
+              onOpenSource={(target) => {
+                void openReader(target.bookId, {
+                  kind: 'evidence',
+                  chapterIndex: target.chapterIndex,
+                  paragraphIndex: target.paragraphIndex,
+                  evidenceQuote: target.quote,
+                  returnLabel: target.returnLabel,
+                });
+              }}
+              onFavoritesChanged={handleLocalDataChanged}
+            />
+          </View>
+        ) : null}
         {/* 阅读器：in-tree absoluteFill（非 Modal），位于单书详情之上、抽屉与胶囊之下。 */}
         {reader.session === null || reader.request === null ? null : (
           <BookReaderOverlay
@@ -1604,6 +1507,17 @@ export default function ShowcaseScreen(): React.JSX.Element {
             onNavigateToSettings={handleNavigateToAiSettings}
           />
         )}
+        {/* 设置页覆盖层：层级高于阅读器与单书详情，返回键只关它，填完密钥即回到原页。 */}
+        {settingsOpen ? (
+          <View style={StyleSheet.absoluteFill}>
+            <SettingsOverlay
+              onClose={() => {
+                setSettingsOpen(false);
+              }}
+              onAiSettingsChanged={handleAiSettingsChanged}
+            />
+          </View>
+        ) : null}
         {/* 抽屉挂在底栏之后：打开时遮罩盖住整页含底栏，关闭时 box-none 不挡触摸。 */}
         <MultiDetentSpringSheet
           ref={sheetRef}

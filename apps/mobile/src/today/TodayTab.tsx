@@ -1,0 +1,564 @@
+/**
+ * 今日页主视图（VAN-247）。
+ *
+ * 视觉骨架：SplitScreen 台呢标题 + 三列数字，下方白纸只放三条主线——
+ * 「每日书见」（共享元素卡展开）/「今日主线」（真实续读进度与两个 CTA）/
+ * 「今日轻行动」（三项自动完成态）。
+ *
+ * 设计红线：
+ * - 零头像墙 / 积分榜 / 亲友动态流 / 书架网格 / 旧静态待办夹具；
+ * - 零阴影、零渐变、零模糊；可点元素热区 ≥ 48dp，绝不嵌套 Pressable；
+ * - 所有文案来自 `view-model` 纯函数，数据来自 `useToday` 真实快照。
+ */
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ScrollView, TextInput, View } from 'react-native';
+import { Settings } from 'lucide-react-native';
+
+import {
+  CheckRing,
+  FeltTitleBlock,
+  FigureTrio,
+  Hairline,
+  HeartParticleSprayBurst,
+  KeyCapsule,
+  ProgressLine,
+  QuietCapsule,
+  RoundKey,
+  SectionHead,
+  SharedElementCardExpand,
+  SplitScreen,
+  StateRow,
+  TextLink,
+  WashWell,
+  showPillToast,
+} from '../components';
+import type { TodayInspirationView } from '../db/today-store';
+import { colors, SansText, SerifText } from '../theme';
+import {
+  buildActionRows,
+  buildCumulativeLine,
+  buildFigureItems,
+  buildInspirationBody,
+  buildInspirationTitle,
+  buildPrimaryCta,
+  buildSecondaryCta,
+  buildTodaySubtitle,
+  canRotateInspiration,
+} from './view-model';
+import { useToday } from './use-today';
+
+/** 今日页宿主 props。 */
+export interface TodayTabProps {
+  readonly onOpenBook: (bookId: string) => void;
+  readonly onOpenReader: (request: {
+    readonly bookId: string;
+    readonly kind: 'continue' | 'chapter' | 'evidence';
+    readonly chapterIndex?: number;
+    readonly paragraphIndex?: number;
+    readonly quote?: string;
+    readonly returnLabel?: string;
+  }) => void;
+  readonly onOpenPractice: (mode: 'quick' | 'review') => void;
+  readonly onOpenFavorites: () => void;
+  readonly onOpenSettings: () => void;
+  /** 宿主数据版本号：阅读器关闭 / 训练落库后递增，驱动今日页重读本机快照。 */
+  readonly refreshToken?: number;
+  /** 今日页任一动作成功落库后回调（宿主刷新书架与详情统计）。 */
+  readonly onDataChanged?: () => void;
+}
+
+/** 三列数字的加载占位：label 与 ready 态完全一致，只把数字换成破折号。 */
+const PLACEHOLDER_FIGURES = [
+  { value: '—', unit: '天', label: '连续学习' },
+  { value: '—', unit: '分', label: '本周积分' },
+  { value: '—', unit: '道', label: '到期复习' },
+] as const;
+
+/** 速记区当前挂在哪一处（同一块 state，保证全页只有一个输入框）。 */
+type CheckinAnchor = 'mainline' | 'row';
+
+/** 内部：灵感卡展开态里的感悟输入区。 */
+function InspirationNoteComposer({
+  draft,
+  onChangeDraft,
+  onSave,
+  busy,
+}: {
+  readonly draft: string;
+  readonly onChangeDraft: (next: string) => void;
+  readonly onSave: () => void;
+  readonly busy: boolean;
+}): React.JSX.Element {
+  const empty = draft.trim().length === 0;
+  return (
+    <View>
+      <SansText variant="caption" style={{ color: colors.ink3 }}>
+        我的感悟
+      </SansText>
+      <WashWell style={{ marginTop: 6, paddingHorizontal: 12, paddingVertical: 10 }}>
+        <TextInput
+          value={draft}
+          onChangeText={onChangeDraft}
+          multiline
+          placeholder="写一段自己的感悟，会一起收进金句本"
+          placeholderTextColor={colors.ink3}
+          accessibilityLabel="写一段自己的感悟"
+          style={{
+            minHeight: 64,
+            padding: 0,
+            fontSize: 13.5,
+            lineHeight: 20,
+            color: colors.ink,
+            textAlignVertical: 'top',
+          }}
+        />
+      </WashWell>
+      <KeyCapsule
+        size="small"
+        label="保存感悟并收藏"
+        disabled={empty || busy}
+        onPress={onSave}
+        accessibilityLabel={empty ? '先写几句感悟再保存' : '保存感悟并收藏'}
+        style={{ marginTop: 10, alignSelf: 'flex-start' }}
+      />
+    </View>
+  );
+}
+
+/** 内部：书见于行速记（单行输入 + 存入键）。 */
+function CheckinComposer({
+  draft,
+  onChangeDraft,
+  onSubmit,
+  busy,
+}: {
+  readonly draft: string;
+  readonly onChangeDraft: (next: string) => void;
+  readonly onSubmit: () => void;
+  readonly busy: boolean;
+}): React.JSX.Element {
+  const empty = draft.trim().length === 0;
+  return (
+    <WashWell style={{ marginTop: 10, paddingHorizontal: 12, paddingVertical: 10 }}>
+      <TextInput
+        value={draft}
+        onChangeText={onChangeDraft}
+        placeholder="今天把书里哪句话落到了哪件小事上？"
+        placeholderTextColor={colors.ink3}
+        accessibilityLabel="书见于行速记"
+        style={{
+          padding: 0,
+          fontSize: 13.5,
+          lineHeight: 20,
+          color: colors.ink,
+        }}
+      />
+      <KeyCapsule
+        size="small"
+        label="存入书见于行"
+        disabled={empty || busy}
+        onPress={onSubmit}
+        accessibilityLabel={empty ? '先写一句速记' : '存入书见于行'}
+        style={{ marginTop: 10, alignSelf: 'flex-start' }}
+      />
+    </WashWell>
+  );
+}
+
+/** 今日页：真实本机数据驱动的三条主线。 */
+export function TodayTab({
+  onOpenBook,
+  onOpenReader,
+  onOpenPractice,
+  onOpenFavorites,
+  onOpenSettings,
+  refreshToken,
+  onDataChanged,
+}: TodayTabProps): React.JSX.Element {
+  /** 宿主回调走 ref：`useToday` 的 options 保持稳定引用，避免每次渲染重订阅。 */
+  const onDataChangedRef = useRef<(() => void) | null>(null);
+  onDataChangedRef.current = onDataChanged ?? null;
+  const handleChanged = useCallback(() => {
+    // 今日页自身落库后已重取；这里只让宿主同步书架 / 详情统计。
+    onDataChangedRef.current?.();
+  }, []);
+
+  const controller = useToday({
+    onChanged: handleChanged,
+    ...(refreshToken === undefined ? {} : { refreshToken }),
+  });
+  const { snapshot, status, errorMessage, busy } = controller;
+
+  const [noteDraft, setNoteDraft] = useState('');
+  const [checkinAnchor, setCheckinAnchor] = useState<CheckinAnchor | null>(null);
+  const [checkinDraft, setCheckinDraft] = useState('');
+
+  const inspiration: TodayInspirationView | null = snapshot?.inspiration ?? null;
+  const recommendation = snapshot?.recommendation ?? null;
+  const favoriteCount = snapshot?.cumulative.favoriteHighlightCount ?? 0;
+
+  const figures = useMemo(
+    () => (snapshot === null ? PLACEHOLDER_FIGURES : buildFigureItems(snapshot)),
+    [snapshot],
+  );
+
+  const subtitle = useMemo(() => {
+    if (snapshot === null) {
+      return undefined;
+    }
+    return buildTodaySubtitle({
+      asOfLocalDate: snapshot.asOfLocalDate,
+      activeBookCount: snapshot.activeBookCount,
+      cumulative: snapshot.cumulative,
+    });
+  }, [snapshot]);
+
+  const cumulativeLine = useMemo(
+    () => (snapshot === null ? '' : buildCumulativeLine(snapshot.cumulative)),
+    [snapshot],
+  );
+
+  const secondary = useMemo(
+    () =>
+      snapshot === null
+        ? { kind: 'quick' as const, label: '5 题随堂微练' }
+        : buildSecondaryCta(snapshot),
+    [snapshot],
+  );
+
+  const actionRows = useMemo(
+    () => (snapshot === null ? [] : buildActionRows(snapshot.actions)),
+    [snapshot],
+  );
+  const doneCount = actionRows.filter((row) => row.done).length;
+
+  /**
+   * 展开灵感卡前准备草稿：只有草稿为空时才补上已存感悟，
+   * 避免用户收起再展开时把刚打的字冲掉。
+   */
+  const handleExpand = useCallback(() => {
+    setNoteDraft((current) =>
+      current.trim().length === 0 ? (inspiration?.userNote ?? '') : current,
+    );
+  }, [inspiration?.userNote]);
+
+  // 只在「换了一条灵感」时把草稿对齐到它的已存感悟：
+  // 打字 / 收藏 / 保存成功后的重取都不会打断当前输入。
+  const inspirationQuote = inspiration?.quote ?? null;
+  const draftQuoteRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (draftQuoteRef.current === inspirationQuote) {
+      return;
+    }
+    draftQuoteRef.current = inspirationQuote;
+    setNoteDraft(inspiration?.userNote ?? '');
+  }, [inspiration?.userNote, inspirationQuote]);
+
+  const handleToggleFavorite = useCallback(() => {
+    void controller.toggleFavorite();
+  }, [controller]);
+
+  const handleSaveNote = useCallback(() => {
+    void controller.saveNote(noteDraft).then((saved) => {
+      // 成功后 draft 原样保留（就是刚存进库的那段文字）。
+      if (saved) {
+        setNoteDraft((current) => current.trim());
+      }
+    });
+  }, [controller, noteDraft]);
+
+  const openMainline = useCallback(() => {
+    if (recommendation === null) {
+      return;
+    }
+    onOpenReader({ bookId: recommendation.bookId, kind: 'continue' });
+  }, [onOpenReader, recommendation]);
+
+  const openInspirationSource = useCallback(() => {
+    if (inspiration === null || !inspiration.jumpable) {
+      return;
+    }
+    onOpenReader({
+      bookId: inspiration.bookId,
+      kind: 'evidence',
+      ...(inspiration.chapterIndex === null ? {} : { chapterIndex: inspiration.chapterIndex }),
+      ...(inspiration.paragraphIndex === null
+        ? {}
+        : { paragraphIndex: inspiration.paragraphIndex }),
+      quote: inspiration.quote,
+      returnLabel: '返回今日',
+    });
+  }, [inspiration, onOpenReader]);
+
+  const toggleCheckin = useCallback((anchor: CheckinAnchor) => {
+    setCheckinAnchor((current) => (current === anchor ? null : anchor));
+  }, []);
+
+  const submitCheckin = useCallback(() => {
+    const draft = checkinDraft;
+    if (draft.trim().length === 0) {
+      return;
+    }
+    void controller.writeCheckin(draft).then((saved) => {
+      if (saved) {
+        setCheckinDraft('');
+        setCheckinAnchor(null);
+      }
+    });
+  }, [checkinDraft, controller]);
+
+  const checkinLabel =
+    snapshot !== null && snapshot.actions.checkin.done ? '再记一条书见于行' : '记一条书见于行';
+
+  const checkinComposerAt = (anchor: CheckinAnchor): React.JSX.Element | null =>
+    checkinAnchor === anchor ? (
+      <CheckinComposer
+        draft={checkinDraft}
+        onChangeDraft={setCheckinDraft}
+        onSubmit={submitCheckin}
+        busy={busy}
+      />
+    ) : null;
+
+  /** 轻行动行点击：读 → 续读或引导；练 → 微练；记 → 展开速记。 */
+  const handleActionPress = useCallback(
+    (id: 'reading' | 'practice' | 'checkin') => {
+      if (id === 'reading') {
+        if (recommendation === null) {
+          showPillToast({ message: '先去书房导入一本书，再从今日开始读', kind: 'poke' });
+          return;
+        }
+        onOpenReader({ bookId: recommendation.bookId, kind: 'continue' });
+        return;
+      }
+      if (id === 'practice') {
+        onOpenPractice('quick');
+        return;
+      }
+      toggleCheckin('row');
+    },
+    [onOpenPractice, onOpenReader, recommendation, toggleCheckin],
+  );
+
+  return (
+    <SplitScreen
+      bottomGap={0}
+      contentPadding="feed"
+      statusBarStyle={null}
+      title={
+        <FeltTitleBlock
+          title="今日"
+          subtitle={subtitle}
+          trailing={
+            <View style={{ flexDirection: 'row', alignItems: 'center', columnGap: 8 }}>
+              <QuietCapsule
+                surface="felt"
+                size="small"
+                label={favoriteCount > 0 ? `金句 · ${favoriteCount}` : '金句本'}
+                accessibilityLabel="打开收藏金句本"
+                onPress={onOpenFavorites}
+              />
+              <RoundKey
+                surface="felt"
+                icon={Settings}
+                accessibilityLabel="打开设置"
+                onPress={onOpenSettings}
+              />
+            </View>
+          }
+        />
+      }
+      figures={<FigureTrio items={figures} />}
+    >
+      <ScrollView
+        showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
+        contentContainerStyle={{ paddingBottom: 24 }}
+      >
+        {status === 'loading' ? (
+          <SansText variant="meta" style={{ marginTop: 4, color: colors.ink2 }}>
+            正在读本机今日数据…
+          </SansText>
+        ) : null}
+
+        {status === 'error' ? (
+          <View style={{ marginTop: 4, alignItems: 'flex-start' }}>
+            <SansText variant="meta" style={{ color: colors.ink2 }}>
+              {errorMessage ?? '今日数据还没读出来，稍后再试一次。'}
+            </SansText>
+            <QuietCapsule
+              size="small"
+              label="重试"
+              accessibilityLabel="重试读取今日数据"
+              onPress={() => {
+                void controller.refresh();
+              }}
+              style={{ marginTop: 10 }}
+            />
+          </View>
+        ) : null}
+
+        {/* a. 每日书见 */}
+        <View style={{ marginTop: status === 'ready' ? 0 : 18 }}>
+          <SectionHead
+            title="每日书见"
+            action={
+              canRotateInspiration(inspiration) ? (
+                <TextLink label="换一条" onPress={() => void controller.rotateInspiration()} />
+              ) : undefined
+            }
+          />
+          <View style={{ marginTop: 10 }}>
+            {inspiration === null ? (
+              <WashWell style={{ paddingHorizontal: 16, paddingVertical: 18 }}>
+                <SansText variant="meta" style={{ color: colors.ink2 }}>
+                  还没有书见灵感。导入一本书后，这里每天会换一条值得停一停的句子。
+                </SansText>
+              </WashWell>
+            ) : (
+              <SharedElementCardExpand
+                quote={inspiration.quote}
+                bookTitle={inspiration.bookTitle}
+                bookId={inspiration.bookId}
+                hue={inspiration.hue}
+                motif={inspiration.motif}
+                insightTitle={buildInspirationTitle(inspiration)}
+                insightBody={buildInspirationBody(inspiration) ?? undefined}
+                favoriteActive={inspiration.isFavorite}
+                favoriteLabel="收藏这句灵感"
+                collapseOnFavorite={false}
+                onExpand={handleExpand}
+                onFavorite={handleToggleFavorite}
+                expandedExtra={
+                  <InspirationNoteComposer
+                    draft={noteDraft}
+                    onChangeDraft={setNoteDraft}
+                    onSave={handleSaveNote}
+                    busy={busy}
+                  />
+                }
+                expandedFooter={
+                  inspiration.jumpable ? (
+                    <View>
+                      <TextLink label="跳原文查阅" onPress={openInspirationSource} />
+                      {inspiration.chapterLabel === null ? null : (
+                        <SansText variant="caption" style={{ marginTop: 4, color: colors.ink3 }}>
+                          {inspiration.chapterLabel}
+                        </SansText>
+                      )}
+                    </View>
+                  ) : (
+                    <SansText variant="meta" style={{ color: colors.ink3 }}>
+                      这条灵感暂无原文落点
+                    </SansText>
+                  )
+                }
+                trailingAction={
+                  <HeartParticleSprayBurst
+                    active={inspiration.isFavorite}
+                    label={inspiration.isFavorite ? '取消喜欢这句' : '喜欢这句'}
+                    onToggle={handleToggleFavorite}
+                  />
+                }
+              />
+            )}
+          </View>
+        </View>
+
+        <Hairline style={{ marginVertical: 20 }} />
+
+        {/* b. 今日主线 */}
+        <SectionHead
+          title="今日主线"
+          count={recommendation === null ? undefined : `${recommendation.progressPercent}%`}
+        />
+        <WashWell style={{ marginTop: 10, paddingHorizontal: 16, paddingVertical: 16 }}>
+          {recommendation === null ? (
+            <SansText variant="meta" style={{ color: colors.ink2 }}>
+              书房里还没有可续读的书。导入一本，今日主线就会自动接上。
+            </SansText>
+          ) : (
+            <View>
+              <SerifText variant="shelfTitle" numberOfLines={2} style={{ color: colors.ink }}>
+                {recommendation.bookTitle}
+              </SerifText>
+              <SansText variant="meta" style={{ marginTop: 4, color: colors.ink2 }}>
+                {`第 ${recommendation.chapterIndex + 1} 章 · ${recommendation.chapterLabel}`}
+              </SansText>
+              <ProgressLine
+                progress={recommendation.progress}
+                caption={`已读 ${recommendation.progressPercent}%`}
+                style={{ marginTop: 10 }}
+              />
+            </View>
+          )}
+          <KeyCapsule
+            label={buildPrimaryCta(recommendation)}
+            disabled={recommendation === null}
+            onPress={openMainline}
+            accessibilityLabel={buildPrimaryCta(recommendation)}
+            style={{ marginTop: 14 }}
+          />
+          <QuietCapsule
+            label={secondary.label}
+            onPress={() => onOpenPractice(secondary.kind)}
+            accessibilityLabel={secondary.label}
+            style={{ marginTop: 8 }}
+          />
+          <QuietCapsule
+            size="small"
+            label={checkinLabel}
+            onPress={() => toggleCheckin('mainline')}
+            accessibilityLabel={checkinLabel}
+            style={{ marginTop: 10, alignSelf: 'flex-start' }}
+          />
+          {checkinComposerAt('mainline')}
+        </WashWell>
+
+        <Hairline style={{ marginVertical: 20 }} />
+
+        {/* c. 今日轻行动 */}
+        <SectionHead title="今日轻行动" count={`${doneCount} / 3`} />
+        <View style={{ marginTop: 4 }}>
+          {actionRows.map((row) => (
+            <StateRow
+              key={row.id}
+              leadingWidth={28}
+              leading={
+                <CheckRing
+                  checked={row.done}
+                  accessibilityLabel={`${row.done ? '已完成' : '未完成'}：${row.title}`}
+                  onPress={() => handleActionPress(row.id)}
+                />
+              }
+              title={row.title}
+              meta={row.meta}
+              done={row.done}
+            />
+          ))}
+          {checkinComposerAt('row')}
+        </View>
+
+        {cumulativeLine === '' ? null : (
+          <>
+            <Hairline style={{ marginVertical: 20 }} />
+            <SansText variant="caption" style={{ color: colors.ink3 }}>
+              {cumulativeLine}
+            </SansText>
+          </>
+        )}
+
+        {/* 单书名轻入口：今日页也允许从推荐直接看书目详情，绝不铺书架网格 */}
+        {recommendation === null ? null : (
+          <View style={{ marginTop: 16 }}>
+            <TextLink
+              label={`查看《${recommendation.bookTitle}》`}
+              accessibilityLabel={`查看《${recommendation.bookTitle}》书目详情`}
+              onPress={() => onOpenBook(recommendation.bookId)}
+            />
+          </View>
+        )}
+      </ScrollView>
+    </SplitScreen>
+  );
+}

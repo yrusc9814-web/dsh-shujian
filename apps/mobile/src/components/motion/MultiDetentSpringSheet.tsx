@@ -196,9 +196,18 @@ const styles = StyleSheet.create({
     marginTop: 10,
     textAlignVertical: 'top',
   },
+  pasteBodyCompact: {
+    minHeight: 96,
+    maxHeight: 136,
+  },
   pasteActions: {
     marginTop: 12,
     rowGap: 10,
+  },
+  pasteActionsCompact: {
+    flexDirection: 'row',
+    columnGap: 10,
+    alignItems: 'center',
   },
   bindingCard: {
     marginTop: 10,
@@ -411,6 +420,8 @@ export const MultiDetentSpringSheet = forwardRef<
   const showProgress = importJob !== null && importJob !== undefined;
   const showBinding = pendingBinding !== null && pendingBinding !== undefined;
   const pasteBodyEmpty = pasteBody.trim().length === 0;
+  // 键盘弹起且正处于粘贴长文表单：收紧档位行 / 正文框 / 动作区，保证主按钮不被键盘顶出屏幕。
+  const pasteCompact = keyboardHeight > 0 && pasteOpen;
 
   return (
     // 外层铺满全屏但 box-none：抽屉关闭时不拦截任何触摸，打开时遮罩才接管。
@@ -437,7 +448,10 @@ export const MultiDetentSpringSheet = forwardRef<
             paddingTop: 4,
             paddingHorizontal: 20,
             // 键盘弹起时把内容整体抬到键盘上方，保证主按钮滚得到、点得着。
-            paddingBottom: insets.bottom + keyboardHeight + 24,
+            // 粘贴长文的 compact 态额外收紧，避免 360dp 宽屏上按钮被顶出屏幕。
+            paddingBottom: pasteCompact
+              ? insets.bottom + Math.max(0, keyboardHeight - 8) + 12
+              : insets.bottom + keyboardHeight + 24,
           }}
         >
           {/* 顶行：标题 + 关闭圆键 */}
@@ -454,24 +468,26 @@ export const MultiDetentSpringSheet = forwardRef<
             <RoundKey icon={X} accessibilityLabel="关闭新建抽屉" onPress={close} />
           </View>
 
-          {/* 档位快捷切换行 */}
-          <View
-            style={{
-              flexDirection: 'row',
-              columnGap: 8,
-              flexWrap: 'wrap',
-              marginTop: 8,
-            }}
-          >
-            {DETENT_CHIPS.map((label, i) => (
-              <Chip
-                key={label}
-                label={label}
-                selected={sheetIndex === i}
-                onPress={() => sheetRef.current?.snapToIndex(i)}
-              />
-            ))}
-          </View>
+          {/* 档位快捷切换行：粘贴长文 + 键盘弹起时折叠（保留模式 Chip 让用户仍知道在哪） */}
+          {!pasteCompact ? (
+            <View
+              style={{
+                flexDirection: 'row',
+                columnGap: 8,
+                flexWrap: 'wrap',
+                marginTop: 8,
+              }}
+            >
+              {DETENT_CHIPS.map((label, i) => (
+                <Chip
+                  key={label}
+                  label={label}
+                  selected={sheetIndex === i}
+                  onPress={() => sheetRef.current?.snapToIndex(i)}
+                />
+              ))}
+            </View>
+          ) : null}
 
           {/* 功能切换行 */}
           <View style={{ flexDirection: 'row', columnGap: 8, flexWrap: 'wrap', marginTop: 8 }}>
@@ -576,18 +592,26 @@ export const MultiDetentSpringSheet = forwardRef<
                 multiline
                 textAlignVertical="top"
                 accessibilityLabel="长文正文输入框"
-                style={[styles.pasteField, styles.pasteBody]}
+                style={[
+                  styles.pasteField,
+                  styles.pasteBody,
+                  pasteCompact ? styles.pasteBodyCompact : null,
+                ]}
               />
-              <View style={styles.pasteActions}>
+              <View
+                style={[styles.pasteActions, pasteCompact ? styles.pasteActionsCompact : null]}
+              >
                 <KeyCapsule
                   label={pasteSubmitting ? '正在收入书房…' : '收入书房'}
                   disabled={pasteBodyEmpty || pasteSubmitting}
                   onPress={handleSubmitPaste}
+                  style={pasteCompact ? { flex: 1 } : undefined}
                 />
                 <QuietCapsule
                   label="返回导入列表"
                   disabled={pasteSubmitting}
                   onPress={handleBackToImportList}
+                  style={pasteCompact ? { flex: 1 } : undefined}
                 />
               </View>
             </View>

@@ -22,6 +22,10 @@ export type { BackAction, BackPriorityState, BackTabKey } from './back-priority-
 
 /** `useBackPriority` 的副作用注入。 */
 export interface BackPriorityHandlers {
+  /** 关闭设置页（最顶层覆盖层）。 */
+  readonly closeSettings?: () => void;
+  /** 关闭收藏金句本覆盖层。 */
+  readonly closeFavorites?: () => void;
   /** 关闭当前最上层抽屉 / 面板 / 欢迎层，返回 true 表示确实关掉了东西。 */
   readonly closeOverlayOrPanel: () => boolean;
   /** 退出阅读器并保存进度（必须同步触发保存编排）。 */
@@ -36,6 +40,10 @@ export interface BackPriorityHandlers {
 
 /** `useBackPriority` 的状态入参（`nowMs` / 提示时刻由 Hook 自管）。 */
 export interface BackPrioritySnapshot {
+  /** 设置页全屏覆盖层是否打开。 */
+  readonly settingsOpen: boolean;
+  /** 收藏金句本覆盖层是否打开。 */
+  readonly favoritesOpen: boolean;
   readonly createSheetOpen: boolean;
   readonly readerPanelOpen: boolean;
   readonly readerOpen: boolean;
@@ -77,11 +85,32 @@ export function useBackPriority(
     });
     switch (action.kind) {
       case 'close_overlay_or_panel': {
-        // 严格按层级关闭：新建抽屉 → 阅读器内部面板 → 书院欢迎层。
+        // 第 1 级内部的关闭顺序（先关最上层）：
+        // 设置 > 金句本 > 新建抽屉 > 阅读器面板 > 书院欢迎。
+        // 依据：设置页 / 收藏金句本是用户主动进入的全屏阅读上下文，物理返回应先退出
+        // 该上下文，再处理下层；新建抽屉视觉上挂载点最靠后（最上层），但语义只是
+        // 草稿容器，而非阅读上下文，故排在设置 / 金句本之后（产品定稿顺序）。
+        if (current.settingsOpen) {
+          if (h.closeSettings !== undefined) {
+            h.closeSettings();
+          } else {
+            h.closeOverlayOrPanel();
+          }
+          return true;
+        }
+        if (current.favoritesOpen) {
+          if (h.closeFavorites !== undefined) {
+            h.closeFavorites();
+          } else {
+            h.closeOverlayOrPanel();
+          }
+          return true;
+        }
         if (current.createSheetOpen) {
           h.closeOverlayOrPanel();
           return true;
         }
+        // 其余（阅读器面板 / 书院欢迎）：面板专用回调成功则结束，否则兜底关闭。
         const closedByReader =
           current.readerPanelOpen && current.closeReaderPanel !== undefined
             ? current.closeReaderPanel()
@@ -126,6 +155,8 @@ export function useBackPriority(
       state.activeTab !== 'today' ||
       state.readerOpen ||
       state.bookDetailOpen ||
+      state.settingsOpen ||
+      state.favoritesOpen ||
       state.createSheetOpen ||
       state.clubWelcomeOpen ||
       state.readerPanelOpen
@@ -137,7 +168,9 @@ export function useBackPriority(
     state.bookDetailOpen,
     state.clubWelcomeOpen,
     state.createSheetOpen,
+    state.favoritesOpen,
     state.readerOpen,
     state.readerPanelOpen,
+    state.settingsOpen,
   ]);
 }

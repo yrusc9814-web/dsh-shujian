@@ -14,7 +14,7 @@
  * 工艺红线：零 Skia、零模糊、零渐变；纸面零阴影零描边；颜色只取 `../../theme`。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { ReactElement } from 'react';
+import type { ReactElement, ReactNode } from 'react';
 import {
   BackHandler,
   Modal,
@@ -71,6 +71,18 @@ export interface SharedElementCardExpandProps {
    */
   readonly trailingAction?: ReactElement;
   readonly style?: StyleProp<ViewStyle>;
+  /** 展开态额外内容：渲染在分隔线之后、主按钮之前（附 16dp 上间距）。 */
+  readonly expandedExtra?: ReactNode;
+  /** 主按钮默认文案；`favoriteActive` 为 true 时仍显示「已收藏这句灵感」。 */
+  readonly favoriteLabel?: string;
+  /** 收藏态由宿主持有并回灌：只改按钮文案与无障碍标签，不改收藏逻辑。 */
+  readonly favoriteActive?: boolean;
+  /** 主按钮点按后是否收起；缺省 true 保持既有行为，传 false 由宿主决定。 */
+  readonly collapseOnFavorite?: boolean;
+  /** 展开态主按钮之后的附加内容（附 16dp 上间距）。 */
+  readonly expandedFooter?: ReactNode;
+  /** 真正进入展开态前触发一次（宿主可据此准备草稿等）。 */
+  readonly onExpand?: () => void;
 }
 
 /** 目标框与屏幕左右缘的距离。 */
@@ -125,6 +137,12 @@ export function SharedElementCardExpand({
   onFavorite,
   trailingAction,
   style,
+  expandedExtra,
+  favoriteLabel,
+  favoriteActive = false,
+  collapseOnFavorite = true,
+  expandedFooter,
+  onExpand,
 }: SharedElementCardExpandProps): ReactElement {
   const reduceMotion = useEffectiveReducedMotion();
   // insets / 窗口尺寸在 Modal 外取，避免 Modal 内拿不到 SafeAreaProvider。
@@ -136,6 +154,12 @@ export function SharedElementCardExpand({
   const visibleRef = useRef(false);
   const closingRef = useRef(false);
   const [visible, setVisible] = useState(false);
+
+  // 展开前回调放进 ref：避免宿主传入内联函数时让 expand 的依赖抖动、重建动画闭包。
+  const onExpandRef = useRef(onExpand);
+  useEffect(() => {
+    onExpandRef.current = onExpand;
+  }, [onExpand]);
 
   // 目标框：左右各留 16，高度钳在 300~368 并垂直居中——展开后是匀称阅读卡，
   // 「收藏这句灵感」下方只留恰到好处的纸面呼吸留白，不再空出半个屏幕。
@@ -284,6 +308,8 @@ export function SharedElementCardExpand({
     }
     // 清掉上一轮可能仍在等待的卸载兜底计时器，避免旧回调把新一轮 Modal 关掉。
     clearCloseTimer();
+    // 展开前通知宿主一次（走 ref，因此不必进入依赖数组）。
+    onExpandRef.current?.();
     const measuredCard = cardRef.current;
     const goTarget = (nextSource: SourceRect | null) => {
       sourceRectRef.current = nextSource;
@@ -402,11 +428,15 @@ export function SharedElementCardExpand({
     return () => subscription.remove();
   }, [collapse, visible]);
 
-  /** 收藏金句后立即收起灵感卡。 */
+  /** 收藏金句回调；默认收藏后立即收起，宿主可传 `collapseOnFavorite={false}` 自行决定。 */
   const handleFavorite = useCallback(() => {
     onFavorite?.(quote);
-    collapse();
-  }, [collapse, onFavorite, quote]);
+    if (collapseOnFavorite) {
+      collapse();
+    }
+  }, [collapse, collapseOnFavorite, onFavorite, quote]);
+
+  const favoriteText = favoriteActive ? '已收藏这句灵感' : (favoriteLabel ?? '收藏这句灵感');
 
   return (
     <View style={style}>
@@ -509,11 +539,20 @@ export function SharedElementCardExpand({
                   </SansText>
                 )}
 
+                {expandedExtra === undefined ? null : (
+                  <View style={styles.expandedSlot}>{expandedExtra}</View>
+                )}
+
                 <KeyCapsule
-                  label="收藏这句灵感"
+                  label={favoriteText}
+                  accessibilityLabel={favoriteText}
                   onPress={handleFavorite}
                   style={styles.expandedKey}
                 />
+
+                {expandedFooter === undefined ? null : (
+                  <View style={styles.expandedSlot}>{expandedFooter}</View>
+                )}
               </ScrollView>
             </Animated.View>
           </Animated.View>
@@ -611,6 +650,9 @@ const styles = StyleSheet.create({
   expandedBody: {
     marginTop: 14,
     color: colors.ink2,
+  },
+  expandedSlot: {
+    marginTop: 16,
   },
   expandedKey: {
     marginTop: 24,

@@ -119,6 +119,8 @@ export interface PracticeController {
   readonly reviewQueue: PracticeReviewQueue | null;
   /** 是否已配置 AI Key（null = 尚未探测）。 */
   readonly hasAiKey: boolean | null;
+  /** 设置页保存/清除密钥后调用：立即重读安全存储，无需重启。 */
+  readonly refreshAiKeyState: () => Promise<boolean | null>;
   /** 当前主观题草稿文本（键同 answers）；UI 直接读。 */
   readonly draftTexts: Readonly<Record<string, string>>;
   /** 正在请求 AI 简评。 */
@@ -493,29 +495,35 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
     // 只在首帧执行；作用域变化由 setScopeBookId 主动触发。
   }, []);
 
+  // AI Key 探测（挂载初始探测 + 设置页保存/清除后实时刷新共用）。
+  // 失败一律按未配置（false），绝不向 UI 抛栈。
+  const refreshAiKeyState = useCallback(async (): Promise<boolean | null> => {
+    try {
+      const driver = await resolveDriver();
+      if (!mountedRef.current) {
+        return null;
+      }
+      if (driver === null) {
+        setHasAiKey(false);
+        return false;
+      }
+      const settings = await readAiSettings(driver, secretStoreRef.current);
+      if (mountedRef.current) {
+        setHasAiKey(settings.hasApiKey);
+      }
+      return settings.hasApiKey;
+    } catch {
+      if (mountedRef.current) {
+        setHasAiKey(false);
+      }
+      return false;
+    }
+  }, [resolveDriver]);
+
   // 首次挂载探测 AI Key 配置；失败一律按未配置（false），绝不向 UI 抛栈。
   useEffect(() => {
-    void (async () => {
-      try {
-        const driver = await resolveDriver();
-        if (!mountedRef.current) {
-          return;
-        }
-        if (driver === null) {
-          setHasAiKey(false);
-          return;
-        }
-        const settings = await readAiSettings(driver, secretStoreRef.current);
-        if (mountedRef.current) {
-          setHasAiKey(settings.hasApiKey);
-        }
-      } catch {
-        if (mountedRef.current) {
-          setHasAiKey(false);
-        }
-      }
-    })();
-  }, []);
+    void refreshAiKeyState();
+  }, [refreshAiKeyState]);
 
   const setScopeBookId = useCallback(
     (bookId: string | null) => {
@@ -1423,6 +1431,7 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
     refreshCards,
     reviewQueue,
     hasAiKey,
+    refreshAiKeyState,
     draftTexts: session?.snapshot.draftTexts ?? EMPTY_DRAFTS,
     grading,
     gradeFailure,

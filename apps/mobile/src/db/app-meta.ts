@@ -28,6 +28,14 @@ export const APP_META_KEYS = {
   // 只存当前未完成微练会话快照（JSON），与 quiz_attempts 同事务落盘，
   // 强杀重启后凭它恢复题序、游标与已答记录，绝不重复判分。
   practiceActiveSession: 'practice_active_session',
+  // ---- 今日书见轮换游标（VAN-247）----
+  // 只存「换一条」递增到的轮换序号（非负整数），与日期取模后确定性选出当前灵感；
+  // 清空 / 非法值一律回落 0，绝不因为一条坏数据让今日页整页读不出来。
+  todayInspirationRotation: 'today_inspiration_rotation',
+  // ---- 每日学习提醒（VAN-247）----
+  // 只存 `{ enabled, hour, minute, scheduledNotificationId }` 非敏感配置：
+  // 零 API Key、零推送 token、零 FCM；通知权限本身仍由系统管理。
+  dailyReminderConfig: 'daily_reminder_config',
 } as const;
 
 /** 阅读器纸色档位（与阅读器三档护眼纸色一一对应：纯白 / 暖米 / 夜读墨绿）。 */

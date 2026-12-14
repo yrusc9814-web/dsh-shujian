@@ -1,0 +1,371 @@
+/**
+ * 今日页控制器（VAN-247）。
+ *
+ * 职责边界：
+ * - 数据：本机 SQLite 今日快照（`readTodaySnapshot`），一切计数 / 得分 / 连击
+ *   都来自 `db/today-store`，本文件绝不重算口径、绝不写 SQL；
+ * - 动作：`refresh` 重取、`rotateInspiration` 换一条书见、`toggleFavorite` 红心、
+ *   `saveNote` 写感悟并收藏、`writeCheckin` 落一条书见于行；
+ * - 每次成功落库都回调 `onChanged`，让宿主刷新书架 / 单书详情；
+ * - 所有失败收敛为温和中文 `errorMessage` 与胶囊提示，绝不向 UI 抛栈。
+ *
+ * 并发控制：
+ * - `busyRef` 串行化写动作，连点不会叠两次库写；
+ * - `tokenRef` 给 refresh 编号，迟到的旧快照绝不覆盖新结果；
+ * - `mountedRef` 防卸载后 setState。
+ */
+import { useCallback, useEffect, useRef, useState } from 'react';
+
+import { showPillToast } from '../components';
+import { localDateOf, writeBookActionCheckin } from '../db/checkin-store';
+import type { SqliteDriver } from '../db/driver';
+import { getMobileDatabase, initMobileLocalDatabase } from '../db/init';
+import {
+  bumpTodayRotationIndex,
+  readTodayRotationIndex,
+  readTodaySnapshot,
+  saveTodayInspirationNote,
+  toggleTodayInspirationFavorite,
+  type TodaySnapshot,
+} from '../db/today-store';
+import { buildFavoriteToast, buildNoteToast } from './view-model';
+
+/** `useToday` 选项。 */
+export interface UseTodayOptions {
+  /** 任一动作成功落库后回调（宿主刷新书架 / 详情）。 */
+  readonly onChanged?: () => void;
+  /**
+   * 宿主数据版本号：阅读器关闭、训练落库、其它页面写入后递增。
+   * 值变化时重读本机快照（不重置轮换游标，不打断当前输入）。
+   */
+  readonly refreshToken?: number;
+}
+
+/** 今日页控制器。 */
+export interface TodayController {
+  readonly status: 'loading' | 'ready' | 'error';
+  readonly snapshot: TodaySnapshot | null;
+  readonly errorMessage: string | null;
+  readonly busy: boolean;
+  readonly refresh: () => Promise<void>;
+  readonly rotateInspiration: () => Promise<void>;
+  readonly toggleFavorite: () => Promise<void>;
+  readonly saveNote: (note: string) => Promise<boolean>;
+  readonly writeCheckin: (note: string) => Promise<boolean>;
+}
+
+/** 库尚未就绪 / 读失败时的统一温和提示。 */
+const ERROR_LOAD = '今日数据还没读出来，稍后再试一次。';
+/** 库不可用（初始化失败）。 */
+const ERROR_UNAVAILABLE = '本地书房还没有准备好，稍后再试一次。';
+/** 写库失败。 */
+const ERROR_WRITE = '这一步没有存上，稍后再试一次。';
+
+/** 今日页控制器。 */
+export function useToday(options: UseTodayOptions = {}): TodayController {
+  const mountedRef = useRef(true);
+  const driverRef = useRef<SqliteDriver | null>(null);
+  const tokenRef = useRef(0);
+  const busyRef = useRef(false);
+  const rotationRef = useRef(0);
+  const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [snapshot, setSnapshot] = useState<TodaySnapshot | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const onChangedRef = useRef(options.onChanged);
+  useEffect(() => {
+    onChangedRef.current = options.onChanged;
+  }, [options.onChanged]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      // 让所有在途 refresh 的 token 立即失效。
+      tokenRef.current += 1;
+    };
+  }, []);
+
+  const resolveDriver = useCallback(async (): Promise<SqliteDriver | null> => {
+    const existing = driverRef.current ?? getMobileDatabase();
+    if (existing !== null) {
+      driverRef.current = existing;
+      return existing;
+    }
+    try {
+      const init = await initMobileLocalDatabase();
+      if (!init.ok) {
+        return null;
+      }
+      driverRef.current = init.driver;
+      return init.driver;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  /** 按给定轮换序号重取快照；迟到结果按 token 丢弃。 */
+  const load = useCallback(
+    async (driver: SqliteDriver, rotationIndex: number): Promise<void> => {
+      const token = tokenRef.current + 1;
+      tokenRef.current = token;
+      try {
+        const next = await readTodaySnapshot(driver, {
+          asOfLocalDate: localDateOf(),
+          rotationIndex,
+        });
+        if (!mountedRef.current || token !== tokenRef.current) {
+          return;
+        }
+        setSnapshot(next);
+        setStatus('ready');
+        setErrorMessage(null);
+      } catch {
+        if (!mountedRef.current || token !== tokenRef.current) {
+          return;
+        }
+        setStatus('error');
+        setErrorMessage(ERROR_LOAD);
+      }
+    },
+    [],
+  );
+
+  /** 首次挂载：解析驱动 → 读轮换游标 → 读快照。 */
+  useEffect(() => {
+    let cancelled = false;
+    const boot = async (): Promise<void> => {
+      const driver = await resolveDriver();
+      if (!mountedRef.current || cancelled) {
+        return;
+      }
+      if (driver === null) {
+        setStatus('error');
+        setErrorMessage(ERROR_UNAVAILABLE);
+        return;
+      }
+      let rotation = 0;
+      try {
+        rotation = await readTodayRotationIndex(driver);
+      } catch {
+        rotation = 0;
+      }
+      if (!mountedRef.current || cancelled) {
+        return;
+      }
+      rotationRef.current = rotation;
+      await load(driver, rotation);
+    };
+    void boot();
+    return () => {
+      cancelled = true;
+    };
+  }, [load, resolveDriver]);
+
+  /** 手动重取（下拉 / 重试 / 落库后）。 */
+  const refresh = useCallback(async (): Promise<void> => {
+    const driver = await resolveDriver();
+    if (!mountedRef.current) {
+      return;
+    }
+    if (driver === null) {
+      setStatus('error');
+      setErrorMessage(ERROR_UNAVAILABLE);
+      return;
+    }
+    await load(driver, rotationRef.current);
+  }, [load, resolveDriver]);
+
+  /**
+   * 宿主数据版本号变化：重读快照。
+   *
+   * 首次取值（含挂载时的 0）跳过，避免与上面的 boot effect 双读；
+   * 之后每次递增都只做一次静默重取，绝不重置轮换游标或草稿。
+   */
+  const hostTokenRef = useRef<number | null>(null);
+  const refreshToken = options.refreshToken ?? 0;
+  useEffect(() => {
+    if (hostTokenRef.current === null) {
+      hostTokenRef.current = refreshToken;
+      return;
+    }
+    if (hostTokenRef.current === refreshToken) {
+      return;
+    }
+    hostTokenRef.current = refreshToken;
+    void refresh();
+  }, [refresh, refreshToken]);
+
+  /** 写动作统一串行化：占锁 → 执行 → 释放，返回是否真的执行了。 */
+  const runBusy = useCallback(async (task: () => Promise<void>): Promise<void> => {
+    if (busyRef.current) {
+      return;
+    }
+    busyRef.current = true;
+    if (mountedRef.current) {
+      setBusy(true);
+    }
+    try {
+      await task();
+    } finally {
+      busyRef.current = false;
+      if (mountedRef.current) {
+        setBusy(false);
+      }
+    }
+  }, []);
+
+  /** 换一条书见：递增游标 → 用新序号重取；只有一条池子时无事可做。 */
+  const rotateInspiration = useCallback(async (): Promise<void> => {
+    await runBusy(async () => {
+      const driver = await resolveDriver();
+      if (!mountedRef.current || driver === null) {
+        return;
+      }
+      try {
+        const next = await bumpTodayRotationIndex(driver);
+        if (!mountedRef.current) {
+          return;
+        }
+        rotationRef.current = next;
+        await load(driver, next);
+      } catch {
+        if (mountedRef.current) {
+          showPillToast({ message: '暂时换不了下一条，稍后再试', kind: 'poke' });
+        }
+      }
+    });
+  }, [load, resolveDriver, runBusy]);
+
+  /** 红心收藏 / 取消：按落库结果弹胶囊，成功后重取并通知宿主。 */
+  const toggleFavorite = useCallback(async (): Promise<void> => {
+    await runBusy(async () => {
+      const current = snapshot;
+      const inspiration = current?.inspiration ?? null;
+      if (current === null || inspiration === null) {
+        return;
+      }
+      const driver = await resolveDriver();
+      if (!mountedRef.current || driver === null) {
+        return;
+      }
+      try {
+        const outcome = await toggleTodayInspirationFavorite(driver, {
+          bookId: inspiration.bookId,
+          chapterIndex: inspiration.chapterIndex,
+          paragraphIndex: inspiration.paragraphIndex,
+          quote: inspiration.quote,
+          localDate: current.asOfLocalDate,
+        });
+        if (!mountedRef.current) {
+          return;
+        }
+        const toast = buildFavoriteToast({ kind: outcome.kind, quote: inspiration.quote });
+        showPillToast(toast);
+        if (outcome.kind === 'unavailable') {
+          return;
+        }
+        await refresh();
+        onChangedRef.current?.();
+      } catch {
+        if (mountedRef.current) {
+          showPillToast({ message: ERROR_WRITE, kind: 'poke' });
+        }
+      }
+    });
+  }, [refresh, resolveDriver, runBusy, snapshot]);
+
+  /** 写感悟并收藏：空串提前拦截并提示。 */
+  const saveNote = useCallback(
+    async (note: string): Promise<boolean> => {
+      const current = snapshot;
+      const inspiration = current?.inspiration ?? null;
+      if (current === null || inspiration === null) {
+        return false;
+      }
+      if (note.trim().length === 0) {
+        showPillToast(buildNoteToast({ saved: false, quote: inspiration.quote }));
+        return false;
+      }
+      let saved = false;
+      await runBusy(async () => {
+        const driver = await resolveDriver();
+        if (!mountedRef.current || driver === null) {
+          return;
+        }
+        try {
+          const outcome = await saveTodayInspirationNote(driver, {
+            bookId: inspiration.bookId,
+            chapterIndex: inspiration.chapterIndex,
+            paragraphIndex: inspiration.paragraphIndex,
+            quote: inspiration.quote,
+            note,
+            localDate: current.asOfLocalDate,
+          });
+          if (!mountedRef.current) {
+            return;
+          }
+          if (outcome.kind !== 'saved') {
+            showPillToast({ message: '这条灵感暂无原文落点，感悟还存不进金句本', kind: 'poke' });
+            return;
+          }
+          saved = true;
+          showPillToast(buildNoteToast({ saved: true, quote: inspiration.quote }));
+          await refresh();
+          onChangedRef.current?.();
+        } catch {
+          if (mountedRef.current) {
+            showPillToast({ message: ERROR_WRITE, kind: 'poke' });
+          }
+        }
+      });
+      return saved;
+    },
+    [refresh, resolveDriver, runBusy, snapshot],
+  );
+
+  /** 落一条「书见于行」：成功后重取今日快照并通知宿主。 */
+  const writeCheckin = useCallback(
+    async (note: string): Promise<boolean> => {
+      let saved = false;
+      await runBusy(async () => {
+        const driver = await resolveDriver();
+        if (!mountedRef.current || driver === null) {
+          return;
+        }
+        try {
+          await writeBookActionCheckin(driver, note, { localDate: localDateOf() });
+          if (!mountedRef.current) {
+            return;
+          }
+          saved = true;
+          showPillToast({
+            message: note.trim().length > 0 ? '已记进书见于行' : '今天也算落下了一笔',
+            kind: 'checkin',
+          });
+          await refresh();
+          onChangedRef.current?.();
+        } catch {
+          if (mountedRef.current) {
+            showPillToast({ message: '打卡没存上，稍后再试一次', kind: 'poke' });
+          }
+        }
+      });
+      return saved;
+    },
+    [refresh, resolveDriver, runBusy],
+  );
+
+  return {
+    status,
+    snapshot,
+    errorMessage,
+    busy,
+    refresh,
+    rotateInspiration,
+    toggleFavorite,
+    saveNote,
+    writeCheckin,
+  };
+}

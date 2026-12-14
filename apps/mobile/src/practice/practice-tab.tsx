@@ -11,7 +11,7 @@
  * 宿主无需新增 props。VAN-246 的 `onOpenSettings` 是可选宿主能力：未传时
  * 对练「去设置」入口只弹温和胶囊提示，绝不导航。
  */
-import { useCallback } from 'react';
+import { forwardRef, useCallback, useImperativeHandle } from 'react';
 
 import { usePractice, type PracticeController } from './use-practice';
 import {
@@ -37,32 +37,50 @@ export interface PracticeTabProps {
   readonly onOpenSettings?: () => void;
 }
 
-/** 训练页接线层：控制器 + 主视图。 */
-export function PracticeTab({
-  onBack,
-  onOpenLibrary,
-  onOpenEvidence,
-  onDataChanged,
-  launchRequest,
-  onOpenSettings,
-}: PracticeTabProps): React.JSX.Element {
-  const handleAttemptSaved = useCallback(() => {
-    onDataChanged();
-  }, [onDataChanged]);
-
-  const controller: PracticeController = usePractice({
-    onAttemptSaved: handleAttemptSaved,
-    initialScopeBookId: launchRequest?.bookId ?? null,
-  });
-
-  return (
-    <PracticeScreen
-      controller={controller}
-      onBack={onBack}
-      onOpenLibrary={onOpenLibrary}
-      onOpenEvidence={onOpenEvidence}
-      request={launchRequest}
-      onOpenSettings={onOpenSettings}
-    />
-  );
+/** 训练页命令式句柄（`forwardRef` 暴露给宿主）。 */
+export interface PracticeTabHandle {
+  /** 设置页返回后调用：重读 AI Key 并刷新训练场 key 状态。 */
+  readonly refreshAiKeyState: () => Promise<boolean | null>;
 }
+
+/** 训练页接线层：控制器 + 主视图。 */
+export const PracticeTab = forwardRef<PracticeTabHandle, PracticeTabProps>(
+  function PracticeTab({
+    onBack,
+    onOpenLibrary,
+    onOpenEvidence,
+    onDataChanged,
+    launchRequest,
+    onOpenSettings,
+  }, ref): React.JSX.Element {
+    const handleAttemptSaved = useCallback(() => {
+      onDataChanged();
+    }, [onDataChanged]);
+
+    const controller: PracticeController = usePractice({
+      onAttemptSaved: handleAttemptSaved,
+      initialScopeBookId: launchRequest?.bookId ?? null,
+    });
+
+    useImperativeHandle(
+      ref,
+      () => ({
+        refreshAiKeyState: controller.refreshAiKeyState,
+      }),
+      [controller.refreshAiKeyState],
+    );
+
+    return (
+      <PracticeScreen
+        controller={controller}
+        onBack={onBack}
+        onOpenLibrary={onOpenLibrary}
+        onOpenEvidence={onOpenEvidence}
+        request={launchRequest}
+        onOpenSettings={onOpenSettings}
+      />
+    );
+  },
+);
+
+PracticeTab.displayName = 'PracticeTab';
