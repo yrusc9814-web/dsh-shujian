@@ -7,9 +7,12 @@
  * - 卡片列表：每张 `WashWell` 内是眉题 / 衬线金句原文 / 我的感悟 / AI 伴读，
  *   底部两枚**并列**的独立胶囊（跳原文查阅、取消收藏），卡片本身不可点，
  *   杜绝 Pressable 嵌套；
- * - 取消收藏：`softDeleteHighlight` 单事务软删，成功后从本地 state 移除并通知宿主
- *   刷新今日页计数；失败只弹温和胶囊，不抛异常；`deleted === false`（重复删除）
+ * - 取消收藏：`setHighlightFavorite(isFavorite: false)` 只翻收藏位（**绝不软删
+ *   划线**，用户批注与 AI 伴读 100% 保留），成功后从本地 state 移除并通知宿主
+ *   刷新今日页计数；失败只弹温和胶囊，不抛异常；`updated === false`（幂等无变化）
  *   同样视为成功，保证幂等；
+ * - 章节改写后转入历史汇总的收藏金句（`anchored === false`）禁用「跳原文查阅」，
+ *   并显示温和标记「原文已更新 · 历史收藏」，绝不跳到错位的新正文；
  * - 空 / 加载 / 读取失败三态各有独立文案，失败可原地重试。
  *
  * 视觉红线：零阴影 / 零渐变 / 零模糊；圆角只用 `radii.well` 且不跨态增删
@@ -34,13 +37,14 @@ import {
 import { colors, SansText, SerifText } from '../theme';
 import { localDateOf } from '../db/checkin-store';
 import { getMobileDatabase, initMobileLocalDatabase } from '../db/init';
-import { listBookFavoriteHighlights, softDeleteHighlight } from '../db/highlight-store';
+import { listBookFavoriteHighlights, setHighlightFavorite } from '../db/highlight-store';
 import type { FavoriteHighlightRecord } from '../db/highlight-store';
 import type { SqliteDriver } from '../db/driver';
 import {
   buildFavoriteBookFilters,
   canOpenFavoriteSource,
   favoriteCountLabel,
+  favoriteDetachedLabel,
   favoriteEmptyCopy,
   favoriteQuoteEyebrow,
   filterFavoriteQuotes,
@@ -137,6 +141,11 @@ function FavoriteQuoteCard({
           }}
         />
       </View>
+      {item.anchored ? null : (
+        <SansText variant="meta" style={styles.detachedTag}>
+          {favoriteDetachedLabel()}
+        </SansText>
+      )}
     </WashWell>
   );
 }
@@ -155,7 +164,7 @@ export function FavoriteQuotesOverlay({
 
   const mountedRef = useRef(true);
   const loadTokenRef = useRef(0);
-  /** 删除权锁（按 id）：同一张卡连点只发一笔软删事务，`deleted === false` 也视为成功。 */
+  /** 取消收藏权锁（按 id）：同一张卡连点只发一笔状态切换，`updated === false` 也视为成功。 */
   const deleteInFlightRef = useRef<Set<string>>(new Set());
   const favoritesChangedRef = useRef(onFavoritesChanged);
 
@@ -241,8 +250,12 @@ export function FavoriteQuotesOverlay({
         if (driver === null) {
           throw new Error('local database unavailable');
         }
-        // 乐观更新：等待事务结果再改本地 state；`deleted === false`（重复删除）也视为成功。
-        await softDeleteHighlight(driver, { highlightId: item.id, localDate: localDateOf() });
+        // 乐观更新：等待事务结果再改本地 state；`updated === false`（幂等无变化）也视为成功。
+        await setHighlightFavorite(driver, {
+          highlightId: item.id,
+          isFavorite: false,
+          localDate: localDateOf(),
+        });
         if (!mountedRef.current) {
           return;
         }
@@ -401,6 +414,10 @@ const styles = StyleSheet.create({
     marginTop: 12,
     flexDirection: 'row',
     columnGap: 10,
+  },
+  detachedTag: {
+    marginTop: 8,
+    color: colors.ink3,
   },
   centeredContent: {
     flexGrow: 1,

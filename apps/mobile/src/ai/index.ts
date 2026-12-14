@@ -16,11 +16,17 @@ export {
   AI_META_KEYS,
   DEFAULT_AI_PROVIDER,
   readAiSettings,
+  readPublicAiSettings,
   resolveEffectiveBaseUrl,
   resolveEffectiveModel,
   saveAiSettings,
 } from './ai-config-store';
-export type { AiSettings, AiSettingsPatch, SecretKeyValueStore } from './ai-config-store';
+export type {
+  AiSettings,
+  AiSettingsPatch,
+  PublicAiSettings,
+  SecretKeyValueStore,
+} from './ai-config-store';
 
 export { assertSecureStoreKey } from './ai-config-store';
 

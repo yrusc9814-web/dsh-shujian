@@ -150,7 +150,27 @@ export const highlightUpsertPayloadSchema = z.strictObject({
   chapterIndex: nonNegativeInt,
   paragraphIndex: nonNegativeInt,
   quote: nonEmptyString,
+  /** 书院动态摘要文本（向后兼容，老客户端不带也合法）。 */
   note: nonEmptyString.optional(),
+  /**
+   * 收藏 / 取消收藏状态（可选）：true = 已收藏，false = 已取消收藏。
+   * 老客户端不带该字段（undefined）表示「未表达」，不改变现有状态。
+   */
+  isFavorite: z.boolean().optional(),
+  /**
+   * 用户感悟笔记（三态）：
+   * - string = 用户感悟正文（trim 后非空）；
+   * - null   = 用户槽位已清空 / 为空；
+   * - 缺省   = 老客户端未携带，不改变现有状态。
+   */
+  userNote: z.string().trim().min(1).nullable().optional(),
+  /**
+   * AI 伴读笔记（三态）：
+   * - string = AI 伴读笔记正文（trim 后非空）；
+   * - null   = AI 槽位已清空 / 为空；
+   * - 缺省   = 老客户端未携带，不改变现有状态。
+   */
+  aiCompanionNote: z.string().trim().min(1).nullable().optional(),
   /** 题包版本对齐全量（可选）：老客户端不带也合法。 */
   packId: nonEmptyString.optional(),
   packVersion: positiveInt.optional(),

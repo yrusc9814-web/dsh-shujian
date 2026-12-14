@@ -249,6 +249,11 @@ describe('contentHash 一律现算', () => {
         prompt: single?.prompt ?? '',
         options: single?.type === 'single_choice' ? single.options : undefined,
         referenceAnswer: single?.referenceAnswer ?? '',
+        // parseAndNormalizeBookPack 现在全量携带判分字段，这里对齐同一口径。
+        type: single?.type,
+        correctOptionIndex: single?.type === 'single_choice' ? single.correctOptionIndex : undefined,
+        correctAnswer: single?.type === 'true_false' ? single.correctAnswer : undefined,
+        rubric: single?.type === 'subjective' ? single.rubric : undefined,
       }),
     );
 
@@ -291,6 +296,81 @@ describe('contentHash 一律现算', () => {
     const { warnings } = parseAndNormalizeBookPack(raw);
 
     expect(warnings).toEqual([]);
+  });
+
+  it('仅有判分字段变化（外部哈希仍为旧三元哈希）时触发 warning', () => {
+    // 先用老口径（不带判分字段）算出三元哈希，模拟「旧版本书包外部哈希」。
+    const base = minimalPackRaw();
+    const legacyHash = computeQuestionHash({
+      prompt: '题干',
+      options: ['甲', '乙'],
+      referenceAnswer: '甲',
+    });
+    (base['questions'] as Record<string, unknown>[])[0]!['contentHash'] = legacyHash;
+
+    // 书包本身未变，但现算哈希现在携带判分字段（type + correctOptionIndex），
+    // 与旧三元哈希不一致 → 告警（不阻断）。
+    const firstPass = parseAndNormalizeBookPack(base);
+    expect(firstPass.warnings).toHaveLength(1);
+    expect(firstPass.warnings[0]?.kind).toBe('question');
+    expect(firstPass.warnings[0]?.id).toBe('q-1');
+    expect(firstPass.warnings[0]?.providedHash).toBe(legacyHash);
+
+    // 用现算哈希写回后再次解析 → 不再告警（判分字段未变时哈希稳定）。
+    const raw = minimalPackRaw();
+    (raw['questions'] as Record<string, unknown>[])[0]!['contentHash'] =
+      firstPass.pack.questions[0]?.contentHash;
+    const secondPass = parseAndNormalizeBookPack(raw);
+    expect(secondPass.warnings).toEqual([]);
+    expect(secondPass.pack.questions[0]?.contentHash).toBe(
+      firstPass.pack.questions[0]?.contentHash,
+    );
+  });
+
+  it('判断题 correctAnswer / 主观题 rubric 变化时 contentHash 必然变化', () => {
+    // 判断题：仅翻转 correctAnswer，contentHash 必然变化。
+    const tfBase = {
+      ...minimalPackRaw(),
+      questions: [
+        {
+          id: 'q-1',
+          type: 'true_false',
+          prompt: '题干',
+          referenceAnswer: '正确',
+          explanation: '解析',
+          evidenceQuote: '引文',
+          correctAnswer: true,
+        },
+      ],
+    };
+    const tfTrue = parseAndNormalizeBookPack(tfBase).pack.questions[0]?.contentHash;
+    (tfBase.questions as Record<string, unknown>[])[0]!['correctAnswer'] = false;
+    const tfFalse = parseAndNormalizeBookPack(tfBase).pack.questions[0]?.contentHash;
+    expect(tfTrue).not.toBe(tfFalse);
+
+    // 主观题：仅改 rubric 一项，contentHash 必然变化。
+    const subBase = {
+      ...minimalPackRaw(),
+      questions: [
+        {
+          id: 'q-1',
+          type: 'subjective',
+          prompt: '题干',
+          referenceAnswer: '参考',
+          explanation: '解析',
+          evidenceQuote: '引文',
+          rubric: ['要点一', '要点二'],
+        },
+      ],
+    };
+    const subA = parseAndNormalizeBookPack(subBase).pack.questions[0]?.contentHash;
+    (subBase.questions as Record<string, unknown>[])[0]!['rubric'] = ['要点一', '要点三'];
+    const subB = parseAndNormalizeBookPack(subBase).pack.questions[0]?.contentHash;
+    expect(subA).not.toBe(subB);
+    // rubric 顺序颠倒同样必然变化。
+    (subBase.questions as Record<string, unknown>[])[0]!['rubric'] = ['要点二', '要点一'];
+    const subSwapped = parseAndNormalizeBookPack(subBase).pack.questions[0]?.contentHash;
+    expect(subA).not.toBe(subSwapped);
   });
 });
 
@@ -390,6 +470,118 @@ describe('题目哈希', () => {
     const b = computeQuestionHash({ prompt: 'p', options: ['甲乙'], referenceAnswer: '丙' });
 
     expect(a).not.toBe(b);
+  });
+
+  // ---- 判分字段（向后兼容扩展）----
+
+  /**
+   * 向后兼容锚点：该哈希在扩展前由旧实现（仅三元载荷）实测得出并写死，
+   * 用于确保「老调用只传 prompt/options/referenceAnswer」时哈希逐字节不变。
+   */
+  const LEGACY_TRIPLE_HASH = '16b3bf71bcb84da9b1b0dfd15ffe919aafd6711a6624bf06cacf2ba1874f331e';
+
+  it('老调用（仅三元载荷）哈希与改动前逐字节一致（固定真实值锚点）', () => {
+    expect(computeQuestionHash(base)).toBe(LEGACY_TRIPLE_HASH);
+    // options 缺省的老调用同样不漂移（判分字段判定不受影响）。
+    expect(
+      computeQuestionHash({ prompt: '雪意味着什么？', referenceAnswer: '遗忘' }),
+    ).toBe(
+      computeQuestionHash({ prompt: '雪意味着什么？', options: [], referenceAnswer: '遗忘' }),
+    );
+    // 显式传空判分字段集（全部 undefined）也不漂移。
+    expect(
+      computeQuestionHash({
+        ...base,
+        type: undefined,
+        correctOptionIndex: undefined,
+        correctAnswer: undefined,
+        rubric: undefined,
+      }),
+    ).toBe(LEGACY_TRIPLE_HASH);
+  });
+
+  it('仅改判断题 correctAnswer（true / false）哈希必然变化', () => {
+    const trueHash = computeQuestionHash({ ...base, type: 'true_false', correctAnswer: true });
+    const falseHash = computeQuestionHash({ ...base, type: 'true_false', correctAnswer: false });
+
+    expect(trueHash).not.toBe(falseHash);
+    expect(trueHash).not.toBe(LEGACY_TRIPLE_HASH);
+    // 真值未变时哈希稳定。
+    expect(computeQuestionHash({ ...base, type: 'true_false', correctAnswer: true })).toBe(trueHash);
+  });
+
+  it('仅改单选 correctOptionIndex 哈希必然变化', () => {
+    const index0 = computeQuestionHash({
+      ...base,
+      type: 'single_choice',
+      correctOptionIndex: 0,
+    });
+    const index1 = computeQuestionHash({
+      ...base,
+      type: 'single_choice',
+      correctOptionIndex: 1,
+    });
+
+    expect(index0).not.toBe(index1);
+    expect(index0).not.toBe(LEGACY_TRIPLE_HASH);
+    // 未变时哈希稳定。
+    expect(
+      computeQuestionHash({ ...base, type: 'single_choice', correctOptionIndex: 0 }),
+    ).toBe(index0);
+  });
+
+  it('仅改主观题 rubric（含顺序变化）哈希必然变化；未变时稳定', () => {
+    const rubricA = computeQuestionHash({
+      ...base,
+      type: 'subjective',
+      rubric: ['要点一', '要点二'],
+    });
+    const rubricB = computeQuestionHash({
+      ...base,
+      type: 'subjective',
+      rubric: ['要点一', '要点三'],
+    });
+    // rubric 顺序敏感：颠倒顺序哈希必然变化。
+    const rubricSwapped = computeQuestionHash({
+      ...base,
+      type: 'subjective',
+      rubric: ['要点二', '要点一'],
+    });
+
+    expect(rubricA).not.toBe(rubricB);
+    expect(rubricA).not.toBe(rubricSwapped);
+    expect(rubricA).not.toBe(LEGACY_TRIPLE_HASH);
+    // rubric 归一化：空白 / NFKC 差异不改变哈希。
+    expect(
+      computeQuestionHash({
+        ...base,
+        type: 'subjective',
+        rubric: ['  要点一\u3000', '要点二  '],
+      }),
+    ).toBe(rubricA);
+    // 未变时哈希稳定。
+    expect(
+      computeQuestionHash({ ...base, type: 'subjective', rubric: ['要点一', '要点二'] }),
+    ).toBe(rubricA);
+  });
+
+  it('判分字段与三元载荷的边界不可混淆（独立字段进入载荷）', () => {
+    // referenceAnswer 恰好等于 JSON 化的判分段，也不可能与三元哈希撞车。
+    const withType = computeQuestionHash({ ...base, type: 'true_false', correctAnswer: true });
+    const tripleLookalike = computeQuestionHash({
+      ...base,
+      referenceAnswer: JSON.stringify([
+        [normalizeTextForHash(base.prompt), base.options.map((o) => normalizeTextForHash(o)), normalizeTextForHash(base.referenceAnswer)],
+        [['type', 'true_false'], ['correctAnswer', true]],
+      ]),
+    });
+
+    expect(withType).not.toBe(tripleLookalike);
+    // 判分字段组合不同则哈希不同。
+    expect(withType).not.toBe(
+      computeQuestionHash({ ...base, type: 'true_false', correctAnswer: false }),
+    );
+    expect(withType).not.toBe(computeQuestionHash({ ...base, type: 'subjective' }));
   });
 });
 

@@ -130,17 +130,32 @@ export function favoriteCountLabel(count: number): string {
 }
 
 /**
- * 章节落点是否可跳原文：`chapterIndex` / `paragraphIndex` 必须为非负整数。
+ * 章节落点是否可跳原文：必须同时满足「划线仍锚定在活跃正文」与
+ * `chapterIndex` / `paragraphIndex` 为合法的非负整数。
+ *
+ * `anchored` 由 `db/highlight-store` 结合当前活跃章节哈希 / 段落数与书包版本
+ * 实算：章节改写后转入历史汇总的收藏金句一律 `anchored === false`，
+ * 此时禁用精确跳段，绝不跳到错位的新正文。
  *
  * 段落是否真的存在越界交给阅读器兜底（书版本可能已变化）。
  */
 export function canOpenFavoriteSource(
-  item: Pick<FavoriteHighlightRecord, 'chapterIndex' | 'paragraphIndex'>,
+  item: Pick<FavoriteHighlightRecord, 'chapterIndex' | 'paragraphIndex' | 'anchored'>,
 ): boolean {
   return (
+    item.anchored === true &&
     Number.isInteger(item.chapterIndex) &&
     item.chapterIndex >= 0 &&
     Number.isInteger(item.paragraphIndex) &&
     item.paragraphIndex >= 0
   );
+}
+
+/**
+ * 无法跳原文时的温和标记文案（章节改写 / 归档 / 版本不兼容的历史收藏）。
+ *
+ * 只在 `anchored === false` 时展示，绝不使用报错口吻。
+ */
+export function favoriteDetachedLabel(): string {
+  return '原文已更新 · 历史收藏';
 }

@@ -7,13 +7,14 @@
  * 3. 元数据脏值回落默认值；
  * 4. 安全存储读取失败降级为「未配置」而不抛错。
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   AI_API_KEY_SECRET,
   AI_META_KEYS,
   assertSecureStoreKey,
   readAiSettings,
+  readPublicAiSettings,
   resolveEffectiveBaseUrl,
   resolveEffectiveModel,
   saveAiSettings,
@@ -64,18 +65,26 @@ describe('saveAiSettings / readAiSettings：两段式存储', () => {
         model: 'gemini-2.5-flash',
         apiKey: SAMPLE_SECRET,
       });
+      // 返回值脱敏：不含 apiKey（连 undefined 键都不存在）。
+      expect(Object.keys(saved)).toEqual(['provider', 'baseUrl', 'model', 'hasApiKey']);
+      expect('apiKey' in saved).toBe(false);
       expect(saved).toEqual({
+        provider: 'gemini',
+        baseUrl: '',
+        model: 'gemini-2.5-flash',
+        hasApiKey: true,
+      });
+      expect(secretStore.map.get(AI_API_KEY_SECRET)).toBe(SAMPLE_SECRET);
+
+      // 读回：内部运行器用的 readAiSettings 仍能拿到明文，配置与密钥都完整。
+      const reread = await readAiSettings(driver, secretStore);
+      expect(reread).toEqual({
         provider: 'gemini',
         baseUrl: '',
         model: 'gemini-2.5-flash',
         apiKey: SAMPLE_SECRET,
         hasApiKey: true,
       });
-      expect(secretStore.map.get(AI_API_KEY_SECRET)).toBe(SAMPLE_SECRET);
-
-      // 读回：配置与密钥都完整。
-      const reread = await readAiSettings(driver, secretStore);
-      expect(reread).toEqual(saved);
 
       // 直接查 SQLite 全表：任何一行序列化结果都不得包含明文密钥。
       const rows = await driver.getAll<{ key: string; value: string }>(
@@ -124,7 +133,7 @@ describe('saveAiSettings / readAiSettings：两段式存储', () => {
 
       const cleared = await saveAiSettings(driver, secretStore, { apiKey: '   ' });
       expect(cleared.hasApiKey).toBe(false);
-      expect(cleared.apiKey).toBe('');
+      expect('apiKey' in cleared).toBe(false);
       expect(secretStore.map.has(AI_API_KEY_SECRET)).toBe(false);
       expect(await readAiSettings(driver, secretStore)).toMatchObject({
         hasApiKey: false,
@@ -162,7 +171,6 @@ describe('saveAiSettings / readAiSettings：两段式存储', () => {
       });
       expect(after.model).toBe('gpt-4.1-mini');
       expect(after.baseUrl).toBe('https://proxy.example.com/v1/');
-      expect(after.apiKey).toBe(SAMPLE_SECRET);
       expect(after.hasApiKey).toBe(true);
     } finally {
       await driver.close();
@@ -237,5 +245,244 @@ describe('SecureStore 键名约束', () => {
     expect(() => assertSecureStoreKey('')).toThrowError(/非法键名/u);
     // 模块内置常量本身必须是合法键名。
     expect(assertSecureStoreKey(AI_API_KEY_SECRET)).toBe(AI_API_KEY_SECRET);
+  });
+});
+
+describe('readPublicAiSettings：公开脱敏边界', () => {
+  it('返回对象键恰为 provider/baseUrl/model/hasApiKey，绝无 apiKey 键', async () => {
+    const driver = await openDriver();
+    const secretStore = createMemorySecretStore();
+    try {
+      await saveAiSettings(driver, secretStore, {
+        provider: 'gemini',
+        baseUrl: 'https://example.test/v1',
+        model: 'gemini-2.5-flash',
+        apiKey: SAMPLE_SECRET,
+      });
+      const result = await readPublicAiSettings(driver, secretStore);
+      expect(Object.keys(result)).toEqual(['provider', 'baseUrl', 'model', 'hasApiKey']);
+      expect('apiKey' in result).toBe(false);
+      expect(result).toEqual({
+        provider: 'gemini',
+        baseUrl: 'https://example.test/v1',
+        model: 'gemini-2.5-flash',
+        hasApiKey: true,
+      });
+    } finally {
+      await driver.close();
+    }
+  });
+});
+
+describe('saveAiSettings：跨存储失败保护', () => {
+  it('setSecret 抛错时 rejects，app_meta 保持旧值且旧密钥仍在', async () => {
+    const driver = await openDriver();
+    const secretStore = createMemorySecretStore();
+    try {
+      // 先保存旧配置（旧 provider + 旧密钥）。
+      await saveAiSettings(driver, secretStore, {
+        provider: 'openai_compatible',
+        model: 'gpt-4o-mini',
+        apiKey: SAMPLE_SECRET,
+      });
+
+      const failingStore: SecretKeyValueStore = {
+        async getSecret(key: string): Promise<string | null> {
+          return secretStore.map.get(key) ?? null;
+        },
+        async setSecret(): Promise<void> {
+          throw new Error('keystore write failed');
+        },
+        async deleteSecret(key: string): Promise<void> {
+          secretStore.map.delete(key);
+        },
+      };
+      await expect(
+        saveAiSettings(driver, failingStore, { provider: 'gemini', apiKey: 'sk-new-key' }),
+      ).rejects.toThrowError('keystore write failed');
+
+      // app_meta 未被改写：provider 保持旧值。
+      const rows = await driver.getAll<{ key: string; value: string }>(
+        'SELECT key, value FROM app_meta',
+      );
+      const byKey = new Map(rows.map((row) => [row.key, row.value]));
+      expect(byKey.get(AI_META_KEYS.provider)).toBe('openai_compatible');
+      expect(byKey.get(AI_META_KEYS.model)).toBe('gpt-4o-mini');
+      // 旧密钥仍在安全存储里。
+      expect(secretStore.map.get(AI_API_KEY_SECRET)).toBe(SAMPLE_SECRET);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('deleteSecret 抛错时同样不改写 app_meta', async () => {
+    const driver = await openDriver();
+    const secretStore = createMemorySecretStore();
+    try {
+      await saveAiSettings(driver, secretStore, {
+        provider: 'openai_compatible',
+        apiKey: SAMPLE_SECRET,
+      });
+
+      const failingStore: SecretKeyValueStore = {
+        async getSecret(key: string): Promise<string | null> {
+          return secretStore.map.get(key) ?? null;
+        },
+        async setSecret(key: string, value: string): Promise<void> {
+          secretStore.map.set(key, value);
+        },
+        async deleteSecret(): Promise<void> {
+          throw new Error('keystore delete failed');
+        },
+      };
+      await expect(
+        saveAiSettings(driver, failingStore, { provider: 'gemini', apiKey: '   ' }),
+      ).rejects.toThrowError('keystore delete failed');
+
+      const rows = await driver.getAll<{ key: string; value: string }>(
+        'SELECT key, value FROM app_meta',
+      );
+      const byKey = new Map(rows.map((row) => [row.key, row.value]));
+      expect(byKey.get(AI_META_KEYS.provider)).toBe('openai_compatible');
+      expect(secretStore.map.get(AI_API_KEY_SECRET)).toBe(SAMPLE_SECRET);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('app_meta 事务失败 → 旧密钥被回滚，错误原样抛出', async () => {
+    const driver = await openDriver();
+    const secretStore = createMemorySecretStore();
+    const txError = new Error('app_meta write failed');
+    try {
+      // 旧配置：旧密钥 sk-old。
+      await saveAiSettings(driver, secretStore, {
+        provider: 'openai_compatible',
+        apiKey: 'sk-old-secret',
+      });
+
+      const txSpy = vi
+        .spyOn(driver, 'withTransaction')
+        .mockRejectedValueOnce(txError);
+
+      await expect(
+        saveAiSettings(driver, secretStore, {
+          provider: 'gemini',
+          apiKey: 'sk-new-secret',
+        }),
+      ).rejects.toThrowError('app_meta write failed');
+      expect(txSpy).toHaveBeenCalledTimes(1);
+
+      // 新密钥已写入安全存储，随后被回滚为旧密钥。
+      expect(secretStore.map.get(AI_API_KEY_SECRET)).toBe('sk-old-secret');
+      // app_meta 仍是旧值。
+      const rows = await driver.getAll<{ key: string; value: string }>(
+        'SELECT key, value FROM app_meta',
+      );
+      const byKey = new Map(rows.map((row) => [row.key, row.value]));
+      expect(byKey.get(AI_META_KEYS.provider)).toBe('openai_compatible');
+    } finally {
+      vi.restoreAllMocks();
+      await driver.close();
+    }
+  });
+
+  it('app_meta 事务失败且此前无旧密钥 → 回滚为删除密钥', async () => {
+    const driver = await openDriver();
+    const secretStore = createMemorySecretStore();
+    try {
+      vi.spyOn(driver, 'withTransaction').mockRejectedValueOnce(
+        new Error('app_meta write failed'),
+      );
+      // 带 meta 字段才会真正走 app_meta 事务分支。
+      await expect(
+        saveAiSettings(driver, secretStore, {
+          model: 'gpt-4o',
+          apiKey: 'sk-brand-new',
+        }),
+      ).rejects.toThrowError('app_meta write failed');
+      expect(secretStore.map.size).toBe(0);
+    } finally {
+      vi.restoreAllMocks();
+      await driver.close();
+    }
+  });
+
+  it('只改元数据（apiKey 缺席）时不触碰安全存储（set/delete 各 0 次调用）', async () => {
+    const driver = await openDriver();
+    const secretStore = createMemorySecretStore();
+    try {
+      await saveAiSettings(driver, secretStore, { apiKey: SAMPLE_SECRET });
+      const setSpy = vi.spyOn(secretStore, 'setSecret');
+      const deleteSpy = vi.spyOn(secretStore, 'deleteSecret');
+
+      await saveAiSettings(driver, secretStore, { model: 'gpt-4.1-mini' });
+      expect(setSpy).toHaveBeenCalledTimes(0);
+      expect(deleteSpy).toHaveBeenCalledTimes(0);
+      // 密钥不受影响。
+      expect(secretStore.map.get(AI_API_KEY_SECRET)).toBe(SAMPLE_SECRET);
+    } finally {
+      vi.restoreAllMocks();
+      await driver.close();
+    }
+  });
+
+  it('保存前 getSecret 失败不影响保存本身（回滚基线降级为 null）', async () => {
+    const driver = await openDriver();
+    const secretStore = createMemorySecretStore();
+    try {
+      const brokenGetStore: SecretKeyValueStore = {
+        async getSecret(): Promise<string | null> {
+          throw new Error('keystore read failed');
+        },
+        async setSecret(key: string, value: string): Promise<void> {
+          secretStore.map.set(key, value);
+        },
+        async deleteSecret(key: string): Promise<void> {
+          secretStore.map.delete(key);
+        },
+      };
+      // 保存本身不抛错（getSecret 失败只影响回滚基线，降级为 null）。
+      const result = await saveAiSettings(driver, brokenGetStore, {
+        model: 'gpt-4o',
+        apiKey: SAMPLE_SECRET,
+      });
+      // 返回值由同一个坏 store 读取，密钥读取降级为「未配置」属预期行为。
+      expect(result.hasApiKey).toBe(false);
+      // 明文确实写进了安全存储：换好 store 读回验证。
+      const reread = await readAiSettings(driver, secretStore);
+      expect(reread.apiKey).toBe(SAMPLE_SECRET);
+      expect(reread.hasApiKey).toBe(true);
+      expect(reread.model).toBe('gpt-4o');
+      expect(secretStore.map.get(AI_API_KEY_SECRET)).toBe(SAMPLE_SECRET);
+    } finally {
+      await driver.close();
+    }
+  });
+});
+
+describe('resolveEffective*：入参放宽', () => {
+  it('PublicAiSettings 可直接传入 resolveEffectiveModel / resolveEffectiveBaseUrl', async () => {
+    const driver = await openDriver();
+    const secretStore = createMemorySecretStore();
+    try {
+      await saveAiSettings(driver, secretStore, {
+        provider: 'gemini',
+        model: 'gemini-2.5-flash',
+        apiKey: SAMPLE_SECRET,
+      });
+      const publicSettings = await readPublicAiSettings(driver, secretStore);
+      expect(resolveEffectiveModel(publicSettings)).toBe('gemini-2.5-flash');
+      expect(resolveEffectiveBaseUrl(publicSettings)).toBe('https://generativelanguage.googleapis.com/v1beta');
+
+      // 空值回落到厂商默认。
+      const fallback = await readPublicAiSettings(driver, createMemorySecretStore());
+      expect(resolveEffectiveModel(fallback)).toBe('gemini-2.5-flash');
+      expect(resolveEffectiveBaseUrl(fallback)).toBe(
+        'https://generativelanguage.googleapis.com/v1beta',
+      );
+    } finally {
+      await driver.close();
+    }
   });
 });

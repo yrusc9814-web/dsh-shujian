@@ -21,7 +21,7 @@ import type { RoleplayMessage } from '@glint/core';
 import {
   expoSecureSecretStore,
   gradeReaderSubjectiveAnswer,
-  readAiSettings,
+  readPublicAiSettings,
   runReaderRoleplayTurn,
 } from '../ai';
 import type {
@@ -507,7 +507,7 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
         setHasAiKey(false);
         return false;
       }
-      const settings = await readAiSettings(driver, secretStoreRef.current);
+      const settings = await readPublicAiSettings(driver, secretStoreRef.current);
       if (mountedRef.current) {
         setHasAiKey(settings.hasApiKey);
       }

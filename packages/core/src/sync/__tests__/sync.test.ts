@@ -343,6 +343,136 @@ describe('同步事件 schema：非法样例', () => {
     expect(full.sharedToClub).toBe(true);
   });
 
+  it('highlight_upsert：isFavorite true / false 合法，非布尔拒绝', () => {
+    const favorite = highlightUpsertPayloadSchema.parse({
+      ...VALID_PAYLOADS.highlight_upsert,
+      isFavorite: true,
+    });
+    expect(favorite.isFavorite).toBe(true);
+
+    const unfavorited = highlightUpsertPayloadSchema.parse({
+      ...VALID_PAYLOADS.highlight_upsert,
+      isFavorite: false,
+    });
+    expect(unfavorited.isFavorite).toBe(false);
+
+    // 老载荷不带 isFavorite → undefined。
+    const legacy = highlightUpsertPayloadSchema.parse(VALID_PAYLOADS.highlight_upsert);
+    expect(legacy.isFavorite).toBeUndefined();
+
+    // 非布尔一律拒绝。
+    expectPayloadReject('highlight_upsert', (p) => {
+      p.isFavorite = 'yes';
+    });
+    expectPayloadReject('highlight_upsert', (p) => {
+      p.isFavorite = 1;
+    });
+    expectPayloadReject('highlight_upsert', (p) => {
+      p.isFavorite = null;
+    });
+  });
+
+  it('highlight_upsert：userNote 三态（string / null / 缺省），空串与空白拒绝，数字拒绝', () => {
+    const withNote = highlightUpsertPayloadSchema.parse({
+      ...VALID_PAYLOADS.highlight_upsert,
+      userNote: 'abc',
+    });
+    expect(withNote.userNote).toBe('abc');
+
+    const cleared = highlightUpsertPayloadSchema.parse({
+      ...VALID_PAYLOADS.highlight_upsert,
+      userNote: null,
+    });
+    expect(cleared.userNote).toBeNull();
+
+    // 老载荷缺省 → undefined（未表达）。
+    const legacy = highlightUpsertPayloadSchema.parse(VALID_PAYLOADS.highlight_upsert);
+    expect(legacy.userNote).toBeUndefined();
+
+    // trim 后非空才合法（首尾空白会被 trim 掉）。
+    expect(highlightUpsertPayloadSchema.parse({ ...VALID_PAYLOADS.highlight_upsert, userNote: '  感悟  ' }).userNote).toBe('感悟');
+
+    // 空串 / 纯空白 / 数字 / 布尔一律拒绝。
+    expectPayloadReject('highlight_upsert', (p) => {
+      p.userNote = '';
+    });
+    expectPayloadReject('highlight_upsert', (p) => {
+      p.userNote = '   ';
+    });
+    expectPayloadReject('highlight_upsert', (p) => {
+      p.userNote = 42;
+    });
+    expectPayloadReject('highlight_upsert', (p) => {
+      p.userNote = true;
+    });
+  });
+
+  it('highlight_upsert：aiCompanionNote 三态（string / null / 缺省），空串与空白拒绝，数字拒绝', () => {
+    const withNote = highlightUpsertPayloadSchema.parse({
+      ...VALID_PAYLOADS.highlight_upsert,
+      aiCompanionNote: 'AI 伴读笔记正文',
+    });
+    expect(withNote.aiCompanionNote).toBe('AI 伴读笔记正文');
+
+    const cleared = highlightUpsertPayloadSchema.parse({
+      ...VALID_PAYLOADS.highlight_upsert,
+      aiCompanionNote: null,
+    });
+    expect(cleared.aiCompanionNote).toBeNull();
+
+    // 老载荷缺省 → undefined（未表达）。
+    const legacy = highlightUpsertPayloadSchema.parse(VALID_PAYLOADS.highlight_upsert);
+    expect(legacy.aiCompanionNote).toBeUndefined();
+
+    expectPayloadReject('highlight_upsert', (p) => {
+      p.aiCompanionNote = '';
+    });
+    expectPayloadReject('highlight_upsert', (p) => {
+      p.aiCompanionNote = '   ';
+    });
+    expectPayloadReject('highlight_upsert', (p) => {
+      p.aiCompanionNote = 7;
+    });
+    expectPayloadReject('highlight_upsert', (p) => {
+      p.aiCompanionNote = false;
+    });
+  });
+
+  it('highlight_upsert：三个新字段与原有 note 并存也能解析；老载荷不含新键', () => {
+    const all = highlightUpsertPayloadSchema.parse({
+      ...VALID_PAYLOADS.highlight_upsert,
+      note: '书院动态摘要',
+      isFavorite: true,
+      userNote: '我的感悟',
+      aiCompanionNote: 'AI 伴读',
+    });
+    expect(all.note).toBe('书院动态摘要');
+    expect(all.isFavorite).toBe(true);
+    expect(all.userNote).toBe('我的感悟');
+    expect(all.aiCompanionNote).toBe('AI 伴读');
+
+    // 老载荷完全不带三个新字段：解析成功，且解析结果不含新键。
+    const legacy = highlightUpsertPayloadSchema.parse(VALID_PAYLOADS.highlight_upsert);
+    expect(Object.prototype.hasOwnProperty.call(legacy, 'isFavorite')).toBe(false);
+    expect(Object.prototype.hasOwnProperty.call(legacy, 'userNote')).toBe(false);
+    expect(Object.prototype.hasOwnProperty.call(legacy, 'aiCompanionNote')).toBe(false);
+    expect('isFavorite' in legacy).toBe(false);
+    expect('userNote' in legacy).toBe(false);
+    expect('aiCompanionNote' in legacy).toBe(false);
+  });
+
+  it('highlight_upsert：strictObject 仍拒绝未知字段（含新字段拼写错误）', () => {
+    expectPayloadReject('highlight_upsert', (p) => {
+      p.unknownField = 1;
+    });
+    expectPayloadReject('highlight_upsert', (p) => {
+      p.isFavourite = true; // 拼写错误的收藏字段
+    });
+    expectPayloadReject('highlight_upsert', (p) => {
+      p.userNotes = 'x'; // 拼写错误的用户笔记字段
+    });
+  });
+
   it('action_checkin：bookId / title / sharedToClub 可选，sharedToClub 默认 false', () => {
     const parsed = actionCheckinPayloadSchema.parse(VALID_PAYLOADS.action_checkin);
     expect(parsed.sharedToClub).toBe(false);

@@ -67,7 +67,7 @@ import {
   buildSurroundingContext,
   expoSecureSecretStore,
   formatCompanionNoteBody,
-  readAiSettings,
+  readPublicAiSettings,
   type AiCompanionOutcome,
 } from '../ai';
 import { AiCompanionSheet } from './AiCompanionSheet';
@@ -88,6 +88,7 @@ import {
 } from '../db/reader-store';
 import {
   listChapterHighlights,
+  setHighlightFavorite,
   softDeleteHighlight,
   upsertParagraphHighlight,
   type ChapterHighlightRecord,
@@ -526,7 +527,8 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       async (input: {
         readonly isFavorite: boolean;
         readonly sharedToClub: boolean;
-        readonly note: string | null;
+        /** `undefined` = 完全不触碰批注槽位（收藏 / 共享切换走这条）。 */
+        readonly note?: string | null;
       }): Promise<boolean> => {
         const target = paragraphTarget;
         if (target === null || highlightBusy || isPreview) {
@@ -544,7 +546,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
             chapterIndex: target.chapterIndex,
             paragraphIndex: target.paragraphIndex,
             quote: target.quote,
-            note: input.note,
+            ...(input.note === undefined ? {} : { note: input.note }),
             isFavorite: input.isFavorite,
             sharedToClub: input.sharedToClub,
             highlightId: target.highlight?.id,
@@ -566,20 +568,41 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       [highlightBusy, isPreview, onHighlightsChanged, paragraphTarget, reloadChapterNotes, session.bookId],
     );
 
-    /** 收藏金句：未划线时立即原子创建 `isFavorite = 1`，已有则切换收藏。 */
+    /** 收藏金句：未划线时立即原子创建 `isFavorite = 1`，已有则只翻收藏位。 */
     const handleToggleFavorite = useCallback(() => {
       const target = paragraphTarget;
       if (target === null) {
         return;
       }
       const nextFavorite = !(target.highlight?.isFavorite ?? false);
-      // 切换收藏 / 共享必须原样带回既有想法，避免服务层把空 note 当成「清空」。
-      const existingNote = target.highlight?.notes.find((note) => note.source === 'user')?.body;
-      void applyHighlight({
-        isFavorite: nextFavorite,
-        sharedToClub: target.highlight?.sharedToClub ?? false,
-        note: existingNote ?? null,
-      }).then((saved) => {
+      // 已有划线：只切收藏位，绝不触碰任何批注槽位（B-02 / B-03）。
+      if (target.highlight !== null) {
+        const driver = getMobileDatabase();
+        if (driver === null) {
+          showPillToast({ message: '本地书房还没准备好，稍后再试一次', kind: 'poke' });
+          return;
+        }
+        void setHighlightFavorite(driver, {
+          highlightId: target.highlight.id,
+          isFavorite: nextFavorite,
+          localDate: formatDeviceLocalDate(),
+          nowMs: Date.now(),
+        })
+          .then(async () => {
+            await reloadChapterNotes();
+            onHighlightsChanged?.();
+            showPillToast({
+              message: nextFavorite ? '已收藏这句金句' : '已取消收藏',
+              kind: nextFavorite ? 'checkin' : 'poke',
+            });
+          })
+          .catch(() => {
+            showPillToast({ message: '收藏状态没存进去，再点一次就好', kind: 'poke' });
+          });
+        return;
+      }
+      // 尚未划线：新建一条已收藏的划线。
+      void applyHighlight({ isFavorite: nextFavorite, sharedToClub: false }).then((saved) => {
         if (!saved) {
           return;
         }
@@ -588,20 +611,18 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
           kind: nextFavorite ? 'checkin' : 'poke',
         });
       });
-    }, [applyHighlight, paragraphTarget]);
+    }, [applyHighlight, onHighlightsChanged, paragraphTarget, reloadChapterNotes]);
 
-    /** 共享到亲友圈：开关直接落库；未划线时顺手建一条划线条目。 */
+    /** 共享到亲友圈：开关直接落库；未划线时顺手建一条划线条目（不改任何批注槽位）。 */
     const handleToggleShared = useCallback(() => {
       const target = paragraphTarget;
       if (target === null) {
         return;
       }
       const nextShared = !(target.highlight?.sharedToClub ?? false);
-      const existingNote = target.highlight?.notes.find((note) => note.source === 'user')?.body;
       void applyHighlight({
         isFavorite: target.highlight?.isFavorite ?? false,
         sharedToClub: nextShared,
-        note: existingNote ?? null,
       }).then((saved) => {
         if (!saved) {
           return;
@@ -718,7 +739,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
     /**
      * 打开伴读抽屉。
      *
-     * 每次打开只做一次本地 `readAiSettings`（Keystore + app_meta，无网络），
+     * 每次打开只做一次本地 `readPublicAiSettings`（Keystore + app_meta，无网络；
      * 顺手清掉上一次的问答结果，避免把旧段落的回答展示到新段落上。
      */
     const openCompanion = useCallback(
@@ -742,7 +763,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
           setCompanionHasApiKey(false);
           return;
         }
-        void readAiSettings(driver, expoSecureSecretStore)
+        void readPublicAiSettings(driver, expoSecureSecretStore)
           .then((settings) => {
             if (!mountedRef.current) {
               return;

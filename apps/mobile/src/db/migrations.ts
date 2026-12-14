@@ -310,14 +310,111 @@ const V1_STATEMENTS: readonly string[] = [
   );`,
 ];
 
-/** 本地 SQLite 迁移表（VAN-239 起，V1 为离线闭环全量 Schema）。 */
+/**
+ * V2：持久同步事件账本 + 待推送状态分离（M3.5-A）。
+ *
+ * 背景：V1 的 `sync_outbox` 兼任「待推送队列」与「积分重放账本」，
+ * 一旦 Push 后出队就会丢失历史分数与「首次答对」永久去重所需的凭据。
+ * V2 用两列把两种语义拆开：
+ * - `origin`：`local`（本机产生）/ `remote`（跨设备拉取）；
+ * - `delivery_state`：`pending`（待 Push）/ `acked`（服务端已确认）/
+ *   `pulled`（拉取入库）。
+ *
+ * 为了让老库 100% 能升级成功，在建唯一索引之前先做**确定性数据归一**
+ * （只软删 / 解绑重复标记，绝不删除任何正文或历史行）：
+ * - `highlight_notes`：同一划线 + 同一来源若历史上意外存在多条活跃批注，
+ *   保留「最后更新」的一条，其余软删（正文完整保留，仅退出双槽位）；
+ * - `daily_reading_logs`：同一奖励事件若被重复挂到多个阅读日，保留最早
+ *   绑定的一行，其余解绑（避免升级后用户再次获得 180s 奖励）。
+ *
+ * 三处一致性索引：
+ * - `idx_sync_outbox_delivery`：待推送扫描走 `(delivery_state, local_seq)`；
+ * - `idx_daily_reading_reward_event`：同一条 `daily_reading` 奖励事件
+ *   绝不重复挂到两个阅读日；
+ * - `idx_highlight_notes_active_slot`：同一划线的同一来源（user /
+ *   ai_companion）至多一条活跃批注，双槽位写入天然互不干扰。
+ *
+ * 归一实现刻意避开窗口函数：用临时表 + `NOT EXISTS` 选出「每组保留行」，
+ * 再对其它活跃行做软删——不依赖 SQLite 3.25+ 的窗口函数编译选项。
+ */
+const V2_STATEMENTS: readonly string[] = [
+  `ALTER TABLE sync_outbox ADD COLUMN origin TEXT NOT NULL DEFAULT 'local' CHECK (origin IN ('local', 'remote'));`,
+  `ALTER TABLE sync_outbox ADD COLUMN delivery_state TEXT NOT NULL DEFAULT 'pending' CHECK (delivery_state IN ('pending', 'acked', 'pulled'));`,
+  // 老库回填：已被确认过的事件直接标 acked，避免升级后重复推送历史事件。
+  `UPDATE sync_outbox SET delivery_state = 'acked'
+    WHERE client_event_id IN (SELECT client_event_id FROM sync_acked_events);`,
+  `CREATE INDEX idx_sync_outbox_delivery ON sync_outbox(delivery_state, local_seq);`,
+
+  /* ---------- 归一 1：同一划线同来源的多条活跃批注 ---------- */
+  `CREATE TEMP TABLE _v2_active_note_keep (id TEXT PRIMARY KEY NOT NULL);`,
+  `INSERT INTO _v2_active_note_keep (id)
+    SELECT n.id FROM highlight_notes n
+     WHERE n.deleted_at_ms IS NULL
+       AND NOT EXISTS (
+         SELECT 1 FROM highlight_notes m
+          WHERE m.deleted_at_ms IS NULL
+            AND m.highlight_id = n.highlight_id
+            AND m.source = n.source
+            AND (
+              m.updated_at_ms > n.updated_at_ms
+              OR (m.updated_at_ms = n.updated_at_ms AND m.created_at_ms > n.created_at_ms)
+              OR (
+                m.updated_at_ms = n.updated_at_ms
+                AND m.created_at_ms = n.created_at_ms
+                AND m.id < n.id
+              )
+            )
+       );`,
+  `UPDATE highlight_notes
+      SET deleted_at_ms = updated_at_ms
+    WHERE deleted_at_ms IS NULL
+      AND id NOT IN (SELECT id FROM _v2_active_note_keep);`,
+  `DROP TABLE _v2_active_note_keep;`,
+
+  /* ---------- 归一 2：同一奖励事件被重复挂到多个阅读日 ---------- */
+  `CREATE TEMP TABLE _v2_reward_keep (local_date TEXT PRIMARY KEY NOT NULL);`,
+  `INSERT INTO _v2_reward_keep (local_date)
+    SELECT l.local_date FROM daily_reading_logs l
+     WHERE l.reward_client_event_id IS NOT NULL
+       AND NOT EXISTS (
+         SELECT 1 FROM daily_reading_logs m
+          WHERE m.reward_client_event_id = l.reward_client_event_id
+            AND (
+              m.updated_at_ms < l.updated_at_ms
+              OR (m.updated_at_ms = l.updated_at_ms AND m.local_date < l.local_date)
+            )
+       );`,
+  `UPDATE daily_reading_logs
+      SET reward_client_event_id = NULL
+    WHERE reward_client_event_id IS NOT NULL
+      AND local_date NOT IN (SELECT local_date FROM _v2_reward_keep);`,
+  `DROP TABLE _v2_reward_keep;`,
+
+  /* ---------- 唯一索引（归一之后必定可建） ---------- */
+  `CREATE UNIQUE INDEX idx_daily_reading_reward_event
+    ON daily_reading_logs(reward_client_event_id)
+    WHERE reward_client_event_id IS NOT NULL;`,
+  `CREATE UNIQUE INDEX idx_highlight_notes_active_slot
+    ON highlight_notes(highlight_id, source)
+    WHERE deleted_at_ms IS NULL;`,
+];
+
+/** 本地 SQLite 迁移表（VAN-239 起，V1 为离线闭环全量 Schema，V2 为持久账本）。 */
 export const LOCAL_SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
   {
     version: 1,
     name: 'v1_initial_offline_schema',
     statements: V1_STATEMENTS,
   },
+  {
+    version: 2,
+    name: 'v2_persistent_sync_event_ledger',
+    statements: V2_STATEMENTS,
+  },
 ];
+
+/** 当前客户端支持的最高 schema 版本（V2）。 */
+export const LOCAL_SQLITE_SCHEMA_VERSION = 2;
 
 /**
  * `@glint/core` 迁移执行器的 SQLite 适配器。

@@ -1,18 +1,28 @@
 /**
- * 「业务落库 + `sync_outbox` 出队」单事务原子封装（VAN-239）。
+ * 「业务落库 + `sync_outbox` 出站事件」原子封装（VAN-239 / M3.5-A）。
  *
- * 核心不变量：
+ * 核心不变项：
  * - 入队同步事件与业务表写入发生在**同一个 SQLite 事务**内；
- * - `enqueueSyncEvent` 在入队当下就用 `@glint/core` 的 `syncEventSchema`
+ * - `enqueueSyncEvent` 在入队前用 `@glint/core` 的 `syncEventSchema`
  *   做严格协议校验（非法 `localDate` / 未知字段 / 错误 type 一律拒绝），
  *   并立刻 `INSERT INTO sync_outbox` 拿到自增 `local_seq`；
- * - 业务表可以直接把真实的 `local_seq` 与 `client_event_id` 写进去，
- *   保证离线事件与业务行一一对应；
- * - 任一步抛错（约束冲突 / 外键失败 / 协议校验失败 / 主动抛错）都会让
- *   整笔事务回滚：要么业务行与 outbox 同时落盘，要么两边都是 0 新增。
+ * - 业务表可以直接引用真实的 `local_seq` 与 `client_event_id` 写进去，
+ *   保证离线记录与业务行一一对应；
+ * - 任一步骤抛错（约束冲突 / 外部失败 / 协议校验失败 / 主动抛错）都会让
+ *   整笔事务回滚：要么业务行与 outbox 同时落库，要么两者都是 0 新增。
  *
- * 平台无关：只用 `globalThis.crypto?.getRandomValues` 做 UUID 随机源，
- * 缺失时退化为本地混合种子伪随机（只用于本机事件 id，不用于安全场景）。
+ * M3.5-A 新增的**持久事件账本**语义（SQLite Schema V2）：
+ * - `origin`：`local`（本机产生）/ `remote`（跨设备拉取）；
+ * - `delivery_state`：`pending`（待 Push）/ `acked`（已被服务端确认）/
+ *   `pulled`（跨设备拉取入库）；
+ * - 事件被确认后**绝不出队删除**：保留在 `sync_outbox` 里继续参与积分重放与
+ *   「首次答对」永久去重（这是 V1 的隐式假设，V2 显式建模）；
+ * - 投递计数只统计 `origin = 'local' AND delivery_state = 'pending'`；
+ * - 远端拉取的事件以 `origin = 'remote', delivery_state = 'pulled'` 幂等入库，
+ *   若同 id 已存在本机事件则只把其标记为 `acked`（绝不让远端副本覆盖本机载荷）。
+ *
+ * 平台无关：只用 `globalThis.crypto?.getRandomValues` 做 UUID 熵源，
+ * 缺失时退化为本地混合种子伪随机（仅用于本机记录 id，不用于安全场景）。
  */
 import { SYNC_SCHEMA_VERSION, syncEventSchema, type SyncEvent } from '@glint/core';
 
@@ -29,7 +39,7 @@ type PayloadDraft<P> = P extends unknown
   ? Omit<P, DefaultedPayloadKey & keyof P> & Partial<Pick<P, DefaultedPayloadKey & keyof P>>
   : never;
 
-/** 把成员的 payload 换成草稿形状（对 union 逐个分发）。 */
+/** 已成形的 payload 换成草稿态（对 union 逐个分发）。 */
 type WithPayloadDraft<E> = E extends { readonly payload: infer P }
   ? Omit<E, 'payload'> & { readonly payload: PayloadDraft<P> }
   : never;
@@ -52,13 +62,13 @@ export type SyncEventDraft = DistributiveOmit<
 
 /** 入队结果：业务表直接落库所需的真实 id 与自增序号。 */
 export interface EnqueuedSyncEvent {
-  /** 通过 `syncEventSchema.parse` 的完整协议事件（默认值已填充）。 */
+  /** 通过 `syncEventSchema.parse` 的完整协议事件（默认值已填）。 */
   readonly event: SyncEvent;
-  /** SQLite 分配的自增 `sync_outbox.local_seq`（同一事务内单调递增）。 */
+  /** SQLite 分配的 `sync_outbox.local_seq`（同一事务内单调递增）。 */
   readonly localSeq: number;
 }
 
-/** 原子写事务回调上下文。 */
+/** 原子写上下文：回调里唯一合法的 SQL 入口。 */
 export interface AtomicSyncWriteContext {
   /** 本事务唯一合法的 SQL 入口（驱动层强制）。 */
   readonly tx: SqliteTransactionExecutor;
@@ -83,8 +93,17 @@ function toSafeInteger(value: unknown, label: string): number {
   return numeric;
 }
 
+/** 判断入参是完整驱动（可用 `withTransaction` 开顶层事务）还是事务执行器。 */
+function isDriver(value: SqliteDriver | SqliteTransactionExecutor): value is SqliteDriver {
+  return 'withTransaction' in value;
+}
+
 /**
- * 在单笔事务中执行「业务写入 + outbox 入队」。
+ * 在事务中执行「业务写入 + outbox 入队」。
+ *
+ * @param driverOrTx 完整驱动 → 开启新的顶层事务（排进 FIFO 队列）；
+ *                   事务执行器 → 自动用 `withSavepoint` 包一层局部作用域，
+ *                   调用方回滚时连同本笔一起撤销。
  *
  * @example
  * await executeAtomicSyncWrite(driver, async ({ tx, enqueueSyncEvent, nowMs }) => {
@@ -100,11 +119,11 @@ function toSafeInteger(value: unknown, label: string): number {
  * });
  */
 export async function executeAtomicSyncWrite<T>(
-  driver: SqliteDriver,
+  driverOrTx: SqliteDriver | SqliteTransactionExecutor,
   work: (context: AtomicSyncWriteContext) => Promise<T>,
   options: AtomicSyncWriteOptions = {},
 ): Promise<T> {
-  return driver.withTransaction(async (tx) => {
+  const runInScope = async (tx: SqliteTransactionExecutor): Promise<T> => {
     const nowMs = options.nowMs ?? Date.now();
     const enqueue = async (draft: SyncEventDraft): Promise<EnqueuedSyncEvent> => {
       const clientEventId = draft.clientEventId?.trim() || generateUuidV4();
@@ -114,12 +133,13 @@ export async function executeAtomicSyncWrite<T>(
         schemaVersion: SYNC_SCHEMA_VERSION,
         historical: draft.historical ?? false,
       };
-      // 严格协议校验：失败即抛错 → 外层 ROLLBACK，业务行与 outbox 一起回滚。
+      // 严格协议校验：失败即抛错 → 外层回滚，业务行与 outbox 一起撤销。
       const event = syncEventSchema.parse(candidate);
       const result = await tx.run(
         `INSERT INTO sync_outbox
-           (client_event_id, event_type, schema_version, local_date, historical, payload_json, created_at_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+           (client_event_id, event_type, schema_version, local_date, historical,
+            payload_json, created_at_ms, origin, delivery_state)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'local', 'pending')`,
         [
           event.clientEventId,
           event.type,
@@ -138,7 +158,247 @@ export async function executeAtomicSyncWrite<T>(
     };
 
     return work({ tx, enqueueSyncEvent: enqueue, nowMs });
+  };
+
+  if (isDriver(driverOrTx)) {
+    return driverOrTx.withTransaction(runInScope);
+  }
+  return driverOrTx.withSavepoint(runInScope);
+}
+
+/* ------------------------------------------------------------------ */
+/* 持久事件账本原语（Schema V2）                                        */
+/* ------------------------------------------------------------------ */
+
+/** 待 Push 的本地事件（账本视图）。 */
+export interface PendingSyncOutboxEvent {
+  readonly localSeq: number;
+  readonly clientEventId: string;
+  readonly eventType: string;
+  readonly localDate: string;
+  readonly historical: boolean;
+  readonly payload: unknown;
+  readonly createdAtMs: number;
+}
+
+/** 一条 Push 回执（服务端权威归日 + 收到时间）。 */
+export interface SyncOutboxAck {
+  readonly clientEventId: string;
+  readonly ackedSeq: number;
+  readonly scoringDate: string;
+  readonly receivedAtMs: number;
+}
+
+/** 一条从云端拉回的远端事件。 */
+export interface PulledSyncEventRecord {
+  readonly event: SyncEvent;
+  readonly serverSeq: number;
+  readonly scoringDate: string;
+  readonly receivedAtMs: number;
+}
+
+/** 待 Push 事件计数：只算本机产生且尚未被服务端确认的事件。 */
+export async function countPendingSyncOutbox(
+  driver: SqliteDriver | SqliteTransactionExecutor,
+): Promise<number> {
+  const row = await driver.getFirst<{ readonly value: number }>(
+    `SELECT COUNT(*) AS value FROM sync_outbox
+      WHERE origin = 'local' AND delivery_state = 'pending'`,
+  );
+  const value = typeof row?.value === 'number' ? row.value : Number(row?.value ?? 0);
+  return Number.isSafeInteger(value) && value > 0 ? value : 0;
+}
+
+/** 按 `local_seq ASC` 读取待 Push 事件（供 Push 分批上传）。 */
+export async function listPendingSyncOutbox(
+  driver: SqliteDriver | SqliteTransactionExecutor,
+  limit: number = 200,
+): Promise<PendingSyncOutboxEvent[]> {
+  const safeLimit =
+    Number.isSafeInteger(limit) && limit > 0 ? Math.min(limit, 1000) : 200;
+  const rows = await driver.getAll<{
+    readonly local_seq: number;
+    readonly client_event_id: string;
+    readonly event_type: string;
+    readonly local_date: string;
+    readonly historical: number;
+    readonly payload_json: string;
+    readonly created_at_ms: number;
+  }>(
+    `SELECT local_seq, client_event_id, event_type, local_date, historical,
+            payload_json, created_at_ms
+       FROM sync_outbox
+      WHERE origin = 'local' AND delivery_state = 'pending'
+      ORDER BY local_seq ASC
+      LIMIT ?`,
+    [safeLimit],
+  );
+  const events: PendingSyncOutboxEvent[] = [];
+  for (const row of rows) {
+    // 坏 JSON 只跳过该行，绝不阻断整批 Push。
+    let payload: unknown;
+    try {
+      payload = JSON.parse(row.payload_json);
+    } catch {
+      continue;
+    }
+    const parsed = syncEventSchema.safeParse({
+      clientEventId: row.client_event_id,
+      schemaVersion: SYNC_SCHEMA_VERSION,
+      localDate: row.local_date,
+      historical: row.historical === 1,
+      type: row.event_type,
+      payload,
+    });
+    if (!parsed.success) {
+      continue;
+    }
+    events.push({
+      localSeq: row.local_seq,
+      clientEventId: row.client_event_id,
+      eventType: row.event_type,
+      localDate: row.local_date,
+      historical: row.historical === 1,
+      payload: parsed.data.payload,
+      createdAtMs: row.created_at_ms,
+    });
+  }
+  return events;
+}
+
+/**
+ * 记录 Push 回执（单事务）。
+ *
+ * - **只处理账本里真实存在的本机事件**：未知 / 非本机（远端拉取）的
+ *   `clientEventId` 一律跳过，绝不让一份错配回执污染积分归属账本；
+ * - upsert `sync_acked_events`（保留服务端权威 `scoringDate` / `receivedAtMs`）；
+ * - 重复回执也直接覆盖为最新一次权威值（服务端 `acked_seq` 单调，重复回执
+ *   语义上等价，保留最新即可）；
+ * - 把 `sync_outbox.delivery_state` 更新为 `'acked'`，**事件本体保留在账本里**
+ *   继续参与积分重放与「首次答对」永久去重，绝不因 Push 出队而丢失历史分数。
+ *
+ * 空数组直接返回 0（不开启事务）。
+ */
+export async function ackSyncOutboxEvents(
+  driver: SqliteDriver | SqliteTransactionExecutor,
+  acks: readonly SyncOutboxAck[],
+): Promise<number> {
+  if (acks.length === 0) {
+    return 0;
+  }
+  const run = async (tx: SqliteTransactionExecutor): Promise<number> => {
+    let applied = 0;
+    for (const ack of acks) {
+      const clientEventId = ack.clientEventId.trim();
+      if (clientEventId.length === 0) {
+        continue;
+      }
+      const ackedSeq = toSafeInteger(ack.ackedSeq, 'sync_acked_events.acked_seq');
+      const receivedAtMs = toSafeInteger(ack.receivedAtMs, 'sync_acked_events.received_at_ms');
+      // 回执必须能对应一条真实的**本机**事件；`origin = 'remote'` 的拉取事件
+      // 已经在 `recordPulledSyncEvents` 里写过 ack，不再接受外部回执改写。
+      const known = await tx.getFirst<{ readonly client_event_id: string }>(
+        `SELECT client_event_id FROM sync_outbox
+          WHERE client_event_id = ? AND origin = 'local'`,
+        [clientEventId],
+      );
+      if (known === null) {
+        continue;
+      }
+      await tx.run(
+        `INSERT INTO sync_acked_events (client_event_id, acked_seq, scoring_date, received_at_ms)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(client_event_id) DO UPDATE SET
+           acked_seq = excluded.acked_seq,
+           scoring_date = excluded.scoring_date,
+           received_at_ms = excluded.received_at_ms`,
+        [clientEventId, ackedSeq, ack.scoringDate, receivedAtMs],
+      );
+      const updated = await tx.run(
+        `UPDATE sync_outbox SET delivery_state = 'acked'
+          WHERE client_event_id = ?`,
+        [clientEventId],
+      );
+      applied += updated.changes;
+    }
+    return applied;
+  };
+  if (isDriver(driver)) {
+    return driver.withTransaction(run);
+  }
+  return driver.withSavepoint(run);
+}
+
+/**
+ * 记录一次 Pull 拉回的远端事件（单事务、幂等）。
+ *
+ * - 每条先经 `syncEventSchema.parse` 校验，非法事件整批拒绝（协议契约不猜）；
+ * - 以 `origin = 'remote', delivery_state = 'pulled'` 幂等写入 `sync_outbox`；
+ * - 若该 `client_event_id` 已是本机事件，仅把本机事件的投递状态标记为
+ *   `'acked'`（服务端已见过），**绝不覆盖本机载荷**；
+ * - 同时 upsert `sync_acked_events`，让远端事件的积分归属日与首答去重
+ *   与 Push 回执走同一条口径。
+ */
+export async function recordPulledSyncEvents(
+  driver: SqliteDriver | SqliteTransactionExecutor,
+  records: readonly PulledSyncEventRecord[],
+): Promise<number> {
+  if (records.length === 0) {
+    return 0;
+  }
+  // 先做全量协议校验，避免事务里做到一半才发现坏数据。
+  const validated = records.map((record) => {
+    const event = syncEventSchema.parse(record.event);
+    const serverSeq = toSafeInteger(record.serverSeq, 'sync_pull_event.serverSeq');
+    if (serverSeq < 1) {
+      throw new Error(`sync_pull_event.serverSeq 非正数：${String(record.serverSeq)}`);
+    }
+    const receivedAtMs = toSafeInteger(record.receivedAtMs, 'sync_pull_event.receivedAtMs');
+    if (receivedAtMs < 0) {
+      throw new Error(`sync_pull_event.receivedAtMs 为负数：${String(record.receivedAtMs)}`);
+    }
+    return { event, serverSeq, receivedAtMs, scoringDate: record.scoringDate };
   });
+
+  const run = async (tx: SqliteTransactionExecutor): Promise<number> => {
+    for (const record of validated) {
+      const { event } = record;
+      await tx.run(
+        `INSERT INTO sync_outbox
+           (client_event_id, event_type, schema_version, local_date, historical,
+            payload_json, created_at_ms, origin, delivery_state)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'remote', 'pulled')
+         ON CONFLICT(client_event_id) DO UPDATE SET
+           delivery_state = CASE
+             WHEN sync_outbox.origin = 'local' THEN 'acked'
+             ELSE 'pulled'
+           END`,
+        [
+          event.clientEventId,
+          event.type,
+          event.schemaVersion,
+          event.localDate,
+          event.historical ? 1 : 0,
+          JSON.stringify(event.payload),
+          record.receivedAtMs,
+        ],
+      );
+      await tx.run(
+        `INSERT INTO sync_acked_events (client_event_id, acked_seq, scoring_date, received_at_ms)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(client_event_id) DO UPDATE SET
+           acked_seq = excluded.acked_seq,
+           scoring_date = excluded.scoring_date,
+           received_at_ms = excluded.received_at_ms`,
+        [event.clientEventId, record.serverSeq, record.scoringDate, record.receivedAtMs],
+      );
+    }
+    return validated.length;
+  };
+  if (isDriver(driver)) {
+    return driver.withTransaction(run);
+  }
+  return driver.withSavepoint(run);
 }
 
 /**
@@ -178,7 +438,7 @@ function resolveRandomSource(): ((bytes: Uint8Array) => void) | null {
 let fallbackSeed = 0x9e3779b9;
 let fallbackCounter = 0;
 
-/** 填充 16 字节随机值；无 CSPRNG 时使用 xorshift32 混合种子。 */
+/** 填充 16 字节随机值；无 CSPRNG 时使用 xorshift32 回退实现。 */
 function fillRandomBytes(bytes: Uint8Array): void {
   const source = resolveRandomSource();
   if (source !== null) {

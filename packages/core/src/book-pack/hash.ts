@@ -53,21 +53,69 @@ export function computeChapterHash(title: string, paragraphs: readonly string[])
   return bytesToHex(sha256(utf8ToBytes(payload)));
 }
 
-/** 题目哈希入参：选项按原顺序参与，缺省视为空数组。 */
+/** 判分相关题型（与书包 schema 的题型枚举一致）。 */
+export type QuestionGradingType = 'single_choice' | 'true_false' | 'subjective';
+
+/**
+ * 题目哈希入参：选项按原顺序参与，缺省视为空数组。
+ *
+ * 判分字段全部可选：
+ * - `type` / `correctOptionIndex` / `correctAnswer` / `rubric` 任一出现时，
+ *   会作为结构化判分载荷追加进哈希（见 `computeQuestionHash`）；
+ * - 全部缺省时哈希与仅三元载荷的旧版本逐字节一致（向后兼容老书包）。
+ */
 export interface QuestionHashInput {
   readonly prompt: string;
   readonly options?: readonly string[];
   readonly referenceAnswer: string;
+  /** 题型（可选判分字段）。 */
+  readonly type?: QuestionGradingType;
+  /** 单选正确项下标（仅 `single_choice` 时由调用方提供）。 */
+  readonly correctOptionIndex?: number;
+  /** 判断题真值（仅 `true_false` 时由调用方提供）；true / false 必须区分。 */
+  readonly correctAnswer?: boolean;
+  /** 主观题评分细则（仅 `subjective` 时由调用方提供）；顺序敏感。 */
+  readonly rubric?: readonly string[];
 }
 
-/** 题目哈希：题干 + 选项（顺序敏感）+ 参考答案。 */
+/**
+ * 题目哈希：题干 + 选项（顺序敏感）+ 参考答案 [+ 判分字段]。
+ *
+ * 向后兼容约定：
+ * - 始终先计算老三元载荷（prompt / options / referenceAnswer）；
+ * - 仅当至少一个判分字段 !== undefined 时，追加第二段结构化判分载荷
+ *   （逐字段带键名、按提供与否原样记录，避免 `??` 把 undefined 渲染成默认值）；
+ * - 全部判分字段缺省时，序列化结果与旧实现逐字节相同（老书包哈希不漂移）；
+ * - 判断题 true / false、单选正确项下标、主观题 rubric（含顺序，逐项归一化）
+ *   任一变化都会改变哈希；未变时哈希稳定。
+ */
 export function computeQuestionHash(input: QuestionHashInput): string {
   const options = input.options ?? [];
-  const payload = JSON.stringify([
+  const oldTriple = [
     normalizeTextForHash(input.prompt),
     options.map((option) => normalizeTextForHash(option)),
     normalizeTextForHash(input.referenceAnswer),
-  ]);
+  ];
+  // 判分载荷：每个字段仅在显式提供时进入数组（带键名消除边界歧义）。
+  const gradingFields: unknown[] = [];
+  if (input.type !== undefined) {
+    gradingFields.push(['type', input.type]);
+  }
+  if (input.correctOptionIndex !== undefined) {
+    gradingFields.push(['correctOptionIndex', input.correctOptionIndex]);
+  }
+  if (input.correctAnswer !== undefined) {
+    gradingFields.push(['correctAnswer', input.correctAnswer]);
+  }
+  if (input.rubric !== undefined) {
+    gradingFields.push([
+      'rubric',
+      input.rubric.map((item) => normalizeTextForHash(item)),
+    ]);
+  }
+  // 老调用（无任何判分字段）：不追加第二段，保持与旧实现逐字节一致。
+  const payload =
+    gradingFields.length > 0 ? JSON.stringify([oldTriple, gradingFields]) : JSON.stringify(oldTriple);
   return bytesToHex(sha256(utf8ToBytes(payload)));
 }
 
@@ -114,10 +162,16 @@ export function parseAndNormalizeBookPack(raw: unknown): ParsedBookPack {
   });
 
   const questions: BookPackQuestion[] = parsed.questions.map((question) => {
+    // 判分字段按题型全量喂给哈希：单选带 correctOptionIndex，判断题带 correctAnswer
+    // （true / false 必须区分），主观题带 rubric；options 仍只在 single_choice 时传。
     const computedHash = computeQuestionHash({
       prompt: question.prompt,
       options: question.type === 'single_choice' ? question.options : undefined,
       referenceAnswer: question.referenceAnswer,
+      type: question.type,
+      correctOptionIndex: question.type === 'single_choice' ? question.correctOptionIndex : undefined,
+      correctAnswer: question.type === 'true_false' ? question.correctAnswer : undefined,
+      rubric: question.type === 'subjective' ? question.rubric : undefined,
     });
     const providedHash = question.contentHash;
     if (providedHash !== undefined && providedHash !== computedHash) {

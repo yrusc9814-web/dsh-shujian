@@ -704,7 +704,7 @@ describe('VAN-240：纯题包绑定本地书与一次性异步引文对齐', () 
       expect(byId.get('q-unmatched')?.alignment_status).toBe('unmatched');
       expect(byId.get('q-unmatched')?.aligned_chapter_index).toBeNull();
 
-      // 权威题目哈希必须由 App 现算。
+      // 权威题目哈希必须由 App 现算（含判分字段：题型 + rubric）。
       const hashRow = await driver.getFirst<{ content_hash: string }>(
         "SELECT content_hash FROM questions WHERE book_id = ? AND id = 'q-exact'",
         [localBook.id],
@@ -713,6 +713,8 @@ describe('VAN-240：纯题包绑定本地书与一次性异步引文对齐', () 
         computeQuestionHash({
           prompt: '精确单段命中',
           referenceAnswer: '参考',
+          type: 'subjective',
+          rubric: ['要点'],
         }),
       );
 
@@ -773,6 +775,83 @@ describe('VAN-240：纯题包绑定本地书与一次性异步引文对齐', () 
         [localBook.id],
       );
       expect(cardCount?.count).toBe(0);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('对齐期间目标书被归档：写事务开头二次校验立即拒绝，零脏行', async () => {
+    const driver = await openMigratedDriver();
+    try {
+      const localBook = await importLocalFixtureBook(driver);
+      const chapters = await readParagraphs(driver, localBook.id);
+      const rawPack = buildPureQuestionPack(chapters);
+      let caught: unknown = null;
+      try {
+        await bindQuestionPackToLocalBook(driver, localBook.id, rawPack, {
+          nowMs: 500,
+          onProgress: (progress) => {
+            if (progress.stage === 'write') {
+              // 模拟「对齐耗时期间，用户在别处把这本书归档了」。
+              void driver.run('UPDATE books SET archived = 1 WHERE id = ?', [localBook.id]);
+            }
+          },
+        });
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(ImportFlowError);
+      expect(toImportErrorCode(caught)).toBe('import.pack_id_mismatch');
+
+      const book = await driver.getFirst<{ pack_id: string | null; archived: number }>(
+        'SELECT pack_id, archived FROM books WHERE id = ?',
+        [localBook.id],
+      );
+      // 绑定的 pack_id 未被写入（事务整笔回滚）。
+      expect(book).toEqual({ pack_id: null, archived: 1 });
+      expect(
+        await driver.getFirst<{ count: number }>(
+          'SELECT COUNT(*) AS count FROM questions WHERE book_id = ?',
+          [localBook.id],
+        ),
+      ).toEqual({ count: 0 });
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('对齐期间目标书章节正文被改写：写事务开头二次校验按最新哈希拒绝', async () => {
+    const driver = await openMigratedDriver();
+    try {
+      const localBook = await importLocalFixtureBook(driver);
+      const chapters = await readParagraphs(driver, localBook.id);
+      const rawPack = buildPureQuestionPack(chapters);
+      let caught: unknown = null;
+      try {
+        await bindQuestionPackToLocalBook(driver, localBook.id, rawPack, {
+          nowMs: 500,
+          onProgress: (progress) => {
+            if (progress.stage === 'write') {
+              // 模拟「对齐耗时期间章节正文被改」，哈希随之变化。
+              void driver.run(
+                `UPDATE chapters SET paragraphs_json = ?, paragraph_count = 1, content_hash = 'changed-hash'
+                  WHERE book_id = ? AND chapter_index = 0`,
+                [JSON.stringify(['被改写后的正文。']), localBook.id],
+              );
+            }
+          },
+        });
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(ImportFlowError);
+      expect(toImportErrorCode(caught)).toBe('sync.content_changed');
+
+      const book = await driver.getFirst<{ pack_id: string | null }>(
+        'SELECT pack_id FROM books WHERE id = ?',
+        [localBook.id],
+      );
+      expect(book?.pack_id).toBeNull();
     } finally {
       await driver.close();
     }

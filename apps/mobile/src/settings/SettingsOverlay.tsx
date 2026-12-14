@@ -33,7 +33,7 @@ import {
   showPillToast,
 } from '../components';
 import { colors, layout, radii, SansText, SerifText } from '../theme';
-import { DEFAULT_AI_PROVIDER, expoSecureSecretStore, readAiSettings, saveAiSettings } from '../ai';
+import { DEFAULT_AI_PROVIDER, expoSecureSecretStore, readPublicAiSettings, saveAiSettings } from '../ai';
 import type { SqliteDriver } from '../db/driver';
 import { getMobileDatabase, initMobileLocalDatabase } from '../db/init';
 import { readLocalSyncStatus } from '../db/today-store';
@@ -183,7 +183,7 @@ export function SettingsOverlay({
       }
 
       try {
-        const settings = await readAiSettings(resolved, expoSecureSecretStore);
+        const settings = await readPublicAiSettings(resolved, expoSecureSecretStore);
         if (!mountedRef.current) {
           return;
         }

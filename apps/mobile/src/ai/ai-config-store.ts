@@ -75,7 +75,7 @@ export interface AiSettings {
   readonly hasApiKey: boolean;
 }
 
-/** `saveAiSettings` 的补丁：只传要改的字段。 */
+/** 保存 AI 配置后的补丁：只传要改的字段。 */
 export interface AiSettingsPatch {
   readonly provider?: AiProvider;
   readonly baseUrl?: string;
@@ -99,10 +99,11 @@ function normalizeMeta(value: string | null, fallback: string): string {
 }
 
 /**
- * 读取完整 AI 配置。
+ * 读取完整 AI 配置（含明文 Key，只供内部运行器与只读诊断使用）。
  *
  * 单次 `app_meta` 查询 + 单次安全存储读取；密钥读取失败按「未配置」处理，
  * 绝不把异常抛给阅读器（AI 不可用不能阻断阅读）。
+ * UI / 编排层请改用 `readPublicAiSettings`。
  */
 export async function readAiSettings(
   driver: SqliteDriver,
@@ -146,10 +147,45 @@ export async function readAiSettings(
 }
 
 /**
+ * 对 UI / 编排层公开的脱敏 AI 配置快照（VAN-243 边界收紧）。
+ *
+ * 与 `AiSettings` 的唯一区别：**没有 `apiKey` 字段**（连 `undefined` 键都不存在），
+ * 明文密钥绝不越过本模块边界。内部运行器仍使用 `readAiSettings`。
+ */
+export interface PublicAiSettings {
+  readonly provider: AiProvider;
+  readonly baseUrl: string;
+  readonly model: string;
+  readonly hasApiKey: boolean;
+}
+
+/**
+ * 读取脱敏后的公开 AI 配置。
+ *
+ * 复用 `readAiSettings` 后**解构剔除** `apiKey`，返回全新对象，
+ * 保证返回值上不存在任何形式的密钥键（包括 `undefined`）。
+ */
+export async function readPublicAiSettings(
+  driver: SqliteDriver,
+  secretStore: SecretKeyValueStore,
+): Promise<PublicAiSettings> {
+  const { apiKey: _apiKey, ...publicSettings } = await readAiSettings(driver, secretStore);
+  // `_apiKey` 仅为剔除而存在，绝不出现在返回值里。
+  void _apiKey;
+  return publicSettings;
+}
+
+/**
  * 保存 AI 配置（非敏感字段进 `app_meta`，密钥进安全存储）。
  *
- * 顺序：先写元数据事务，再写 / 删密钥。密钥写入失败会让整次保存抛出，
- * 由调用方提示；元数据已落库不会造成「有 Key 却丢了 provider」的坏状态。
+ * 跨存储写入顺序（失败保护，VAN-243 收紧）：
+ * 1. 有密钥补丁时**先写安全存储**：`setSecret` / `deleteSecret` 失败 → 直接抛错，
+ *    `app_meta` 尚未改写，旧配置完整保留；
+ * 2. 安全存储成功后再写 `app_meta`（单笔事务）；若 `app_meta` 写入失败（极罕见），
+ *    尝试把密钥回滚为写入前的旧值（回滚本身失败也吞掉），最后抛出原始错误；
+ * 3. 无密钥补丁（`patch.apiKey === undefined`）时只写 `app_meta`，完全不触碰安全存储。
+ *
+ * 返回值是脱敏的 `PublicAiSettings`，绝不向 UI 回传明文 apiKey。
  *
  * 安全红线：本函数内 `patch.apiKey` 只出现在 `setSecret` / `deleteSecret` 参数里，
  * 绝不进入任何 SQL 语句或 `app_meta`。
@@ -159,7 +195,7 @@ export async function saveAiSettings(
   secretStore: SecretKeyValueStore,
   patch: AiSettingsPatch,
   nowMs: number = Date.now(),
-): Promise<AiSettings> {
+): Promise<PublicAiSettings> {
   const nextProvider =
     patch.provider !== undefined && isAiProvider(patch.provider)
       ? patch.provider
@@ -167,22 +203,13 @@ export async function saveAiSettings(
   const nextBaseUrl = patch.baseUrl === undefined ? undefined : patch.baseUrl.trim();
   const nextModel = patch.model === undefined ? undefined : patch.model.trim();
 
-  if (nextProvider !== undefined || nextBaseUrl !== undefined || nextModel !== undefined) {
-    await driver.withTransaction(async (tx) => {
-      if (nextProvider !== undefined) {
-        await writeAppMeta(tx, AI_META_KEYS.provider, nextProvider, nowMs);
-      }
-      if (nextBaseUrl !== undefined) {
-        // 空串保留为空串（读取侧据此回落到厂商默认 URL），绝不存 `undefined` / `null`。
-        await writeAppMeta(tx, AI_META_KEYS.baseUrl, nextBaseUrl, nowMs);
-      }
-      if (nextModel !== undefined) {
-        await writeAppMeta(tx, AI_META_KEYS.model, nextModel, nowMs);
-      }
-    });
-  }
-
+  // 步骤 1：先落安全存储，失败时直接抛错，app_meta 保持旧配置。
+  // 回滚基线：写新密钥前读取旧密钥，供 app_meta 失败时恢复（读取失败不影响保存）。
+  let previousSecret: string | null = null;
   if (patch.apiKey !== undefined) {
+    previousSecret = await secretStore
+      .getSecret(AI_API_KEY_SECRET)
+      .catch(() => null);
     const trimmed = patch.apiKey.trim();
     if (trimmed.length > 0) {
       // 只写入用户实际录入的内容（原样写入，仅用 trim 判定是否为空）。
@@ -192,21 +219,61 @@ export async function saveAiSettings(
     }
   }
 
-  return readAiSettings(driver, secretStore);
+  // 步骤 2：再写 app_meta（单笔事务）；失败时回滚密钥并抛出原始错误。
+  const metaChanged =
+    nextProvider !== undefined || nextBaseUrl !== undefined || nextModel !== undefined;
+  if (metaChanged) {
+    try {
+      await driver.withTransaction(async (tx) => {
+        if (nextProvider !== undefined) {
+          await writeAppMeta(tx, AI_META_KEYS.provider, nextProvider, nowMs);
+        }
+        if (nextBaseUrl !== undefined) {
+          // 空串保留为空串（读取侧据此回落到厂商默认 URL），绝不存 `undefined` / `null`。
+          await writeAppMeta(tx, AI_META_KEYS.baseUrl, nextBaseUrl, nowMs);
+        }
+        if (nextModel !== undefined) {
+          await writeAppMeta(tx, AI_META_KEYS.model, nextModel, nowMs);
+        }
+      });
+    } catch (error) {
+      // 极罕见：安全存储已写入新密钥但元数据事务失败 → 尝试回滚密钥到写入前的旧值。
+      try {
+        if (previousSecret !== null) {
+          await secretStore.setSecret(AI_API_KEY_SECRET, previousSecret);
+        } else {
+          await secretStore.deleteSecret(AI_API_KEY_SECRET);
+        }
+      } catch {
+        // 回滚失败：吞掉，保留原始 app_meta 错误向上抛。
+      }
+      throw error;
+    }
+  }
+
+  return readPublicAiSettings(driver, secretStore);
 }
 
 /**
  * 模型名回落口径：用户填了就用用户的，否则用厂商内置默认。
  *
  * 与 `@glint/core` 的 `resolveAiConfig` 保持同一行为，这里提前暴露给 UI 做展示。
+ * 入参只要求 `{ provider, model }`，`AiSettings` 与 `PublicAiSettings` 均可直接传入。
  */
-export function resolveEffectiveModel(settings: AiSettings): string {
+export function resolveEffectiveModel(
+  settings: Pick<AiSettings, 'provider' | 'model'>,
+): string {
   const trimmed = settings.model.trim();
   return trimmed.length > 0 ? trimmed : DEFAULT_AI_MODELS[settings.provider];
 }
 
-/** 基址回落口径：用户填了就用用户的（去掉末尾斜杠），否则用厂商默认。 */
-export function resolveEffectiveBaseUrl(settings: AiSettings): string {
+/**
+ * 基址回落口径：用户填了就用用户的（去掉末尾斜杠），否则用厂商默认。
+ * 入参只要求 `{ provider, baseUrl }`，`AiSettings` 与 `PublicAiSettings` 均可直接传入。
+ */
+export function resolveEffectiveBaseUrl(
+  settings: Pick<AiSettings, 'provider' | 'baseUrl'>,
+): string {
   const trimmed = settings.baseUrl.trim();
   if (trimmed.length === 0) {
     return DEFAULT_AI_BASE_URLS[settings.provider];

@@ -10,7 +10,13 @@ import { readAppMeta, APP_META_KEYS } from '../app-meta';
 import { bootstrapLocalDatabase } from '../bootstrap';
 import { DEMO_BOOK_PACK_IDS } from '../demo-packs';
 import type { SqliteDriver } from '../driver';
-import { LOCAL_V1_TABLES, runLocalMigrations } from '../migrations';
+import {
+  createSqliteMigrationAdapter,
+  LOCAL_SQLITE_MIGRATIONS,
+  LOCAL_V1_TABLES,
+  runLocalMigrations,
+} from '../migrations';
+import { runSqliteMigrations } from '@glint/core';
 import { openNodeSqliteTestDriver, currentPid, loadNodeFs, loadNodeOs } from './node-sqlite-driver';
 
 async function sqliteMasterTables(driver: SqliteDriver): Promise<string[]> {
@@ -35,8 +41,8 @@ describe('V1 迁移：建表 / 幂等 / 降级防护', () => {
     const driver = await openNodeSqliteTestDriver();
     try {
       const result = await runLocalMigrations(driver);
-      expect(result).toEqual({ fromVersion: 0, toVersion: 1, appliedVersions: [1] });
-      await expectSchemaVersion(driver, 1);
+      expect(result).toEqual({ fromVersion: 0, toVersion: 2, appliedVersions: [1, 2] });
+      await expectSchemaVersion(driver, 2);
 
       const names = await sqliteMasterTables(driver);
       for (const table of LOCAL_V1_TABLES) {
@@ -62,8 +68,8 @@ describe('V1 迁移：建表 / 幂等 / 降级防护', () => {
     try {
       await runLocalMigrations(driver);
       const second = await runLocalMigrations(driver);
-      expect(second).toEqual({ fromVersion: 1, toVersion: 1, appliedVersions: [] });
-      await expectSchemaVersion(driver, 1);
+      expect(second).toEqual({ fromVersion: 2, toVersion: 2, appliedVersions: [] });
+      await expectSchemaVersion(driver, 2);
     } finally {
       await driver.close();
     }
@@ -106,7 +112,7 @@ describe('V1 迁移：建表 / 幂等 / 降级防护', () => {
       const mode = await driver.getFirst<{ journal_mode: string }>('PRAGMA journal_mode;');
       expect(mode?.journal_mode.toLowerCase()).toBe('wal');
       const first = await runLocalMigrations(driver);
-      expect(first.appliedVersions).toEqual([1]);
+      expect(first.appliedVersions).toEqual([1, 2]);
       const second = await runLocalMigrations(driver);
       expect(second.appliedVersions).toEqual([]);
     } finally {
@@ -120,12 +126,199 @@ describe('V1 迁移：建表 / 幂等 / 降级防护', () => {
   });
 });
 
+describe('V2 迁移：持久同步事件账本', () => {
+  it('V1 老库平滑升级到 V2：已确认行自动回填 acked，新增列与索引齐备', async () => {
+    const driver = await openNodeSqliteTestDriver();
+    try {
+      // 先只跑 V1，模拟真实老库。
+      await runSqliteMigrations(
+        createSqliteMigrationAdapter(driver),
+        LOCAL_SQLITE_MIGRATIONS.filter((migration) => migration.version === 1),
+      );
+      await expectSchemaVersion(driver, 1);
+
+      await driver.run(
+        `INSERT INTO sync_outbox
+           (client_event_id, event_type, schema_version, local_date, historical,
+            payload_json, created_at_ms)
+         VALUES ('evt-acked', 'action_checkin', 1, '2026-12-14', 0, '{}', 1000)`,
+      );
+      await driver.run(
+        `INSERT INTO sync_outbox
+           (client_event_id, event_type, schema_version, local_date, historical,
+            payload_json, created_at_ms)
+         VALUES ('evt-local', 'action_checkin', 1, '2026-12-14', 0, '{}', 2000)`,
+      );
+      await driver.run(
+        `INSERT INTO sync_acked_events (client_event_id, acked_seq, scoring_date, received_at_ms)
+         VALUES ('evt-acked', 7, '2026-12-14', 1500)`,
+      );
+
+      const result = await runLocalMigrations(driver);
+      expect(result).toEqual({ fromVersion: 1, toVersion: 2, appliedVersions: [2] });
+      await expectSchemaVersion(driver, 2);
+
+      const rows = await driver.getAll<{
+        readonly client_event_id: string;
+        readonly origin: string;
+        readonly delivery_state: string;
+      }>(
+        'SELECT client_event_id, origin, delivery_state FROM sync_outbox ORDER BY local_seq ASC',
+      );
+      expect(rows).toEqual([
+        { client_event_id: 'evt-acked', origin: 'local', delivery_state: 'acked' },
+        { client_event_id: 'evt-local', origin: 'local', delivery_state: 'pending' },
+      ]);
+
+      const names = await sqliteMasterTables(driver);
+      expect(names).toContain('idx_sync_outbox_delivery');
+      expect(names).toContain('idx_daily_reading_reward_event');
+      expect(names).toContain('idx_highlight_notes_active_slot');
+
+      // CHECK 约束生效：非法 origin / delivery_state 一律拒绝。
+      await expect(
+        driver.run(
+          `INSERT INTO sync_outbox
+             (client_event_id, event_type, schema_version, local_date, historical,
+              payload_json, created_at_ms, origin, delivery_state)
+           VALUES ('evt-bad', 'action_checkin', 1, '2026-12-14', 0, '{}', 3000, 'bogus', 'pending')`,
+        ),
+      ).rejects.toThrow(/CHECK/i);
+      await expect(
+        driver.run(
+          `INSERT INTO sync_outbox
+             (client_event_id, event_type, schema_version, local_date, historical,
+              payload_json, created_at_ms, origin, delivery_state)
+           VALUES ('evt-bad-2', 'action_checkin', 1, '2026-12-14', 0, '{}', 3000, 'local', 'bogus')`,
+        ),
+      ).rejects.toThrow(/CHECK/i);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('V1 老库存在重复活跃批注 / 重复奖励绑定时也能升级成功（归一不丢正文）', async () => {
+    const driver = await openNodeSqliteTestDriver();
+    try {
+      await runSqliteMigrations(
+        createSqliteMigrationAdapter(driver),
+        LOCAL_SQLITE_MIGRATIONS.filter((migration) => migration.version === 1),
+      );
+      await driver.run(
+        `INSERT INTO books (id, source_type, kind, title, author, archived, imported_at_ms, updated_at_ms)
+         VALUES ('b1', 'txt', 'literary', '书', '作者', 0, 1, 1)`,
+      );
+      await driver.run(
+        `INSERT INTO highlights (
+           id, book_id, chapter_index, paragraph_index, quote, chapter_content_hash,
+           detached_to_chapter_summary, is_favorite, shared_to_club, client_event_id,
+           created_at_ms, updated_at_ms
+         ) VALUES ('h1', 'b1', 0, 0, '引文', 'hash', 0, 1, 0, 'evt', 1, 1)`,
+      );
+      // 历史脏数据：同一划线同一来源有两条活跃批注（内容都要保留）。
+      await driver.run(
+        `INSERT INTO highlight_notes (id, highlight_id, body, source, created_at_ms, updated_at_ms)
+         VALUES ('n-old', 'h1', '旧的用户批注', 'user', 1, 1)`,
+      );
+      await driver.run(
+        `INSERT INTO highlight_notes (id, highlight_id, body, source, created_at_ms, updated_at_ms)
+         VALUES ('n-new', 'h1', '新的用户批注', 'user', 2, 5)`,
+      );
+      // 同一奖励事件挂到两个阅读日。
+      await driver.run(
+        `INSERT INTO daily_reading_logs
+           (local_date, active_seconds, reward_client_event_id, updated_at_ms)
+         VALUES ('2026-12-13', 180, 'reward-evt', 10), ('2026-12-14', 180, 'reward-evt', 20)`,
+      );
+
+      const result = await runLocalMigrations(driver);
+      expect(result).toEqual({ fromVersion: 1, toVersion: 2, appliedVersions: [2] });
+      await expectSchemaVersion(driver, 2);
+
+      // 保留「最后更新」的一条，旧行只软删，正文完整保留。
+      const notes = await driver.getAll<{
+        readonly id: string;
+        readonly body: string;
+        readonly deleted_at_ms: number | null;
+      }>('SELECT id, body, deleted_at_ms FROM highlight_notes ORDER BY id');
+      expect(notes).toEqual([
+        { id: 'n-new', body: '新的用户批注', deleted_at_ms: null },
+        { id: 'n-old', body: '旧的用户批注', deleted_at_ms: 1 },
+      ]);
+
+      // 奖励事件只保留「最早绑定」的一处，其余解绑（active_seconds 原样保留）。
+      const logs = await driver.getAll<{
+        readonly local_date: string;
+        readonly active_seconds: number;
+        readonly reward_client_event_id: string | null;
+      }>(
+        'SELECT local_date, active_seconds, reward_client_event_id FROM daily_reading_logs ORDER BY local_date',
+      );
+      expect(logs).toEqual([
+        { local_date: '2026-12-13', active_seconds: 180, reward_client_event_id: 'reward-evt' },
+        { local_date: '2026-12-14', active_seconds: 180, reward_client_event_id: null },
+      ]);
+
+      // 归一后唯一索引确实生效。
+      await expect(
+        driver.run(
+          `INSERT INTO highlight_notes (id, highlight_id, body, source, created_at_ms, updated_at_ms)
+           VALUES ('n-dup', 'h1', '再来一条', 'user', 9, 9)`,
+        ),
+      ).rejects.toThrow(/UNIQUE/i);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('同一划线的同来源只允许一条活跃批注（双槽位互不冲突）', async () => {
+    const driver = await openNodeSqliteTestDriver();
+    try {
+      await runLocalMigrations(driver);
+      await driver.run(
+        `INSERT INTO books (id, source_type, kind, title, author, archived, imported_at_ms, updated_at_ms)
+         VALUES ('b1', 'txt', 'literary', '书', '作者', 0, 1, 1)`,
+      );
+      await driver.run(
+        `INSERT INTO highlights (
+           id, book_id, chapter_index, paragraph_index, quote, chapter_content_hash,
+           detached_to_chapter_summary, is_favorite, shared_to_club, client_event_id,
+           created_at_ms, updated_at_ms
+         ) VALUES ('h1', 'b1', 0, 0, '引文', 'hash', 0, 1, 0, 'evt', 1, 1)`,
+      );
+      // user 与 ai_companion 各一条活跃批注：合法。
+      await driver.run(
+        `INSERT INTO highlight_notes (id, highlight_id, body, source, created_at_ms, updated_at_ms)
+         VALUES ('n1', 'h1', '用户批注', 'user', 1, 1)`,
+      );
+      await driver.run(
+        `INSERT INTO highlight_notes (id, highlight_id, body, source, created_at_ms, updated_at_ms)
+         VALUES ('n2', 'h1', 'AI 批注', 'ai_companion', 2, 2)`,
+      );
+      // 第二条同来源活跃批注：撞唯一索引。
+      await expect(
+        driver.run(
+          `INSERT INTO highlight_notes (id, highlight_id, body, source, created_at_ms, updated_at_ms)
+           VALUES ('n3', 'h1', '重复用户批注', 'user', 3, 3)`,
+        ),
+      ).rejects.toThrow(/UNIQUE/i);
+      // 但已软删的旧行不参与唯一约束（保留历史）。
+      await driver.run(
+        `INSERT INTO highlight_notes (id, highlight_id, body, source, deleted_at_ms, created_at_ms, updated_at_ms)
+         VALUES ('n4', 'h1', '历史用户批注', 'user', 9, 0, 0)`,
+      );
+    } finally {
+      await driver.close();
+    }
+  });
+});
+
 describe('冷启 bootstrapLocalDatabase：全链路 / 耗时 / 幂等', () => {
   it('空库一次引导：全表 + install id + 3 本书包，耗时 < 3000ms', async () => {
     const driver = await openNodeSqliteTestDriver();
     try {
       const snapshot = await bootstrapLocalDatabase(driver);
-      expect(snapshot.schemaVersion).toBe(1);
+      expect(snapshot.schemaVersion).toBe(2);
       expect(snapshot.seededBookCount).toBe(3);
       expect(snapshot.seedRan).toBe(true);
       expect(snapshot.clientInstallId).toMatch(
@@ -181,7 +374,7 @@ describe('冷启 bootstrapLocalDatabase：全链路 / 耗时 / 幂等', () => {
       expect(second.clientInstallId).toBe(first.clientInstallId);
       expect(second.seededBookCount).toBe(0);
       expect(second.seedRan).toBe(false);
-      expect(second.schemaVersion).toBe(1);
+      expect(second.schemaVersion).toBe(2);
       expect(await countRows(driver, 'books')).toBe(3);
       expect(await countRows(driver, 'chapters')).toBeGreaterThanOrEqual(9);
       expect(await countRows(driver, 'questions')).toBeGreaterThanOrEqual(26);

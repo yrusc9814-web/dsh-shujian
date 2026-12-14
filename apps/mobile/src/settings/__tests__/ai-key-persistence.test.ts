@@ -8,14 +8,16 @@
  * - 「仅改模型名、密钥框留空」不误删既有密钥；
  * - 「清除密钥」后 `hasApiKey === false` 且安全存储同步删除。
  *
- * 本测试直接驱动设置页实际使用的编排 API（`readAiSettings` / `saveAiSettings`），
- * 与 `SettingsOverlay.handleSaveAi / handleClearKey` 的调用参数逐字一致。
+ * 本测试直接驱动设置页实际使用的编排 API（`readPublicAiSettings` / `saveAiSettings`），
+ * 与 `SettingsOverlay.handleSaveAi / handleClearKey` 的调用参数逐字一致；
+ * 明文密钥改用内部运行器口径的 `readAiSettings` 单独验证。
  */
 import { describe, expect, it } from 'vitest';
 
 import {
   AI_API_KEY_SECRET,
   readAiSettings,
+  readPublicAiSettings,
   saveAiSettings,
   type SecretKeyValueStore,
 } from '../../ai/ai-config-store';
@@ -80,6 +82,8 @@ describe('VAN-247 / 设置页 AI Key 重启持久与 SQLite 零明文', () => {
         model: 'gemini-2.5-flash',
         apiKey: SECRET_VALUE,
       });
+      // 编排 API 返回值脱敏：无 apiKey 键。
+      expect('apiKey' in saved).toBe(false);
       expect(saved.hasApiKey).toBe(true);
       expect(saved.provider).toBe('gemini');
       expect(saved.baseUrl).toBe('https://example.test/v1beta');
@@ -91,7 +95,15 @@ describe('VAN-247 / 设置页 AI Key 重启持久与 SQLite 零明文', () => {
       await driver.close();
       const reopened = await openNodeSqliteTestDriver(path);
       try {
-        // 同一安全存储（=同一台设备）→ 配置完整恢复。
+        // 同一安全存储（=同一台设备）→ 编排层配置完整恢复（脱敏快照）。
+        const restoredPublic = await readPublicAiSettings(reopened, secrets.store);
+        expect(restoredPublic.hasApiKey).toBe(true);
+        expect(restoredPublic.provider).toBe('gemini');
+        expect(restoredPublic.baseUrl).toBe('https://example.test/v1beta');
+        expect(restoredPublic.model).toBe('gemini-2.5-flash');
+        expect('apiKey' in restoredPublic).toBe(false);
+
+        // 内部运行器口径：明文密钥仍可读回。
         const restored = await readAiSettings(reopened, secrets.store);
         expect(restored.hasApiKey).toBe(true);
         expect(restored.provider).toBe('gemini');
@@ -101,7 +113,7 @@ describe('VAN-247 / 设置页 AI Key 重启持久与 SQLite 零明文', () => {
 
         // 换一个空白安全存储（=Key 被系统清掉）→ 只回落「无 Key」，配置仍在。
         const noSecrets = createMemorySecretStore();
-        const withoutKey = await readAiSettings(reopened, noSecrets.store);
+        const withoutKey = await readPublicAiSettings(reopened, noSecrets.store);
         expect(withoutKey.hasApiKey).toBe(false);
         expect(withoutKey.provider).toBe('gemini');
         expect(withoutKey.model).toBe('gemini-2.5-flash');
@@ -167,7 +179,9 @@ describe('VAN-247 / 设置页 AI Key 重启持久与 SQLite 零明文', () => {
       expect(next.hasApiKey).toBe(true);
       expect(next.provider).toBe('anthropic');
       expect(next.model).toBe('claude-sonnet-4-5');
+      // 密钥框留空不误删：安全存储里明文仍在，内部口径可读回。
       expect(secrets.dump()[AI_API_KEY_SECRET]).toBe(SECRET_VALUE);
+      expect((await readAiSettings(driver, secrets.store)).apiKey).toBe(SECRET_VALUE);
     } finally {
       await driver.close();
       fs.rmSync(path, { force: true });
@@ -187,9 +201,11 @@ describe('VAN-247 / 设置页 AI Key 重启持久与 SQLite 零明文', () => {
       });
       const cleared = await saveAiSettings(driver, secrets.store, { apiKey: '' });
       expect(cleared.hasApiKey).toBe(false);
+      expect('apiKey' in cleared).toBe(false);
       expect(cleared.provider).toBe('openai_compatible');
       expect(cleared.model).toBe('gpt-4o-mini');
       expect(secrets.dump()[AI_API_KEY_SECRET]).toBeUndefined();
+      expect((await readAiSettings(driver, secrets.store)).apiKey).toBe('');
 
       const metaHits = await driver.getFirst<{ readonly count: number }>(
         "SELECT COUNT(*) AS count FROM app_meta WHERE value LIKE '%sk-glint-secret-9999%'",
@@ -205,12 +221,12 @@ describe('VAN-247 / 设置页 AI Key 重启持久与 SQLite 零明文', () => {
     const { driver, path } = await openFileDriver();
     const fs = loadNodeFs();
     try {
-      const settings = await readAiSettings(driver, createMemorySecretStore().store);
+      const settings = await readPublicAiSettings(driver, createMemorySecretStore().store);
       expect(settings.hasApiKey).toBe(false);
       expect(settings.provider).toBe('openai_compatible');
       expect(settings.baseUrl).toBe('');
       expect(settings.model).toBe('');
-      expect(settings.apiKey).toBe('');
+      expect('apiKey' in settings).toBe(false);
     } finally {
       await driver.close();
       fs.rmSync(path, { force: true });

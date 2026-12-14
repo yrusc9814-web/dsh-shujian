@@ -83,6 +83,64 @@ interface ExistingQuestionRow {
   readonly id: string;
   readonly content_hash: string;
   readonly archived: number;
+  readonly sort_order: number;
+  readonly aligned_chapter_index: number | null;
+  readonly aligned_paragraph_index: number | null;
+  readonly alignment_status: string;
+}
+
+/** 已有书籍的完整元数据快照（快速幂等比对用）。 */
+interface ExistingBookMetadataRow {
+  readonly title: string;
+  readonly author: string;
+  readonly subtitle: string | null;
+  readonly summary: string | null;
+  readonly kind: string;
+  readonly cover_hue: string | null;
+  readonly cover_motif: string | null;
+  readonly chapter_count: number;
+  readonly question_count: number;
+  readonly card_count: number;
+}
+
+/** 已有附属集合的行快照（快速幂等比对用，列与写入时的映射一一对应）。 */
+interface ExistingCardRow {
+  readonly id: string;
+  readonly archived: number;
+  readonly sort_order: number;
+  readonly title: string;
+  readonly front_trigger: string;
+  readonly back_insight: string;
+  readonly common_pitfall: string | null;
+  readonly action_step: string | null;
+  readonly chapter_index: number | null;
+  readonly evidence_quote: string | null;
+  readonly evidence_chapter_index: number | null;
+  readonly evidence_paragraph_index: number | null;
+  readonly related_question_ids_json: string;
+}
+
+interface ExistingInspirationRow {
+  readonly id: string;
+  readonly archived: number;
+  readonly sort_order: number;
+  readonly quote: string;
+  readonly note: string | null;
+  readonly chapter_index: number | null;
+  readonly evidence_chapter_index: number | null;
+  readonly evidence_paragraph_index: number | null;
+}
+
+interface ExistingScenarioRow {
+  readonly id: string;
+  readonly archived: number;
+  readonly sort_order: number;
+  readonly title: string;
+  readonly context: string;
+  readonly opponent_opening: string;
+  readonly goal: string;
+  readonly rubric_json: string | null;
+  readonly related_card_id: string | null;
 }
 
 /** 统计段落的字符数（按 Unicode 码点计，中文一字一符）。 */
@@ -225,9 +283,28 @@ interface QuestionColumns {
   readonly contentHash: string;
 }
 
+/**
+ * 题目对齐缓存的期望值：`questionColumns` 与快速幂等比对共用。
+ *
+ * 两处必须同源，否则「快速路径认为没变、正式路径却会写不同值」会导致
+ * 落点漂移或永久不修复。
+ */
+function expectedQuestionAlignment(question: BookPackQuestion): {
+  readonly chapter: number | null;
+  readonly paragraph: number | null;
+  readonly status: 'direct' | 'unaligned';
+} {
+  const evidence = locatorIndexes(question.evidenceLocator);
+  return {
+    chapter: evidence.chapter,
+    paragraph: evidence.paragraph,
+    status: evidence.chapter === null ? 'unaligned' : 'direct',
+  };
+}
+
 function questionColumns(question: BookPackQuestion, contentHash: string): QuestionColumns {
   const evidence = locatorIndexes(question.evidenceLocator);
-  const aligned = evidence.chapter !== null ? 'direct' : 'unaligned';
+  const aligned = expectedQuestionAlignment(question);
   let optionsJson: string | null = null;
   let correctOptionIndex: number | null = null;
   let correctBoolean: number | null = null;
@@ -252,9 +329,9 @@ function questionColumns(question: BookPackQuestion, contentHash: string): Quest
     chapterIndex: question.chapterIndex ?? null,
     evidenceChapterIndex: evidence.chapter,
     evidenceParagraphIndex: evidence.paragraph,
-    alignedChapterIndex: evidence.chapter,
-    alignedParagraphIndex: evidence.paragraph,
-    alignmentStatus: aligned,
+    alignedChapterIndex: aligned.chapter,
+    alignedParagraphIndex: aligned.paragraph,
+    alignmentStatus: aligned.status,
     contentHash,
   };
 }
@@ -406,11 +483,21 @@ function packQuestionHash(question: BookPackQuestion): string {
   return question.contentHash ?? '';
 }
 
-/** 同版本重放且全部哈希一致时返回 true（快速幂等跳过）。 */
+/**
+ * 同版本重放且全部内容一致时返回 true（快速幂等跳过）。
+ *
+ * 快速路径必须与「正式升级路径会写下的全部内容」等价：书籍元数据、
+ * 章节顺序、题目顺序、知识卡 / 灵感 / 对练剧本的数量与关键内容，
+ * 任一有变都返回 false 走正式路径（绝不漏更新卡片 / 灵感 / 剧本或排序）。
+ */
 function isFastIdempotentReplay(
   pack: BookPack,
   existingChapters: readonly ExistingChapterRow[],
   existingQuestions: readonly ExistingQuestionRow[],
+  existingBook: ExistingBookMetadataRow,
+  existingCards: readonly ExistingCardRow[],
+  existingInspirations: readonly ExistingInspirationRow[],
+  existingScenarios: readonly ExistingScenarioRow[],
 ): boolean {
   const activeChapters = existingChapters.filter((row) => row.archived === 0);
   const activeQuestions = existingQuestions.filter((row) => row.archived === 0);
@@ -421,27 +508,178 @@ function isFastIdempotentReplay(
   if (activeQuestions.length !== pack.questions.length) {
     return false;
   }
-  const chapterHashes = new Map<string, string>();
-  for (const row of activeChapters) {
-    chapterHashes.set(row.id, row.content_hash);
+  // 书籍元数据有变 → 必须走正式升级路径，绝不静默保留旧书名 / 旧封面。
+  if (
+    existingBook.title !== pack.book.title ||
+    existingBook.author !== pack.book.author ||
+    existingBook.kind !== pack.book.kind ||
+    existingBook.subtitle !== nullableString(pack.book.subtitle) ||
+    existingBook.summary !== nullableString(pack.book.summary) ||
+    existingBook.cover_hue !== nullableString(pack.book.cover?.hue) ||
+    existingBook.cover_motif !== nullableString(pack.book.cover?.motif)
+  ) {
+    return false;
   }
+  // 章节：顺序（chapter_index）与内容哈希都必须一致。
   for (const chapter of incomingChapters) {
-    if (chapterHashes.get(chapter.id) !== packChapterHash(chapter)) {
+    const row = activeChapters.find((entry) => entry.id === chapter.id);
+    if (row === undefined) {
+      return false;
+    }
+    if (row.chapter_index !== chapter.index || row.content_hash !== packChapterHash(chapter)) {
       return false;
     }
   }
-  const questionHashes = new Map<string, string>();
-  for (const row of activeQuestions) {
-    questionHashes.set(row.id, row.content_hash);
+  // 题目：内容哈希（含判分字段）、排序位与对齐缓存都必须一致。
+  // 对齐缓存不一致时走正式路径，让 `insertQuestion` 的 upsert 把 `aligned_*`
+  // 与 `alignment_status` 重新写正，绝不留在「哈希没变但落点脏了」的状态。
+  const questionRows = new Map(activeQuestions.map((row) => [row.id, row]));
+  for (let index = 0; index < pack.questions.length; index += 1) {
+    const question = pack.questions[index];
+    if (question === undefined) {
+      continue;
+    }
+    const row = questionRows.get(question.id);
+    if (row === undefined) {
+      return false;
+    }
+    if (row.content_hash !== packQuestionHash(question) || row.sort_order !== index) {
+      return false;
+    }
+    const expected = expectedQuestionAlignment(question);
+    if (
+      row.aligned_chapter_index !== expected.chapter ||
+      row.aligned_paragraph_index !== expected.paragraph ||
+      row.alignment_status !== expected.status
+    ) {
+      return false;
+    }
   }
-  for (const question of pack.questions) {
-    if (questionHashes.get(question.id) !== packQuestionHash(question)) {
+  // 书籍计数列（正式路径每次都会重写）也必须一致，否则走正式路径修正。
+  if (
+    existingBook.chapter_count !== incomingChapters.length ||
+    existingBook.question_count !== pack.questions.length ||
+    existingBook.card_count !== pack.knowledgeCards.length
+  ) {
+    return false;
+  }
+  // 附属集合：活跃数量、顺序与关键内容任一有变即走正式路径。
+  return (
+    cardsMatch(existingCards, pack.knowledgeCards) &&
+    inspirationsMatch(existingInspirations, pack.inspirations) &&
+    scenariosMatch(existingScenarios, pack.roleplayScenarios)
+  );
+}
+
+/** 知识卡：活跃数量 + sort_order + 关键内容列全部一致。 */
+function cardsMatch(
+  existing: readonly ExistingCardRow[],
+  incoming: readonly BookPackKnowledgeCard[],
+): boolean {
+  const active = existing.filter((row) => row.archived === 0);
+  if (active.length !== incoming.length) {
+    return false;
+  }
+  const byOrder = new Map(active.map((row) => [row.sort_order, row]));
+  for (let index = 0; index < incoming.length; index += 1) {
+    const row = byOrder.get(index);
+    const card = incoming[index];
+    if (row === undefined || card === undefined) {
+      return false;
+    }
+    const evidence = locatorIndexes(card.evidenceLocator);
+    if (
+      row.id !== card.id ||
+      row.title !== card.title ||
+      row.front_trigger !== card.frontTrigger ||
+      row.back_insight !== card.backInsight ||
+      row.common_pitfall !== nullableString(card.commonPitfall) ||
+      row.action_step !== nullableString(card.actionStep) ||
+      row.chapter_index !== (card.chapterIndex ?? null) ||
+      row.evidence_quote !== nullableString(card.evidenceQuote) ||
+      row.evidence_chapter_index !== evidence.chapter ||
+      row.evidence_paragraph_index !== evidence.paragraph ||
+      row.related_question_ids_json !== JSON.stringify(card.relatedQuestionIds ?? [])
+    ) {
       return false;
     }
   }
   return true;
 }
 
+/** 灵感：活跃数量 + sort_order + 关键内容列全部一致。 */
+function inspirationsMatch(
+  existing: readonly ExistingInspirationRow[],
+  incoming: BookPack['inspirations'],
+): boolean {
+  const active = existing.filter((row) => row.archived === 0);
+  if (active.length !== incoming.length) {
+    return false;
+  }
+  const byOrder = new Map(active.map((row) => [row.sort_order, row]));
+  for (let index = 0; index < incoming.length; index += 1) {
+    const row = byOrder.get(index);
+    const inspiration = incoming[index];
+    if (row === undefined || inspiration === undefined) {
+      return false;
+    }
+    const evidence = locatorIndexes(inspiration.evidenceLocator);
+    if (
+      row.id !== inspiration.id ||
+      row.quote !== inspiration.quote ||
+      row.note !== nullableString(inspiration.note) ||
+      row.chapter_index !== (inspiration.chapterIndex ?? null) ||
+      row.evidence_chapter_index !== evidence.chapter ||
+      row.evidence_paragraph_index !== evidence.paragraph
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** 对练剧本：活跃数量 + sort_order + 关键内容列全部一致。 */
+function scenariosMatch(
+  existing: readonly ExistingScenarioRow[],
+  incoming: BookPack['roleplayScenarios'],
+): boolean {
+  const active = existing.filter((row) => row.archived === 0);
+  if (active.length !== incoming.length) {
+    return false;
+  }
+  const byOrder = new Map(active.map((row) => [row.sort_order, row]));
+  for (let index = 0; index < incoming.length; index += 1) {
+    const row = byOrder.get(index);
+    const scenario = incoming[index];
+    if (row === undefined || scenario === undefined) {
+      return false;
+    }
+    if (
+      row.id !== scenario.id ||
+      row.title !== scenario.title ||
+      row.context !== scenario.context ||
+      row.opponent_opening !== scenario.opponentOpening ||
+      row.goal !== scenario.goal ||
+      row.rubric_json !== (scenario.rubric === undefined ? null : JSON.stringify(scenario.rubric)) ||
+      row.related_card_id !== nullableString(scenario.relatedCardId)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * 阶段 2：改写章节正文。
+ *
+ * 红线（M3.5-A / M-04）：这里**不**把 `archived` 置 0。归档章改内容后必须
+ * 等阶段 3 把所有旧活跃章平移到 `parkOffset` 腾空正式序号、阶段 4 再统一
+ * `chapter_index = ?` + `archived = 0` 落定，否则「旧序号已被别的章占用」
+ * 时立即复活会撞 `idx_chapters_active_index` 唯一索引。
+ *
+ * 划线摘挂按「旧章序号 + 旧内容哈希」精确匹配：绝不误伤其它章，也绝不
+ * 把旧划线硬挂到新段落。
+ */
 async function updateChangedChapter(
   tx: SqliteTransactionExecutor,
   bookId: string,
@@ -449,8 +687,6 @@ async function updateChangedChapter(
   previous: { readonly chapterIndex: number; readonly contentHash: string },
   nowMs: number,
 ): Promise<number> {
-  // 先按「旧章序号 + 旧内容哈希」精确摘挂该章既有划线：
-  // 绝不按纯序号误伤其它章，也绝不把旧划线硬挂到新段落。
   const detached = await tx.run(
     `UPDATE highlights
         SET detached_to_chapter_summary = 1, updated_at_ms = ?
@@ -461,7 +697,7 @@ async function updateChangedChapter(
   await tx.run(
     `UPDATE chapters
         SET title = ?, paragraphs_json = ?, paragraph_count = ?, char_count = ?,
-            content_hash = ?, archived = 0
+            content_hash = ?
       WHERE book_id = ? AND id = ?`,
     [
       chapter.title,
@@ -476,21 +712,31 @@ async function updateChangedChapter(
   return detached.changes;
 }
 
+/**
+ * 更新一道「内容已变」的题目并标 `stale = 1`（保留历史作答作为事实）。
+ *
+ * 必须同步写 `type` / `sort_order`：同 id 题目变更题型或顺序后如果只改正文，
+ * 会留下「半新半旧」的脏行（题型与实际判分字段不匹配、排序错位）。
+ */
 async function updateStaleQuestion(
   tx: SqliteTransactionExecutor,
   bookId: string,
   question: BookPackQuestion,
+  sortOrder: number,
 ): Promise<void> {
   const columns = questionColumns(question, packQuestionHash(question));
   await tx.run(
     `UPDATE questions
-        SET prompt = ?, options_json = ?, correct_option_index = ?, correct_boolean = ?,
-            rubric_json = ?, reference_answer = ?, explanation = ?, evidence_quote = ?,
+        SET sort_order = ?, type = ?, prompt = ?, options_json = ?,
+            correct_option_index = ?, correct_boolean = ?, rubric_json = ?,
+            reference_answer = ?, explanation = ?, evidence_quote = ?,
             chapter_index = ?, evidence_chapter_index = ?, evidence_paragraph_index = ?,
             aligned_chapter_index = ?, aligned_paragraph_index = ?, alignment_status = ?,
             content_hash = ?, stale = 1, archived = 0
       WHERE book_id = ? AND id = ?`,
     [
+      sortOrder,
+      question.type,
       columns.prompt,
       columns.optionsJson,
       columns.correctOptionIndex,
@@ -672,6 +918,50 @@ async function syncSideCollections(
 }
 
 /**
+ * 阶段 5（M3.5-A / M-07）：把「正文未变」章节上的既有划线推进到新版书包。
+ *
+ * 仅修题目错别字 / 新增知识卡时章节正文完全没变，这些划线必须继续稳稳锚定
+ * 在段落上。判定标准与 `isAnchoredHighlight` 同口径：未软删 + 未脱离正文 +
+ * 章节内容哈希一致；若章节只是发生了重排（id 与 content_hash 均未变），
+ * 也按稳定章节把 `chapter_index` 与 `pack_version` 一并迁移对齐。
+ */
+async function syncUnchangedChapterHighlights(
+  tx: SqliteTransactionExecutor,
+  input: {
+    readonly bookId: string;
+    readonly plan: BookPackUpgradePlan;
+    readonly existingChapters: readonly ExistingChapterRow[];
+    readonly incomingChapters: ReadonlyMap<string, BookPackChapter>;
+    readonly packId: string;
+    readonly packVersion: number;
+    readonly nowMs: number;
+  },
+): Promise<void> {
+  for (const entry of input.plan.chapters) {
+    if (entry.status !== 'unchanged') {
+      continue;
+    }
+    const chapter = input.incomingChapters.get(entry.id);
+    if (chapter === undefined) {
+      continue;
+    }
+    const previous = input.existingChapters.find((row) => row.id === entry.id);
+    const contentHash = packChapterHash(chapter);
+    // 双保险：哈希必须逐字节未变，否则不迁移（此类章已由阶段 2 摘挂）。
+    if (previous !== undefined && previous.content_hash !== contentHash) {
+      continue;
+    }
+    await tx.run(
+      `UPDATE highlights
+          SET pack_id = ?, pack_version = ?, chapter_index = ?, updated_at_ms = ?
+        WHERE book_id = ? AND chapter_content_hash = ?
+          AND deleted_at_ms IS NULL AND detached_to_chapter_summary = 0`,
+      [input.packId, input.packVersion, chapter.index, input.nowMs, input.bookId, contentHash],
+    );
+  }
+}
+
+/**
  * 解析并导入 / 升级一本书包（单事务、幂等）。
  *
  * @throws ZodError 书包结构非法；BookPackUpgradeError 版本降级；
@@ -729,13 +1019,49 @@ export async function upsertBookPack(
       [bookId],
     );
     const existingQuestionRows = await tx.getAll<ExistingQuestionRow>(
-      'SELECT id, content_hash, archived FROM questions WHERE book_id = ?',
+      `SELECT id, content_hash, archived, sort_order,
+              aligned_chapter_index, aligned_paragraph_index, alignment_status
+         FROM questions WHERE book_id = ?`,
+      [bookId],
+    );
+    const existingMetadata = await tx.getFirst<ExistingBookMetadataRow>(
+      `SELECT title, author, subtitle, summary, kind, cover_hue, cover_motif,
+              chapter_count, question_count, card_count
+         FROM books WHERE id = ?`,
+      [bookId],
+    );
+    const existingCards = await tx.getAll<ExistingCardRow>(
+      `SELECT id, archived, sort_order, title, front_trigger, back_insight,
+              common_pitfall, action_step, chapter_index, evidence_quote,
+              evidence_chapter_index, evidence_paragraph_index, related_question_ids_json
+         FROM knowledge_cards WHERE book_id = ?`,
+      [bookId],
+    );
+    const existingInspirations = await tx.getAll<ExistingInspirationRow>(
+      `SELECT id, archived, sort_order, quote, note, chapter_index,
+              evidence_chapter_index, evidence_paragraph_index
+         FROM inspirations WHERE book_id = ?`,
+      [bookId],
+    );
+    const existingScenarios = await tx.getAll<ExistingScenarioRow>(
+      `SELECT id, archived, sort_order, title, context, opponent_opening, goal,
+              rubric_json, related_card_id
+         FROM roleplay_scenarios WHERE book_id = ?`,
       [bookId],
     );
 
     if (
       existing.pack_version === pack.packVersion &&
-      isFastIdempotentReplay(pack, existingChapterRows, existingQuestionRows)
+      existingMetadata !== null &&
+      isFastIdempotentReplay(
+        pack,
+        existingChapterRows,
+        existingQuestionRows,
+        existingMetadata,
+        existingCards,
+        existingInspirations,
+        existingScenarios,
+      )
     ) {
       return {
         bookId,
@@ -860,7 +1186,7 @@ export async function upsertBookPack(
       } else if (entry.status === 'stale') {
         const question = incomingQuestions.get(entry.id);
         if (question !== undefined) {
-          await updateStaleQuestion(tx, bookId, question);
+          await updateStaleQuestion(tx, bookId, question, questionOrder.get(entry.id) ?? 0);
         }
       } else if (entry.status === 'added') {
         const question = incomingQuestions.get(entry.id);
@@ -874,15 +1200,49 @@ export async function upsertBookPack(
           );
         }
       } else {
-        // unchanged：保留历史作答与复习进度；仅同步排序位，并复活可能归档的同 id 题。
-        await tx.run(
-          'UPDATE questions SET sort_order = ?, stale = 0, archived = 0 WHERE book_id = ? AND id = ?',
-          [questionOrder.get(entry.id) ?? 0, bookId, entry.id],
-        );
+        // unchanged：保留历史作答与复习进度；同步排序位、对齐缓存，并复活可能归档的同 id 题。
+        // `aligned_*` 必须一并写正：否则历史脏落点会在同版本重放后永久留存。
+        const question = incomingQuestions.get(entry.id);
+        const alignment =
+          question === undefined
+            ? null
+            : expectedQuestionAlignment(question);
+        if (alignment === null) {
+          await tx.run(
+            'UPDATE questions SET sort_order = ?, stale = 0, archived = 0 WHERE book_id = ? AND id = ?',
+            [questionOrder.get(entry.id) ?? 0, bookId, entry.id],
+          );
+        } else {
+          await tx.run(
+            `UPDATE questions
+                SET sort_order = ?, aligned_chapter_index = ?, aligned_paragraph_index = ?,
+                    alignment_status = ?, stale = 0, archived = 0
+              WHERE book_id = ? AND id = ?`,
+            [
+              questionOrder.get(entry.id) ?? 0,
+              alignment.chapter,
+              alignment.paragraph,
+              alignment.status,
+              bookId,
+              entry.id,
+            ],
+          );
+        }
       }
     }
 
     await syncSideCollections(tx, pack, bookId);
+
+    // 阶段 5（M3.5-A / M-07）：未变正文章节上的既有划线推进书包版本。
+    await syncUnchangedChapterHighlights(tx, {
+      bookId,
+      plan,
+      existingChapters: existingChapterRows,
+      incomingChapters,
+      packId: pack.packId,
+      packVersion: pack.packVersion,
+      nowMs,
+    });
 
     await tx.run(
       `UPDATE books

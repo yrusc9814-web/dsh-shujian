@@ -438,16 +438,16 @@ describe('executeAtomicSyncWrite：失败路径 B（先写业务表，后入队�
   });
 });
 
-describe('嵌套事务 / SAVEPOINT', () => {
-  it('内层事务抛错只回滚内层，外层继续提交', async () => {
+describe('嵌套事务 / SAVEPOINT（M3.5-A 显式契约）', () => {
+  it('内层 withSavepoint 抛错只回滚内层，外层继续提交', async () => {
     const driver = await prepareDriver();
     try {
       const result = await driver.withTransaction(async (tx) => {
         await tx.run(
           `INSERT INTO app_meta (key, value, updated_at_ms) VALUES ('outer', 'kept', 1)`,
         );
-        const innerError = await driver
-          .withTransaction(async (innerTx) => {
+        const innerError = await tx
+          .withSavepoint(async (innerTx) => {
             await innerTx.run(
               `INSERT INTO app_meta (key, value, updated_at_ms) VALUES ('inner', 'rolled-back', 1)`,
             );
@@ -468,14 +468,14 @@ describe('嵌套事务 / SAVEPOINT', () => {
     }
   });
 
-  it('嵌套事务内业务写入 + outbox 入队，外层 rollback 时一并回滚', async () => {
+  it('事务内 executeAtomicSyncWrite(tx) 走 savepoint，外层 rollback 时一并回滚', async () => {
     const driver = await prepareDriver();
     try {
       await expect(
-        driver.withTransaction(async () => {
-          await executeAtomicSyncWrite(driver, async ({ tx, enqueueSyncEvent, nowMs }) => {
+        driver.withTransaction(async (tx) => {
+          await executeAtomicSyncWrite(tx, async ({ tx: inner, enqueueSyncEvent, nowMs }) => {
             const { event, localSeq } = await enqueueSyncEvent(quizDraft());
-            await insertQuizAttempt(tx, event, localSeq, nowMs);
+            await insertQuizAttempt(inner, event, localSeq, nowMs);
           });
           throw new Error('outer failed');
         }),
@@ -487,15 +487,43 @@ describe('嵌套事务 / SAVEPOINT', () => {
     }
   });
 
+  it('嵌套 savepoint 内 executeAtomicSyncWrite(tx) 局部回滚只撤销本笔', async () => {
+    const driver = await prepareDriver();
+    try {
+      await driver.withTransaction(async (tx) => {
+        await executeAtomicSyncWrite(tx, async ({ tx: inner, enqueueSyncEvent, nowMs }) => {
+          const { event, localSeq } = await enqueueSyncEvent(quizDraft('2026-12-13'));
+          await insertQuizAttempt(inner, event, localSeq, nowMs);
+        });
+        await tx
+          .withSavepoint(async (savepointTx) => {
+            await executeAtomicSyncWrite(
+              savepointTx,
+              async ({ tx: inner, enqueueSyncEvent, nowMs }) => {
+                const { event, localSeq } = await enqueueSyncEvent(quizDraft('2026-12-14'));
+                await insertQuizAttempt(inner, event, localSeq, nowMs);
+              },
+            );
+            throw new Error('savepoint failed');
+          })
+          .catch(() => undefined);
+      });
+      expect(await countRows(driver, 'sync_outbox')).toBe(1);
+      expect(await countQueries(driver)).toBe(1);
+    } finally {
+      await driver.close();
+    }
+  });
+
   it('三层嵌套 savepoint 回滚互不影响', async () => {
     const driver = await prepareDriver();
     try {
       await driver.withTransaction(async (tx) => {
         await tx.run(`INSERT INTO app_meta VALUES ('l1', 'v', 1)`);
-        await driver.withTransaction(async (tx2) => {
+        await tx.withSavepoint(async (tx2) => {
           await tx2.run(`INSERT INTO app_meta VALUES ('l2', 'v', 1)`);
-          await driver
-            .withTransaction(async (tx3) => {
+          await tx2
+            .withSavepoint(async (tx3) => {
               await tx3.run(`INSERT INTO app_meta VALUES ('l3', 'v', 1)`);
               throw new Error('l3 fails');
             })
@@ -511,14 +539,21 @@ describe('嵌套事务 / SAVEPOINT', () => {
     }
   });
 
-  it('事务内绕过 tx 调用驱动顶层方法会被明确拒绝', async () => {
+  it('过期 tx 调用 withSavepoint 必须被拒绝（不允许跨事务续写）', async () => {
     const driver = await prepareDriver();
     try {
+      let stale: Parameters<Parameters<SqliteDriver['withTransaction']>[0]>[0] | null = null;
+      await driver.withTransaction(async (tx) => {
+        stale = tx;
+      });
+      const staleTx = stale as unknown as Parameters<
+        Parameters<SqliteDriver['withTransaction']>[0]
+      >[0];
       await expect(
-        driver.withTransaction(async () => {
-          await driver.run(`INSERT INTO app_meta VALUES ('bad', 'v', 1)`);
+        staleTx.withSavepoint(async () => {
+          await Promise.resolve();
         }),
-      ).rejects.toThrow(/事务进行中禁止调用 driver\.run/);
+      ).rejects.toThrow(/已超出当前事务作用域/);
       expect(await countRows(driver, 'app_meta')).toBe(0);
     } finally {
       await driver.close();

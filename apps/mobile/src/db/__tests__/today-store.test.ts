@@ -23,7 +23,8 @@ import { writeBookActionCheckin } from '../checkin-store';
 import { upsertBookPack } from '../book-pack-store';
 import type { SqliteDriver } from '../driver';
 import { runLocalMigrations } from '../migrations';
-import { listBookFavoriteHighlights } from '../highlight-store';
+import { listBookFavoriteHighlights, listChapterHighlights, upsertParagraphHighlight } from '../highlight-store';
+import { ackSyncOutboxEvents, countPendingSyncOutbox, recordPulledSyncEvents } from '../outbox';
 import { recordActiveReadingTime } from '../reader-store';
 import { DEMO_BOOK_PACKS } from '../demo-packs';
 import {
@@ -41,6 +42,14 @@ import {
 import { openNodeSqliteTestDriver } from './node-sqlite-driver';
 
 const AS_OF = '2026-12-14';
+/**
+ * 与 `AS_OF` 对齐的真实毫秒时间戳（上海 2026-12-14 10:00）。
+ *
+ * 旧单测用 1_700_001_000_000（= 2023-11-15）配 `localDate: 2026-12-14`，
+ * 会被 `clampScoringDate` 的 48 小时钳制拉回 2023 年，导致积分断言只是
+ * 「0 === 0」的假阳性。这里显式对齐，才能真实验证 +5 / +2 计分。
+ */
+const AS_OF_NOON_MS = Date.parse('2026-12-14T10:00:00+08:00');
 
 async function openDemoDriver(): Promise<SqliteDriver> {
   const driver = await openNodeSqliteTestDriver();
@@ -285,16 +294,16 @@ describe('VAN-247 / 积分与累计沉淀', () => {
       expect(book).not.toBeNull();
       const bookId = book?.id ?? '';
 
-      // 造两条真实业务写入：打卡 + 阅读 180s。
+      // 造两条真实业务写入：打卡（+5）+ 阅读 180s（+2），时间戳与 AS_OF 同一天。
       await writeBookActionCheckin(driver, '把书里的方法用在今天的会议里', {
         localDate: AS_OF,
-        nowMs: 1_700_001_000_000,
+        nowMs: AS_OF_NOON_MS,
       });
       await recordActiveReadingTime(driver, {
         bookId,
         localDate: AS_OF,
         deltaSeconds: TODAY_READING_TARGET_SECONDS,
-        nowMs: 1_700_001_100_000,
+        nowMs: AS_OF_NOON_MS + 60_000,
       });
 
       const records = await readOrderedRecordsForAssert(driver);
@@ -303,6 +312,9 @@ describe('VAN-247 / 积分与累计沉淀', () => {
       const weekly = computeWeeklyScoreSummary(events, toShanghaiWeekStart(AS_OF));
 
       const snapshot = await readTodaySnapshot(driver, { asOfLocalDate: AS_OF });
+      // 硬性断言真实分数：打卡 5 分 + 阅读 2 分 = 7 分（绝非 0===0 的假阳性）。
+      expect(snapshot.todayPoints).toBe(7);
+      expect(snapshot.weeklyPoints).toBe(7);
       expect(snapshot.todayPoints).toBe(
         daily.days.find((day) => day.scoringDate === AS_OF)?.points ?? 0,
       );
@@ -316,6 +328,352 @@ describe('VAN-247 / 积分与累计沉淀', () => {
       expect(snapshot.cumulative.understoodCardCount).toBe(0);
       expect(snapshot.activeBookCount).toBeGreaterThan(0);
       expect(snapshot.quickPracticeLimit).toBe(5);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('ack 后待推送归零，但持久账本里的历史分数与首答去重依然有效', async () => {
+    const driver = await openDemoDriver();
+    try {
+      await writeBookActionCheckin(driver, '确认后仍要保住这 5 分', {
+        localDate: AS_OF,
+        nowMs: AS_OF_NOON_MS,
+      });
+      expect(await countPendingSyncOutbox(driver)).toBe(1);
+
+      const pending = await driver.getAll<{ client_event_id: string }>(
+        `SELECT client_event_id FROM sync_outbox
+          WHERE origin = 'local' AND delivery_state = 'pending'`,
+      );
+      const eventId = pending[0]?.client_event_id ?? '';
+      expect(eventId.length).toBeGreaterThan(0);
+
+      await ackSyncOutboxEvents(driver, [
+        {
+          clientEventId: eventId,
+          ackedSeq: 11,
+          scoringDate: AS_OF,
+          receivedAtMs: AS_OF_NOON_MS + 1_000,
+        },
+      ]);
+
+      // 待推送归零，但事件绝不出队：积分仍然从持久账本重放出来。
+      expect(await countPendingSyncOutbox(driver)).toBe(0);
+      const snapshot = await readTodaySnapshot(driver, { asOfLocalDate: AS_OF });
+      expect(snapshot.todayPoints).toBe(7 - 2);
+      expect(snapshot.weeklyPoints).toBe(5);
+
+      const status = await readLocalSyncStatus(driver);
+      expect(status.pendingOutboxCount).toBe(0);
+      expect(status.ackedEventCount).toBe(1);
+
+      // 账本里事件仍在（origin = local / delivery_state = acked）。
+      const row = await driver.getFirst<{ origin: string; delivery_state: string }>(
+        'SELECT origin, delivery_state FROM sync_outbox WHERE client_event_id = ?',
+        [eventId],
+      );
+      expect(row).toEqual({ origin: 'local', delivery_state: 'acked' });
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('周日 23:59 作答、周一 00:01 服务端确认：冻结周归 0 分', async () => {
+    const driver = await openDemoDriver();
+    try {
+      // 2026-12-13 是周日；服务端在 2026-12-14（周一）00:01 才收到。
+      const sundayDate = '2026-12-13';
+      const mondayReceivedAtMs = Date.parse('2026-12-14T00:01:00+08:00');
+      const checkin = await writeBookActionCheckin(driver, '周日深夜打卡', {
+        localDate: sundayDate,
+        nowMs: Date.parse('2026-12-13T23:59:00+08:00'),
+      });
+
+      // 确认前置：未确认时按本地发生时间计 5 分。
+      const beforeAck = await readTodaySnapshot(driver, { asOfLocalDate: sundayDate });
+      expect(beforeAck.todayPoints).toBe(5);
+
+      await ackSyncOutboxEvents(driver, [
+        {
+          clientEventId: checkin.clientEventId,
+          ackedSeq: 21,
+          scoringDate: sundayDate,
+          receivedAtMs: mondayReceivedAtMs,
+        },
+      ]);
+
+      // 周一再看：上一自然周已冻结，该事件 0 分。
+      const frozen = await readTodaySnapshot(driver, { asOfLocalDate: '2026-12-14' });
+      expect(frozen.todayPoints).toBe(0);
+      expect(frozen.weeklyPoints).toBe(0);
+      const sunday = await readTodaySnapshot(driver, { asOfLocalDate: sundayDate });
+      expect(sunday.todayPoints).toBe(0);
+      expect(sunday.weeklyPoints).toBe(0);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('远端拉取事件计入积分、消耗首次答对名额，且待推送仍为 0', async () => {
+    const driver = await openDemoDriver();
+    try {
+      const remoteClientEventId = 'remote-quiz-1';
+      const remote = {
+        clientEventId: remoteClientEventId,
+        schemaVersion: 1 as const,
+        localDate: AS_OF,
+        historical: false,
+        type: 'quiz_attempt' as const,
+        payload: {
+          bookId: 'demo-card-note',
+          questionId: 'q-remote-1',
+          questionType: 'single_choice' as const,
+          status: 'graded' as const,
+          isCorrect: true,
+          aiScore: null,
+          selfRatedMastered: false,
+        },
+      };
+      await recordPulledSyncEvents(driver, [
+        {
+          event: remote,
+          serverSeq: 31,
+          scoringDate: AS_OF,
+          receivedAtMs: AS_OF_NOON_MS,
+        },
+      ]);
+
+      // 远端事件计入积分（客观题首次答对 +2），但不产生待推送任务。
+      const snapshot = await readTodaySnapshot(driver, { asOfLocalDate: AS_OF });
+      expect(snapshot.todayPoints).toBe(2);
+      expect(snapshot.weeklyPoints).toBe(2);
+      expect(await countPendingSyncOutbox(driver)).toBe(0);
+      expect((await readLocalSyncStatus(driver)).pendingOutboxCount).toBe(0);
+
+      // 幂等：同一条远端事件重复拉取不会二次计分。
+      await recordPulledSyncEvents(driver, [
+        {
+          event: remote,
+          serverSeq: 31,
+          scoringDate: AS_OF,
+          receivedAtMs: AS_OF_NOON_MS,
+        },
+      ]);
+      expect(
+        (await readTodaySnapshot(driver, { asOfLocalDate: AS_OF })).todayPoints,
+      ).toBe(2);
+
+      // 首次答对名额已被远端事件消耗：本机同题再答对不再计分。
+      await driver.run(
+        `INSERT INTO sync_outbox
+           (client_event_id, event_type, schema_version, local_date, historical,
+            payload_json, created_at_ms, origin, delivery_state)
+         VALUES ('local-dup-1', 'quiz_attempt', 1, ?, 0, ?, ?, 'local', 'pending')`,
+        [
+          AS_OF,
+          JSON.stringify({
+            bookId: 'demo-card-note',
+            questionId: 'q-remote-1',
+            questionType: 'single_choice',
+            status: 'graded',
+            isCorrect: true,
+            aiScore: null,
+            selfRatedMastered: false,
+          }),
+          AS_OF_NOON_MS + 5_000,
+        ],
+      );
+      expect(
+        (await readTodaySnapshot(driver, { asOfLocalDate: AS_OF })).todayPoints,
+      ).toBe(2);
+      expect(await countPendingSyncOutbox(driver)).toBe(1);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('今日页点亮收藏时保留既有用户批注与 sharedToClub=true（无损翻转）', async () => {
+    const driver = await openDemoDriver();
+    try {
+      const snapshot = await readTodaySnapshot(driver, { asOfLocalDate: AS_OF, rotationIndex: 0 });
+      const inspiration = snapshot.inspiration;
+      if (inspiration === null || inspiration.chapterIndex === null) {
+        throw new Error('演示书应存在可跳转的今日灵感');
+      }
+      const created = await upsertParagraphHighlight(driver, {
+        bookId: inspiration.bookId,
+        chapterIndex: inspiration.chapterIndex,
+        paragraphIndex: inspiration.paragraphIndex ?? 0,
+        quote: inspiration.quote,
+        note: '我自己的感悟。',
+        isFavorite: false,
+        sharedToClub: true,
+        localDate: AS_OF,
+        nowMs: AS_OF_NOON_MS,
+      });
+
+      const toggled = await toggleTodayInspirationFavorite(driver, {
+        bookId: inspiration.bookId,
+        chapterIndex: inspiration.chapterIndex,
+        paragraphIndex: inspiration.paragraphIndex,
+        quote: inspiration.quote,
+        localDate: AS_OF,
+        nowMs: AS_OF_NOON_MS + 1_000,
+      });
+      expect(toggled).toMatchObject({ kind: 'saved', highlightId: created.highlightId });
+
+      const row = await driver.getFirst<{ is_favorite: number; shared_to_club: number }>(
+        'SELECT is_favorite, shared_to_club FROM highlights WHERE id = ?',
+        [created.highlightId],
+      );
+      // 原用户批注与共享标记 100% 保留，只翻收藏位。
+      expect(row).toEqual({ is_favorite: 1, shared_to_club: 1 });
+      const note = await driver.getFirst<{ body: string }>(
+        "SELECT body FROM highlight_notes WHERE highlight_id = ? AND source = 'user' AND deleted_at_ms IS NULL",
+        [created.highlightId],
+      );
+      expect(note?.body).toBe('我自己的感悟。');
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('今日页取消收藏不删划线：阅读器里划线与双槽批注仍然完整', async () => {
+    const driver = await openDemoDriver();
+    try {
+      const snapshot = await readTodaySnapshot(driver, { asOfLocalDate: AS_OF, rotationIndex: 0 });
+      const inspiration = snapshot.inspiration;
+      if (inspiration === null || inspiration.chapterIndex === null) {
+        throw new Error('演示书应存在可跳转的今日灵感');
+      }
+      const created = await upsertParagraphHighlight(driver, {
+        bookId: inspiration.bookId,
+        chapterIndex: inspiration.chapterIndex,
+        paragraphIndex: inspiration.paragraphIndex ?? 0,
+        quote: inspiration.quote,
+        note: '取消收藏也要留住这句感悟。',
+        noteSource: 'user',
+        isFavorite: true,
+        localDate: AS_OF,
+        nowMs: AS_OF_NOON_MS,
+      });
+      await upsertParagraphHighlight(driver, {
+        bookId: inspiration.bookId,
+        chapterIndex: inspiration.chapterIndex,
+        paragraphIndex: inspiration.paragraphIndex ?? 0,
+        quote: inspiration.quote,
+        note: 'AI 伴读也要留住。',
+        noteSource: 'ai_companion',
+        highlightId: created.highlightId,
+        localDate: AS_OF,
+        nowMs: AS_OF_NOON_MS + 500,
+      });
+
+      const removed = await toggleTodayInspirationFavorite(driver, {
+        bookId: inspiration.bookId,
+        chapterIndex: inspiration.chapterIndex,
+        paragraphIndex: inspiration.paragraphIndex,
+        quote: inspiration.quote,
+        localDate: AS_OF,
+        nowMs: AS_OF_NOON_MS + 1_000,
+      });
+      expect(removed).toMatchObject({ kind: 'removed', highlightId: created.highlightId });
+
+      // 金句本不再显示，但阅读器里划线 + 双槽批注全部还在。
+      expect(await listBookFavoriteHighlights(driver)).toHaveLength(0);
+      const chapter = await listChapterHighlights(driver, {
+        bookId: inspiration.bookId,
+        chapterIndex: inspiration.chapterIndex,
+      });
+      const record = chapter.anchored.find((item) => item.id === created.highlightId);
+      expect(record).toBeDefined();
+      expect(record?.isFavorite).toBe(false);
+      expect(record?.notes.map((note) => note.source).sort()).toEqual(['ai_companion', 'user']);
+
+      // 最新事件载荷准确携带 isFavorite: false 与双槽内容。
+      const latest = await driver.getFirst<{ payload_json: string }>(
+        `SELECT payload_json FROM sync_outbox
+          WHERE event_type = 'highlight_upsert' ORDER BY local_seq DESC LIMIT 1`,
+      );
+      const payload = JSON.parse(latest?.payload_json ?? '{}') as Record<string, unknown>;
+      expect(payload['isFavorite']).toBe(false);
+      expect(payload['userNote']).toBe('取消收藏也要留住这句感悟。');
+      expect(payload['aiCompanionNote']).toBe('AI 伴读也要留住。');
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('未知 / 远端拉取事件的回执一律忽略，不写 ack 也不改投递状态', async () => {
+    const driver = await openDemoDriver();
+    try {
+      const checkin = await writeBookActionCheckin(driver, '本机真实事件', {
+        localDate: AS_OF,
+        nowMs: AS_OF_NOON_MS,
+      });
+      // 先把一条远端事件写进账本（origin = remote）。
+      await recordPulledSyncEvents(driver, [
+        {
+          event: {
+            clientEventId: 'remote-only-1',
+            schemaVersion: 1,
+            localDate: AS_OF,
+            historical: false,
+            type: 'action_checkin',
+            payload: { actionId: 'book_action', title: '远端打卡', sharedToClub: false },
+          },
+          serverSeq: 41,
+          scoringDate: AS_OF,
+          receivedAtMs: AS_OF_NOON_MS,
+        },
+      ]);
+      const before = await driver.getAll<{
+        readonly client_event_id: string;
+        readonly delivery_state: string;
+      }>('SELECT client_event_id, delivery_state FROM sync_outbox ORDER BY local_seq');
+
+      const applied = await ackSyncOutboxEvents(driver, [
+        // 完全不存在的事件。
+        { clientEventId: 'ghost-event', ackedSeq: 1, scoringDate: AS_OF, receivedAtMs: AS_OF_NOON_MS },
+        // 远端拉取事件不接受外部回执改写。
+        {
+          clientEventId: 'remote-only-1',
+          ackedSeq: 99,
+          scoringDate: AS_OF,
+          receivedAtMs: AS_OF_NOON_MS,
+        },
+      ]);
+      // 两条都被忽略：只有本机事件的那一条会是 0 变更。
+      expect(applied).toBe(0);
+      expect(
+        await driver.getFirst<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM sync_acked_events WHERE client_event_id IN ('ghost-event','remote-only-1')",
+        ),
+      ).toEqual({ n: 1 });
+      // 远端那条的 ack 保持 recordPulledSyncEvents 写入的值，未被 99 覆盖。
+      expect(
+        await driver.getFirst<{ acked_seq: number }>(
+          "SELECT acked_seq FROM sync_acked_events WHERE client_event_id = 'remote-only-1'",
+        ),
+      ).toEqual({ acked_seq: 41 });
+      expect(
+        await driver.getAll<{ client_event_id: string; delivery_state: string }>(
+          'SELECT client_event_id, delivery_state FROM sync_outbox ORDER BY local_seq',
+        ),
+      ).toEqual(before);
+
+      // 本机真实事件仍可正常确认。
+      expect(
+        await ackSyncOutboxEvents(driver, [
+          {
+            clientEventId: checkin.clientEventId,
+            ackedSeq: 42,
+            scoringDate: AS_OF,
+            receivedAtMs: AS_OF_NOON_MS,
+          },
+        ]),
+      ).toBe(1);
     } finally {
       await driver.close();
     }

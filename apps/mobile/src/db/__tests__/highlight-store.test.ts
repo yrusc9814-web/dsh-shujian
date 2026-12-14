@@ -15,6 +15,7 @@ import {
   listBookFavoriteHighlights,
   listChapterHighlights,
   softDeleteHighlight,
+  setHighlightFavorite,
   upsertParagraphHighlight,
 } from '../highlight-store';
 import type { SqliteDriver } from '../driver';
@@ -739,6 +740,366 @@ describe('ai_companion 批注槽位（VAN-243 扩展口）', () => {
       expect(edited.noteSummary).toBe(
         '改过的用户想法。\n\nAI 伴读：一张卡承担一件事，组合才灵活。',
       );
+    } finally {
+      await driver.close();
+    }
+  });
+});
+
+describe('M3.5-A：无损双槽批注 / 收藏隔离 / 单槽清空', () => {
+  /** 造一条「双槽 + 共享」的划线，返回其 id。 */
+  async function seedDualSlotHighlight(driver: SqliteDriver, bookId: string): Promise<string> {
+    const created = await upsertParagraphHighlight(driver, {
+      bookId,
+      chapterIndex: 0,
+      paragraphIndex: 1,
+      quote: '第二段：写下三个问题。',
+      note: '我的感悟：先问再读。',
+      sharedToClub: true,
+      localDate: LOCAL_DATE,
+      nowMs: 2_000,
+    });
+    await upsertParagraphHighlight(driver, {
+      bookId,
+      chapterIndex: 0,
+      paragraphIndex: 1,
+      quote: '第二段：写下三个问题。',
+      note: 'AI 伴读：问题要具体。',
+      noteSource: 'ai_companion',
+      highlightId: created.highlightId,
+      localDate: LOCAL_DATE,
+      nowMs: 3_000,
+    });
+    return created.highlightId;
+  }
+
+  it('取消收藏只翻收藏位：划线 + user / ai_companion 双槽 + 共享标记 100% 保留', async () => {
+    const { driver, bookId } = await openPackFixture();
+    try {
+      const highlightId = await seedDualSlotHighlight(driver, bookId);
+      expect(await listBookFavoriteHighlights(driver, bookId)).toHaveLength(1);
+
+      const result = await setHighlightFavorite(driver, {
+        highlightId,
+        isFavorite: false,
+        localDate: LOCAL_DATE,
+        nowMs: 4_000,
+      });
+      expect(result.updated).toBe(true);
+
+      // 金句本不再显示。
+      expect(await listBookFavoriteHighlights(driver, bookId)).toHaveLength(0);
+
+      // 阅读器章节里划线、双槽批注、共享标记全部完好。
+      const chapter = await listChapterHighlights(driver, { bookId, chapterIndex: 0 });
+      const record = chapter.anchored.find((item) => item.id === highlightId);
+      expect(record).toBeDefined();
+      expect(record?.isFavorite).toBe(false);
+      expect(record?.sharedToClub).toBe(true);
+      expect(record?.detachedToChapterSummary).toBe(false);
+      expect(record?.notes.map((note) => note.source).sort()).toEqual([
+        'ai_companion',
+        'user',
+      ]);
+      expect(record?.notes.find((note) => note.source === 'user')?.body).toBe(
+        '我的感悟：先问再读。',
+      );
+      expect(record?.notes.find((note) => note.source === 'ai_companion')?.body).toBe(
+        'AI 伴读：问题要具体。',
+      );
+
+      // 最新事件准确携带 isFavorite: false 与双槽非空批注。
+      const events = await readOutbox(driver);
+      const payload = JSON.parse(events[events.length - 1]?.payload_json ?? '{}') as Record<
+        string,
+        unknown
+      >;
+      expect(payload['isFavorite']).toBe(false);
+      expect(payload['userNote']).toBe('我的感悟：先问再读。');
+      expect(payload['aiCompanionNote']).toBe('AI 伴读：问题要具体。');
+      expect(payload['sharedToClub']).toBe(true);
+      expect(payload['note']).toBe('我的感悟：先问再读。\n\nAI 伴读：问题要具体。');
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('setHighlightFavorite 幂等：目标值已一致 / 不存在 / 已软删都 0 事件', async () => {
+    const { driver, bookId } = await openPackFixture();
+    try {
+      const created = await upsertParagraphHighlight(driver, {
+        bookId,
+        chapterIndex: 0,
+        paragraphIndex: 1,
+        quote: '第二段：写下三个问题。',
+        isFavorite: false,
+        localDate: LOCAL_DATE,
+        nowMs: 2_000,
+      });
+      const before = await readOutbox(driver);
+      expect(
+        await setHighlightFavorite(driver, {
+          highlightId: created.highlightId,
+          isFavorite: false,
+          localDate: LOCAL_DATE,
+          nowMs: 3_000,
+        }),
+      ).toEqual({ updated: false, clientEventId: null, localSeq: null });
+      expect(
+        await setHighlightFavorite(driver, {
+          highlightId: 'missing-id',
+          isFavorite: false,
+          localDate: LOCAL_DATE,
+          nowMs: 3_500,
+        }),
+      ).toEqual({ updated: false, clientEventId: null, localSeq: null });
+
+      await softDeleteHighlight(driver, {
+        highlightId: created.highlightId,
+        localDate: LOCAL_DATE,
+        nowMs: 4_000,
+      });
+      const afterDelete = await readOutbox(driver);
+      expect(
+        await setHighlightFavorite(driver, {
+          highlightId: created.highlightId,
+          isFavorite: true,
+          localDate: LOCAL_DATE,
+          nowMs: 5_000,
+        }),
+      ).toEqual({ updated: false, clientEventId: null, localSeq: null });
+      expect(await readOutbox(driver)).toHaveLength(afterDelete.length);
+      expect(afterDelete.length).toBe(before.length + 1);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('未传 note 时完全不动任何槽位；单槽清空绝不误伤另一槽', async () => {
+    const { driver, bookId } = await openPackFixture();
+    try {
+      const highlightId = await seedDualSlotHighlight(driver, bookId);
+
+      // 不传 note 只改收藏位：双槽原样保留。
+      await upsertParagraphHighlight(driver, {
+        bookId,
+        chapterIndex: 0,
+        paragraphIndex: 1,
+        quote: '第二段：写下三个问题。',
+        isFavorite: true,
+        highlightId,
+        localDate: LOCAL_DATE,
+        nowMs: 4_000,
+      });
+      let record = (
+        await listChapterHighlights(driver, { bookId, chapterIndex: 0 })
+      ).anchored.find((item) => item.id === highlightId);
+      expect(record?.notes).toHaveLength(2);
+
+      // 单清 user：ai_companion 保留。
+      await upsertParagraphHighlight(driver, {
+        bookId,
+        chapterIndex: 0,
+        paragraphIndex: 1,
+        quote: '第二段：写下三个问题。',
+        note: '   ',
+        noteSource: 'user',
+        highlightId,
+        localDate: LOCAL_DATE,
+        nowMs: 5_000,
+      });
+      record = (await listChapterHighlights(driver, { bookId, chapterIndex: 0 })).anchored.find(
+        (item) => item.id === highlightId,
+      );
+      expect(record?.notes.map((note) => note.source)).toEqual(['ai_companion']);
+      expect(record?.notes[0]?.body).toBe('AI 伴读：问题要具体。');
+
+      // 单清 ai_companion：user 不受影响。
+      await upsertParagraphHighlight(driver, {
+        bookId,
+        chapterIndex: 0,
+        paragraphIndex: 1,
+        quote: '第二段：写下三个问题。',
+        note: '我又写回来了。',
+        highlightId,
+        localDate: LOCAL_DATE,
+        nowMs: 6_000,
+      });
+      await upsertParagraphHighlight(driver, {
+        bookId,
+        chapterIndex: 0,
+        paragraphIndex: 1,
+        quote: '第二段：写下三个问题。',
+        note: null,
+        noteSource: 'ai_companion',
+        highlightId,
+        localDate: LOCAL_DATE,
+        nowMs: 7_000,
+      });
+      record = (await listChapterHighlights(driver, { bookId, chapterIndex: 0 })).anchored.find(
+        (item) => item.id === highlightId,
+      );
+      expect(record?.notes.map((note) => note.source)).toEqual(['user']);
+      expect(record?.notes[0]?.body).toBe('我又写回来了。');
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('批注正文含多空行时 userNote 与 aiCompanionNote 仍无损独立保留', async () => {
+    const { driver, bookId } = await openPackFixture();
+    try {
+      const userBody = '第一段感悟。\n\n第二段感悟。\n\n\n第三段感悟。';
+      const aiBody = 'AI 上句。\n\nAI 下句。';
+      const created = await upsertParagraphHighlight(driver, {
+        bookId,
+        chapterIndex: 2,
+        paragraphIndex: 0,
+        quote: '第一段：间隔复习。',
+        note: userBody,
+        localDate: LOCAL_DATE,
+        nowMs: 2_000,
+      });
+      await upsertParagraphHighlight(driver, {
+        bookId,
+        chapterIndex: 2,
+        paragraphIndex: 0,
+        quote: '第一段：间隔复习。',
+        note: aiBody,
+        noteSource: 'ai_companion',
+        highlightId: created.highlightId,
+        localDate: LOCAL_DATE,
+        nowMs: 3_000,
+      });
+
+      const events = await readOutbox(driver);
+      const payload = JSON.parse(events[events.length - 1]?.payload_json ?? '{}') as Record<
+        string,
+        unknown
+      >;
+      // trim 只去掉首尾空白，内部空行原样保留。
+      expect(payload['userNote']).toBe(userBody);
+      expect(payload['aiCompanionNote']).toBe(aiBody);
+      expect(payload['note']).toBe(`${userBody}\n\n${aiBody}`);
+
+      const record = (await listChapterHighlights(driver, { bookId, chapterIndex: 2 })).anchored[0];
+      expect(record?.notes.find((note) => note.source === 'user')?.body).toBe(userBody);
+      expect(record?.notes.find((note) => note.source === 'ai_companion')?.body).toBe(aiBody);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('Patch 语义：未传 isFavorite / sharedToClub 时保留既有值', async () => {
+    const { driver, bookId } = await openPackFixture();
+    try {
+      const created = await upsertParagraphHighlight(driver, {
+        bookId,
+        chapterIndex: 1,
+        paragraphIndex: 1,
+        quote: '第二段：卡片写三层。',
+        isFavorite: false,
+        sharedToClub: true,
+        localDate: LOCAL_DATE,
+        nowMs: 2_000,
+      });
+      const updated = await upsertParagraphHighlight(driver, {
+        bookId,
+        chapterIndex: 1,
+        paragraphIndex: 1,
+        quote: '第二段：卡片写三层。',
+        note: '只改想法。',
+        localDate: LOCAL_DATE,
+        nowMs: 3_000,
+      });
+      expect(updated.highlightId).toBe(created.highlightId);
+      expect(updated.isFavorite).toBe(false);
+      expect(updated.sharedToClub).toBe(true);
+      const row = await driver.getFirst<{ is_favorite: number; shared_to_club: number }>(
+        'SELECT is_favorite, shared_to_club FROM highlights WHERE id = ?',
+        [created.highlightId],
+      );
+      expect(row).toEqual({ is_favorite: 0, shared_to_club: 1 });
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('章节改写转历史后：金句本标记 anchored false，阅读器归入 summary', async () => {
+    const { driver, bookId } = await openPackFixture();
+    try {
+      await upsertParagraphHighlight(driver, {
+        bookId,
+        chapterIndex: 0,
+        paragraphIndex: 1,
+        quote: '第二段：写下三个问题。',
+        note: '旧版感悟。',
+        localDate: LOCAL_DATE,
+        nowMs: 2_000,
+      });
+      const before = await listBookFavoriteHighlights(driver, bookId);
+      expect(before[0]?.anchored).toBe(true);
+
+      // 升级书包并改掉第 1 章正文 → 旧划线转「本章批注汇总」。
+      const changed = V1_CHAPTERS.map((chapter) =>
+        chapter.id === 'hl-ch-1'
+          ? { ...chapter, paragraphs: ['全新第一段。', '全新第二段。', '全新第三段。'] }
+          : chapter,
+      );
+      await upsertBookPack(driver, buildPack({ packVersion: 2, chapters: changed }), {
+        sourceType: 'book_pack',
+        nowMs: 3_000,
+      });
+
+      const after = await listBookFavoriteHighlights(driver, bookId);
+      expect(after).toHaveLength(1);
+      expect(after[0]?.anchored).toBe(false);
+      expect(after[0]?.detachedToChapterSummary).toBe(true);
+      // 本体与批注绝不因为「脱离正文」而丢失。
+      expect(after[0]?.notes[0]?.body).toBe('旧版感悟。');
+
+      const chapter = await listChapterHighlights(driver, { bookId, chapterIndex: 0 });
+      expect(chapter.anchored).toHaveLength(0);
+      expect(chapter.summary).toHaveLength(1);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('成员 / 归档过滤：他人划线与已归档书的划线都不进金句本', async () => {
+    const { driver, bookId } = await openPackFixture();
+    try {
+      const own = await upsertParagraphHighlight(driver, {
+        bookId,
+        chapterIndex: 0,
+        paragraphIndex: 1,
+        quote: '第二段：写下三个问题。',
+        localDate: LOCAL_DATE,
+        nowMs: 2_000,
+      });
+      // 伪造一条他人划线（member_id 非空）。
+      await driver.run(
+        `INSERT INTO highlights (
+           id, book_id, member_id, chapter_index, paragraph_index, quote,
+           pack_id, pack_version, chapter_content_hash, detached_to_chapter_summary,
+           is_favorite, shared_to_club, client_event_id, server_seq,
+           deleted_at_ms, created_at_ms, updated_at_ms
+         ) VALUES ('other-member-hl', ?, 'member-x', 0, 1, '别人的划线',
+           NULL, NULL, 'hash', 0, 1, 0, 'evt-x', NULL, NULL, 100, 100)`,
+        [bookId],
+      );
+      const favorites = await listBookFavoriteHighlights(driver, bookId);
+      expect(favorites.map((item) => item.id)).toEqual([own.highlightId]);
+
+      // 书籍归档后整本划线都不再出现在金句本。
+      await driver.run('UPDATE books SET archived = 1 WHERE id = ?', [bookId]);
+      expect(await listBookFavoriteHighlights(driver, bookId)).toHaveLength(0);
+      const chapter = await listChapterHighlights(driver, { bookId, chapterIndex: 0 });
+      expect(chapter).toMatchObject({
+        anchored: [],
+        summary: [],
+        bookPackId: null,
+      });
     } finally {
       await driver.close();
     }

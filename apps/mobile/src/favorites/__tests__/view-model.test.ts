@@ -22,6 +22,7 @@ import {
   buildFavoriteBookFilters,
   canOpenFavoriteSource,
   favoriteCountLabel,
+  favoriteDetachedLabel,
   favoriteEmptyCopy,
   favoriteQuoteEyebrow,
   filterFavoriteQuotes,
@@ -49,6 +50,7 @@ function buildRecord(
     updatedAtMs: 1_700_000_000_000,
     notes: [],
     bookTitle: '默认书名',
+    anchored: true,
     ...overrides,
   };
 }
@@ -216,19 +218,40 @@ describe('favoriteCountLabel', () => {
 });
 
 describe('canOpenFavoriteSource', () => {
-  it('正常非负整数可跳原文', () => {
-    expect(canOpenFavoriteSource({ chapterIndex: 0, paragraphIndex: 0 })).toBe(true);
-    expect(canOpenFavoriteSource({ chapterIndex: 3, paragraphIndex: 12 })).toBe(true);
+  it('正常非负整数 + 仍锚定正文时可跳原文', () => {
+    expect(canOpenFavoriteSource({ chapterIndex: 0, paragraphIndex: 0, anchored: true })).toBe(true);
+    expect(canOpenFavoriteSource({ chapterIndex: 3, paragraphIndex: 12, anchored: true })).toBe(true);
   });
 
   it('负数不可跳', () => {
-    expect(canOpenFavoriteSource({ chapterIndex: -1, paragraphIndex: 0 })).toBe(false);
-    expect(canOpenFavoriteSource({ chapterIndex: 0, paragraphIndex: -1 })).toBe(false);
+    expect(canOpenFavoriteSource({ chapterIndex: -1, paragraphIndex: 0, anchored: true })).toBe(false);
+    expect(canOpenFavoriteSource({ chapterIndex: 0, paragraphIndex: -1, anchored: true })).toBe(false);
   });
 
   it('非整数不可跳', () => {
-    expect(canOpenFavoriteSource({ chapterIndex: 1.5, paragraphIndex: 0 })).toBe(false);
-    expect(canOpenFavoriteSource({ chapterIndex: 0, paragraphIndex: Number.NaN })).toBe(false);
+    expect(canOpenFavoriteSource({ chapterIndex: 1.5, paragraphIndex: 0, anchored: true })).toBe(
+      false,
+    );
+    expect(
+      canOpenFavoriteSource({ chapterIndex: 0, paragraphIndex: Number.NaN, anchored: true }),
+    ).toBe(false);
+  });
+
+  it('章节已改写 / 归档（anchored = false）时即便坐标合法也不可跳原文', () => {
+    expect(canOpenFavoriteSource({ chapterIndex: 0, paragraphIndex: 0, anchored: false })).toBe(
+      false,
+    );
+    expect(canOpenFavoriteSource({ chapterIndex: 2, paragraphIndex: 5, anchored: false })).toBe(
+      false,
+    );
+  });
+});
+
+describe('favoriteDetachedLabel', () => {
+  it('给出温和的历史收藏标记，绝不含报错口吻', () => {
+    const label = favoriteDetachedLabel();
+    expect(label).toBe('原文已更新 · 历史收藏');
+    expect(label).not.toMatch(/失败|错误|异常/u);
   });
 });
 

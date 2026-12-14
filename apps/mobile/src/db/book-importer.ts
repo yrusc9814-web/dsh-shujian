@@ -702,6 +702,53 @@ export async function bindQuestionPackToLocalBook(
   throwIfAborted(options.signal);
 
   await driver.withTransaction(async (tx) => {
+    // M3.5-A / M-21：耗时引文对齐结束、进入落库事务后**立刻二次校验**目标书状态。
+    // 对齐期间书可能已被归档、章节可能已被改内容 / 重排，绝不能拿过期快照盲写。
+    const freshBook = await tx.getFirst<{
+      readonly id: string;
+      readonly pack_id: string | null;
+      readonly pack_version: number | null;
+    }>(
+      'SELECT id, pack_id, pack_version FROM books WHERE id = ? AND archived = 0',
+      [localBookId],
+    );
+    if (freshBook === null) {
+      throw new ImportFlowError(
+        'import.pack_id_mismatch',
+        '这本书在题包对齐期间已被归档或移除，请重新选择后再试一次。',
+      );
+    }
+    if (freshBook.pack_id !== binding.pack_id || freshBook.pack_version !== binding.pack_version) {
+      throw new ImportFlowError(
+        'sync.content_changed',
+        '这本书在题包对齐期间发生了变化，请重新打开后再绑定一次。',
+      );
+    }
+    const freshChapters = await tx.getAll<{
+      readonly chapter_index: number;
+      readonly content_hash: string;
+    }>(
+      `SELECT chapter_index, content_hash FROM chapters
+        WHERE book_id = ? AND archived = 0 ORDER BY chapter_index ASC`,
+      [localBookId],
+    );
+    if (
+      freshChapters.length !== localChapters.length ||
+      freshChapters.some((row, index) => {
+        const previous = localChapters[index];
+        return (
+          previous === undefined ||
+          previous.index !== row.chapter_index ||
+          computeChapterHash(previous.title, previous.paragraphs) !== row.content_hash
+        );
+      })
+    ) {
+      throw new ImportFlowError(
+        'sync.content_changed',
+        '这本书的正文在题包对齐期间发生了变化，请重新打开后再绑定一次。',
+      );
+    }
+
     // 以本地章节作为「新旧同一套章节」：升级规划不会归档任何本地正文。
     const localChapterRefs = localChapters.map((chapter, index) => ({
       id: `local-ch-${index}`,
@@ -712,7 +759,7 @@ export async function bindQuestionPackToLocalBook(
       [localBookId],
     );
 
-    const upgraded = binding.pack_id === pack.packId;
+    const upgraded = freshBook.pack_id === pack.packId;
     if (!upgraded) {
       await archiveMissingQuestions(
         tx,
@@ -723,7 +770,7 @@ export async function bindQuestionPackToLocalBook(
       const plan = planBookPackUpgrade(
         {
           packId: pack.packId,
-          packVersion: binding.pack_version ?? 0,
+          packVersion: freshBook.pack_version ?? 0,
           chapters: localChapterRefs.map((chapter) => ({ ...chapter })),
           questions: existingQuestionRows.map((row) => ({
             id: row.id,
@@ -795,6 +842,23 @@ export async function bindQuestionPackToLocalBook(
     }
 
     await syncSideCollections(tx, localBookId, pack, alignedCards);
+
+    // M3.5-A / M-07：纯题包「版本升级」（章节正文一字未改）时，既有正文划线
+    // 必须继续锚定段落——把它们的 pack_id / pack_version 推进到新版题包。
+    //
+    // 只在版本升级路径执行，且只推进**已绑定书包**的划线：
+    // 本地导入书首次绑包时，原有划线的 `pack_id` 保持 NULL（`isAnchoredHighlight`
+    // 对双侧 packId 为 null 的情形只看哈希与段号），绝不把本地划线偷偷“升级”成
+    // 书包划线，避免语义漂移。
+    if (upgraded) {
+      await tx.run(
+        `UPDATE highlights
+            SET pack_id = ?, pack_version = ?, updated_at_ms = ?
+          WHERE book_id = ? AND pack_id IS NOT NULL
+            AND deleted_at_ms IS NULL AND detached_to_chapter_summary = 0`,
+        [pack.packId, pack.packVersion, nowMs, localBookId],
+      );
+    }
 
     await tx.run(
       `UPDATE books

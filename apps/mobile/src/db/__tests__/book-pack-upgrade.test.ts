@@ -251,6 +251,509 @@ async function prepareUpgradedBook(
   return { firstAction: first.action, upgradeAction: upgrade.action };
 }
 
+describe('M3.5-A：判分字段哈希 / 快路径完整性 / 归档复活 / 划线版本推进', () => {
+  /** 只含一道题的极简包（便于精确控制判分字段）。 */
+  function buildSingleQuestionPack(options: {
+    readonly packVersion: number;
+    readonly question: Record<string, unknown>;
+    readonly chapters?: readonly ChapterSpec[];
+    readonly knowledgeCards?: readonly unknown[];
+  }): unknown {
+    const chapters = options.chapters ?? V1_CHAPTERS;
+    return {
+      schemaVersion: '1.0',
+      packId: PACK_ID,
+      packVersion: options.packVersion,
+      book: {
+        title: '测试书包',
+        author: '测试作者',
+        kind: 'methodology',
+        cover: { hue: 'leaf', motif: 'stacked_bars' },
+      },
+      chapters: chapters.map((chapter) => ({
+        id: chapter.id,
+        index: chapter.index,
+        title: chapter.title,
+        paragraphs: [...chapter.paragraphs],
+      })),
+      knowledgeCards: options.knowledgeCards ?? [],
+      questions: [
+        {
+          evidenceQuote: chapters[0]?.paragraphs[0] ?? '',
+          chapterIndex: 0,
+          evidenceLocator: { chapterIndex: 0, paragraphIndex: 0 },
+          referenceAnswer: '参考答案',
+          explanation: '解析',
+          ...options.question,
+        },
+      ],
+      inspirations: [],
+      roleplayScenarios: [],
+    };
+  }
+
+  it('仅改判断题真值：哈希变化 → 识别 stale 且新真值生效', async () => {
+    const driver = await openNodeSqliteTestDriver();
+    try {
+      await runLocalMigrations(driver);
+      await upsertBookPack(
+        driver,
+        buildSingleQuestionPack({
+          packVersion: 1,
+          question: { id: 'q-tf', type: 'true_false', prompt: '判断题', correctAnswer: true },
+        }),
+        { nowMs: 1_000 },
+      );
+      const result = await upsertBookPack(
+        driver,
+        buildSingleQuestionPack({
+          packVersion: 2,
+          question: { id: 'q-tf', type: 'true_false', prompt: '判断题', correctAnswer: false },
+        }),
+        { nowMs: 2_000 },
+      );
+      expect(result.action).toBe('upgraded');
+      expect(result.summary.staleQuestions).toBe(1);
+      const row = await driver.getFirst<{ stale: number; correct_boolean: number }>(
+        'SELECT stale, correct_boolean FROM questions WHERE book_id = ? AND id = ?',
+        [PACK_ID, 'q-tf'],
+      );
+      expect(row).toEqual({ stale: 1, correct_boolean: 0 });
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('仅改单选正确项：哈希变化 → 识别 stale 且新正确项生效', async () => {
+    const driver = await openNodeSqliteTestDriver();
+    try {
+      await runLocalMigrations(driver);
+      const base = {
+        id: 'q-sc',
+        type: 'single_choice',
+        prompt: '单选题',
+        options: ['甲', '乙'],
+      } as const;
+      await upsertBookPack(
+        driver,
+        buildSingleQuestionPack({
+          packVersion: 1,
+          question: { ...base, correctOptionIndex: 0 },
+        }),
+        { nowMs: 1_000 },
+      );
+      const result = await upsertBookPack(
+        driver,
+        buildSingleQuestionPack({
+          packVersion: 2,
+          question: { ...base, correctOptionIndex: 1 },
+        }),
+        { nowMs: 2_000 },
+      );
+      expect(result.summary.staleQuestions).toBe(1);
+      const row = await driver.getFirst<{ stale: number; correct_option_index: number }>(
+        'SELECT stale, correct_option_index FROM questions WHERE book_id = ? AND id = ?',
+        [PACK_ID, 'q-sc'],
+      );
+      expect(row).toEqual({ stale: 1, correct_option_index: 1 });
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('仅改主观题 rubric：哈希变化 → 识别 stale 且新 rubric 落库', async () => {
+    const driver = await openNodeSqliteTestDriver();
+    try {
+      await runLocalMigrations(driver);
+      await upsertBookPack(
+        driver,
+        buildSingleQuestionPack({
+          packVersion: 1,
+          question: { id: 'q-sub', type: 'subjective', prompt: '主观题', rubric: ['要点一'] },
+        }),
+        { nowMs: 1_000 },
+      );
+      const result = await upsertBookPack(
+        driver,
+        buildSingleQuestionPack({
+          packVersion: 2,
+          question: {
+            id: 'q-sub',
+            type: 'subjective',
+            prompt: '主观题',
+            rubric: ['要点一', '要点二'],
+          },
+        }),
+        { nowMs: 2_000 },
+      );
+      expect(result.summary.staleQuestions).toBe(1);
+      const row = await driver.getFirst<{ stale: number; rubric_json: string }>(
+        'SELECT stale, rubric_json FROM questions WHERE book_id = ? AND id = ?',
+        [PACK_ID, 'q-sub'],
+      );
+      expect(row?.stale).toBe(1);
+      expect(JSON.parse(row?.rubric_json ?? '[]')).toEqual(['要点一', '要点二']);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('stale 题目变更题型时同步写 type，不留下半新半旧脏行', async () => {
+    const driver = await openNodeSqliteTestDriver();
+    try {
+      await runLocalMigrations(driver);
+      await upsertBookPack(
+        driver,
+        buildSingleQuestionPack({
+          packVersion: 1,
+          question: {
+            id: 'q-shift',
+            type: 'single_choice',
+            prompt: '题干不变但题型改了',
+            options: ['甲', '乙'],
+            correctOptionIndex: 1,
+          },
+        }),
+        { nowMs: 1_000 },
+      );
+      await upsertBookPack(
+        driver,
+        buildSingleQuestionPack({
+          packVersion: 2,
+          question: {
+            id: 'q-shift',
+            type: 'true_false',
+            prompt: '题干不变但题型改了',
+            correctAnswer: true,
+          },
+        }),
+        { nowMs: 2_000 },
+      );
+      const row = await driver.getFirst<{
+        type: string;
+        options_json: string | null;
+        correct_option_index: number | null;
+        correct_boolean: number | null;
+        stale: number;
+      }>(
+        `SELECT type, options_json, correct_option_index, correct_boolean, stale
+           FROM questions WHERE book_id = ? AND id = ?`,
+        [PACK_ID, 'q-shift'],
+      );
+      expect(row).toEqual({
+        type: 'true_false',
+        options_json: null,
+        correct_option_index: null,
+        correct_boolean: 1,
+        stale: 1,
+      });
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('同版本只改知识卡内容：不走错误快路径，正常落库', async () => {
+    const driver = await openNodeSqliteTestDriver();
+    try {
+      await runLocalMigrations(driver);
+      const chapters = V1_CHAPTERS;
+      const question = {
+        id: 'q-1',
+        type: 'single_choice',
+        prompt: '题目',
+        options: ['甲', '乙'],
+        correctOptionIndex: 0,
+      } as const;
+      const cardV1 = {
+        id: 'card-1',
+        title: '卡片一',
+        frontTrigger: '触发',
+        backInsight: '洞见旧',
+        evidenceQuote: chapters[0]?.paragraphs[0] ?? '',
+        evidenceLocator: { chapterIndex: 0, paragraphIndex: 0 },
+      };
+      await upsertBookPack(
+        driver,
+        buildSingleQuestionPack({ packVersion: 1, question, chapters, knowledgeCards: [cardV1] }),
+        { nowMs: 1_000 },
+      );
+      const replay = await upsertBookPack(
+        driver,
+        buildSingleQuestionPack({ packVersion: 1, question, chapters, knowledgeCards: [cardV1] }),
+        { nowMs: 1_500 },
+      );
+      expect(replay.action).toBe('unchanged');
+
+      const cardV2 = { ...cardV1, backInsight: '洞见新' };
+      const result = await upsertBookPack(
+        driver,
+        buildSingleQuestionPack({ packVersion: 1, question, chapters, knowledgeCards: [cardV2] }),
+        { nowMs: 2_000 },
+      );
+      expect(result.action).toBe('upgraded');
+      const row = await driver.getFirst<{ back_insight: string }>(
+        'SELECT back_insight FROM knowledge_cards WHERE book_id = ? AND id = ?',
+        [PACK_ID, 'card-1'],
+      );
+      expect(row?.back_insight).toBe('洞见新');
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('同版本只调换章节顺序：不走错误快路径，chapter_index 正确重排', async () => {
+    const driver = await openNodeSqliteTestDriver();
+    try {
+      await runLocalMigrations(driver);
+      const question = {
+        id: 'q-1',
+        type: 'true_false',
+        prompt: '题目',
+        correctAnswer: true,
+      } as const;
+      const orderA: readonly ChapterSpec[] = [
+        { id: 'ch-a', index: 0, title: 'A', paragraphs: ['A 正文。'] },
+        { id: 'ch-b', index: 1, title: 'B', paragraphs: ['B 正文。'] },
+      ];
+      await upsertBookPack(
+        driver,
+        buildSingleQuestionPack({ packVersion: 1, question, chapters: orderA }),
+        { nowMs: 1_000 },
+      );
+      const orderB: readonly ChapterSpec[] = [
+        { id: 'ch-a', index: 1, title: 'A', paragraphs: ['A 正文。'] },
+        { id: 'ch-b', index: 0, title: 'B', paragraphs: ['B 正文。'] },
+      ];
+      const result = await upsertBookPack(
+        driver,
+        buildSingleQuestionPack({ packVersion: 1, question, chapters: orderB }),
+        { nowMs: 2_000 },
+      );
+      expect(result.action).toBe('upgraded');
+      const rows = await driver.getAll<{ id: string; chapter_index: number }>(
+        'SELECT id, chapter_index FROM chapters WHERE book_id = ? AND archived = 0 ORDER BY id',
+        [PACK_ID],
+      );
+      expect(rows).toEqual([
+        { id: 'ch-a', chapter_index: 1 },
+        { id: 'ch-b', chapter_index: 0 },
+      ]);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('归档章改内容后复活：旧序号已被新章占用也不撞唯一索引', async () => {
+    const driver = await openNodeSqliteTestDriver();
+    try {
+      await runLocalMigrations(driver);
+      const question = {
+        id: 'q-1',
+        type: 'true_false',
+        prompt: '题目',
+        correctAnswer: true,
+      } as const;
+      const v1: readonly ChapterSpec[] = [
+        { id: 'ch-old', index: 0, title: '旧章', paragraphs: ['旧章正文。'] },
+      ];
+      await upsertBookPack(
+        driver,
+        buildSingleQuestionPack({ packVersion: 1, question, chapters: v1 }),
+        { nowMs: 1_000 },
+      );
+      // v2 移除 ch-old，新增 ch-new 占用 index 0。
+      const v2: readonly ChapterSpec[] = [
+        { id: 'ch-new', index: 0, title: '新章', paragraphs: ['新章正文。'] },
+      ];
+      await upsertBookPack(
+        driver,
+        buildSingleQuestionPack({ packVersion: 2, question, chapters: v2 }),
+        { nowMs: 2_000 },
+      );
+      expect(
+        await driver.getFirst<{ archived: number }>(
+          'SELECT archived FROM chapters WHERE book_id = ? AND id = ?',
+          [PACK_ID, 'ch-old'],
+        ),
+      ).toEqual({ archived: 1 });
+
+      // v3 把 ch-old 改内容后放回 index 0，同时 ch-new 移到 index 1。
+      const v3: readonly ChapterSpec[] = [
+        { id: 'ch-old', index: 0, title: '旧章（改写）', paragraphs: ['改写后的正文。'] },
+        { id: 'ch-new', index: 1, title: '新章', paragraphs: ['新章正文。'] },
+      ];
+      const result = await upsertBookPack(
+        driver,
+        buildSingleQuestionPack({ packVersion: 3, question, chapters: v3 }),
+        { nowMs: 3_000 },
+      );
+      expect(result.action).toBe('upgraded');
+      const rows = await driver.getAll<{
+        id: string;
+        chapter_index: number;
+        archived: number;
+        title: string;
+      }>(
+        'SELECT id, chapter_index, archived, title FROM chapters WHERE book_id = ? ORDER BY chapter_index',
+        [PACK_ID],
+      );
+      expect(rows).toEqual([
+        { id: 'ch-old', chapter_index: 0, archived: 0, title: '旧章（改写）' },
+        { id: 'ch-new', chapter_index: 1, archived: 0, title: '新章' },
+      ]);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('同版本重放但题目对齐缓存被写脏：快速路径拒绝，正式路径把 aligned_* 写正', async () => {
+    const driver = await openNodeSqliteTestDriver();
+    try {
+      await runLocalMigrations(driver);
+      const question = {
+        id: 'q-align',
+        type: 'true_false',
+        prompt: '题目',
+        correctAnswer: true,
+      } as const;
+      await upsertBookPack(
+        driver,
+        buildSingleQuestionPack({ packVersion: 1, question }),
+        { nowMs: 1_000 },
+      );
+      // 人为写脏对齐缓存（模拟历史脏数据）。
+      await driver.run(
+        `UPDATE questions
+            SET aligned_chapter_index = 3, aligned_paragraph_index = 9,
+                alignment_status = 'unmatched'
+          WHERE book_id = ? AND id = ?`,
+        [PACK_ID, 'q-align'],
+      );
+
+      const replay = await upsertBookPack(
+        driver,
+        buildSingleQuestionPack({ packVersion: 1, question }),
+        { nowMs: 1_500 },
+      );
+      // 绝不能因为「哈希没变」就报 unchanged 而把脏落点留在库里。
+      expect(replay.action).toBe('upgraded');
+      const row = await driver.getFirst<{
+        aligned_chapter_index: number | null;
+        aligned_paragraph_index: number | null;
+        alignment_status: string;
+      }>(
+        `SELECT aligned_chapter_index, aligned_paragraph_index, alignment_status
+           FROM questions WHERE book_id = ? AND id = ?`,
+        [PACK_ID, 'q-align'],
+      );
+      expect(row).toEqual({
+        aligned_chapter_index: 0,
+        aligned_paragraph_index: 0,
+        alignment_status: 'direct',
+      });
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('同版本重放但 books 计数列被写错：快速路径拒绝，正式路径修正计数', async () => {
+    const driver = await openNodeSqliteTestDriver();
+    try {
+      await runLocalMigrations(driver);
+      const question = {
+        id: 'q-count',
+        type: 'true_false',
+        prompt: '题目',
+        correctAnswer: true,
+      } as const;
+      await upsertBookPack(
+        driver,
+        buildSingleQuestionPack({ packVersion: 1, question }),
+        { nowMs: 1_000 },
+      );
+      await driver.run('UPDATE books SET question_count = 99, card_count = 99 WHERE id = ?', [
+        PACK_ID,
+      ]);
+
+      const replay = await upsertBookPack(
+        driver,
+        buildSingleQuestionPack({ packVersion: 1, question }),
+        { nowMs: 1_500 },
+      );
+      expect(replay.action).toBe('upgraded');
+      const row = await driver.getFirst<{ question_count: number; card_count: number }>(
+        'SELECT question_count, card_count FROM books WHERE id = ?',
+        [PACK_ID],
+      );
+      expect(row).toEqual({ question_count: 1, card_count: 0 });
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('仅升级题包版本（章节正文未变）：既有正文划线保持 anchored 不降级', async () => {
+    const driver = await openNodeSqliteTestDriver();
+    try {
+      await runLocalMigrations(driver);
+      const questionV1 = {
+        id: 'q-1',
+        type: 'true_false',
+        prompt: '旧题干',
+        correctAnswer: true,
+      } as const;
+      const questionV2 = {
+        id: 'q-1',
+        type: 'true_false',
+        prompt: '新题干',
+        correctAnswer: true,
+      } as const;
+      const chapters = V1_CHAPTERS;
+      await upsertBookPack(
+        driver,
+        buildSingleQuestionPack({ packVersion: 1, question: questionV1, chapters }),
+        { nowMs: 1_000 },
+      );
+      const chapterHash = computeChapterHash(
+        chapters[0]?.title ?? '',
+        chapters[0]?.paragraphs ?? [],
+      );
+      await driver.run(
+        `INSERT INTO highlights (
+           id, book_id, chapter_index, paragraph_index, quote, pack_id, pack_version,
+           chapter_content_hash, detached_to_chapter_summary, is_favorite, shared_to_club,
+           client_event_id, created_at_ms, updated_at_ms
+         ) VALUES ('hl-keep', ?, 0, 1, ?, ?, 1, ?, 0, 1, 0, 'evt-hl', 1500, 1500)`,
+        [PACK_ID, chapters[0]?.paragraphs[1] ?? '', PACK_ID, chapterHash],
+      );
+
+      const result = await upsertBookPack(
+        driver,
+        buildSingleQuestionPack({ packVersion: 2, question: questionV2, chapters }),
+        { nowMs: 2_000 },
+      );
+      expect(result.action).toBe('upgraded');
+      expect(result.summary.detachedHighlights).toBe(0);
+
+      const row = await driver.getFirst<{
+        detached_to_chapter_summary: number;
+        pack_version: number;
+        pack_id: string;
+      }>(
+        'SELECT detached_to_chapter_summary, pack_version, pack_id FROM highlights WHERE id = ?',
+        ['hl-keep'],
+      );
+      // 划线未被摘挂，且版本已推进到新版（继续锚定）。
+      expect(row).toEqual({
+        detached_to_chapter_summary: 0,
+        pack_version: 2,
+        pack_id: PACK_ID,
+      });
+    } finally {
+      await driver.close();
+    }
+  });
+});
+
 describe('packVersion 三态升级：不丢数据、标志位准确', () => {
   it('v1 → v2：题目 unchanged / stale / archived / added 四态落库正确', async () => {
     const driver = await openNodeSqliteTestDriver();
@@ -784,8 +1287,7 @@ describe('packVersion 三态升级：不丢数据、标志位准确', () => {
     }
   });
 
-  it('空集合场景：新版没有卡片 / 灵感 / 情景时全部归档而不报错', async () => {
-    const driver = await openNodeSqliteTestDriver();
+  it('空集合场景：新版没有卡片 / 灵感 / 情景时全部归档而不报错', async () => {    const driver = await openNodeSqliteTestDriver();
     try {
       await runLocalMigrations(driver);
       await upsertBookPack(

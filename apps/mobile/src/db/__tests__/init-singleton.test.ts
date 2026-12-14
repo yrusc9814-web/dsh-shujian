@@ -16,6 +16,23 @@ const holders = vi.hoisted(() => ({
   calls: 0,
 }));
 
+const bootstrapHolders = vi.hoisted(() => ({
+  impl: null as null | ((driver: SqliteDriver) => Promise<unknown>),
+}));
+
+vi.mock('../bootstrap', async () => {
+  const actual = await vi.importActual<typeof import('../bootstrap')>('../bootstrap');
+  return {
+    ...actual,
+    bootstrapLocalDatabaseSafe: async (driver: SqliteDriver) => {
+      if (bootstrapHolders.impl !== null) {
+        return bootstrapHolders.impl(driver);
+      }
+      return actual.bootstrapLocalDatabaseSafe(driver);
+    },
+  };
+});
+
 vi.mock('../expo-driver', () => ({
   GLINT_DB_NAME: 'glint.db',
   openExpoSqliteDriver: async (): Promise<SqliteDriver> => {
@@ -42,6 +59,7 @@ afterEach(() => {
   resetMobileDatabaseSingletonForTest();
   holders.open = null;
   holders.calls = 0;
+  bootstrapHolders.impl = null;
 });
 
 function tempDbPath(): string {
@@ -69,7 +87,7 @@ describe('initMobileLocalDatabase', () => {
         throw new Error(`初始化失败：${a.error}`);
       }
       expect(a.snapshot.seededBookCount).toBe(3);
-      expect(a.snapshot.schemaVersion).toBe(1);
+      expect(a.snapshot.schemaVersion).toBe(2);
       expect(getMobileDatabase()).toBe(driver);
       expect(getMobileDatabaseInitResult()).toBe(a);
       const boot = getBootstrapResult();
@@ -99,7 +117,7 @@ describe('initMobileLocalDatabase', () => {
     expect(holders.calls).toBe(1);
   });
 
-  it('引导失败（迁移损坏）时保留驱动但返回 ok:false', async () => {
+  it('引导失败（迁移损坏）时关闭驱动、不挂单例，并允许后续重试', async () => {
     const path = tempDbPath();
     const driver = await openNodeSqliteTestDriver(path);
     // 预置冲突表让 V1 迁移失败。
@@ -112,20 +130,77 @@ describe('initMobileLocalDatabase', () => {
         return;
       }
       expect(result.error).toContain('already exists');
-      // 连接仍可用于重试（驱动被保留）。
-      expect(getMobileDatabase()).toBe(driver);
+      // M-18 红线：半成品驱动绝不挂单例，连接必须被安全关闭。
+      expect(getMobileDatabase()).toBeNull();
       const boot = getBootstrapResult();
       expect(boot?.ok).toBe(false);
+      // 驱动已关闭：任何 SQL 都会明确报错，而不是在残缺 schema 上继续写。
+      await expect(driver.getFirst('SELECT 1')).rejects.toThrow(/已关闭/);
+      // 单例已复位：再次调用会重新打开一个新连接并重新尝试引导。
+      const second = await initMobileLocalDatabase();
+      expect(second.ok).toBe(false);
+      expect(holders.calls).toBe(2);
+      expect(getMobileDatabase()).toBeNull();
     } finally {
-      await driver.close();
+      await driver.close().catch(() => undefined);
       loadNodeFs().rmSync(path, { force: true });
       loadNodeFs().rmSync(`${path}-wal`, { force: true });
       loadNodeFs().rmSync(`${path}-shm`, { force: true });
     }
   });
 
-  it('reset 后可重新初始化（如用户手动重试）', async () => {
+  it('bootstrap 意外 reject 时也收敛为 ok:false，且不挂半成品驱动', async () => {
     const path = tempDbPath();
+    const driver = await openNodeSqliteTestDriver(path);
+    holders.open = async () => driver;
+    // 用 user_version 高于支持版本触发拒绝降级（走真实 bootstrap 失败路径）。
+    await driver.exec('PRAGMA user_version = 99;');
+    try {
+      const result = await initMobileLocalDatabase();
+      expect(result.ok).toBe(false);
+      if (result.ok) {
+        return;
+      }
+      expect(result.error).toContain('拒绝降级');
+      expect(getMobileDatabase()).toBeNull();
+      await expect(driver.getFirst('SELECT 1')).rejects.toThrow(/已关闭/);
+    } finally {
+      await driver.close().catch(() => undefined);
+      loadNodeFs().rmSync(path, { force: true });
+      loadNodeFs().rmSync(`${path}-wal`, { force: true });
+      loadNodeFs().rmSync(`${path}-shm`, { force: true });
+    }
+  });
+
+  it('bootstrap 意外 reject 时也收敛为 ok:false 且关闭驱动（M-18 兜底）', async () => {
+    const path = tempDbPath();
+    const driver = await openNodeSqliteTestDriver(path);
+    holders.open = async () => driver;
+    bootstrapHolders.impl = async () => {
+      throw new Error('引导过程中的意外崩溃');
+    };
+    try {
+      const result = await initMobileLocalDatabase();
+      // 永不 reject：调用方可以安全 void。
+      expect(result).toEqual({ ok: false, error: 'Error: 引导过程中的意外崩溃' });
+      expect(getMobileDatabase()).toBeNull();
+      await expect(driver.getFirst('SELECT 1')).rejects.toThrow(/已关闭/);
+      // initPromise 已复位：再次调用会重新打开并重试。
+      holders.open = async () => {
+        throw new Error('第二次也不再打开');
+      };
+      const retry = await initMobileLocalDatabase();
+      expect(retry.ok).toBe(false);
+      expect(holders.calls).toBe(2);
+    } finally {
+      await driver.close().catch(() => undefined);
+      loadNodeFs().rmSync(path, { force: true });
+      loadNodeFs().rmSync(`${path}-wal`, { force: true });
+      loadNodeFs().rmSync(`${path}-shm`, { force: true });
+    }
+  });
+
+  it('reset 后可重新初始化（如用户手动重试）', async () => {    const path = tempDbPath();
     const driver = await openNodeSqliteTestDriver(path);
     holders.open = async () => driver;
     try {

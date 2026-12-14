@@ -77,10 +77,14 @@ describe('SerializedSqliteDriver 生命周期守卫', () => {
       const staleTx = captured as unknown as Parameters<
         Parameters<SqliteDriver['withTransaction']>[0]
       >[0];
-      await expect(staleTx.exec('SELECT 1')).rejects.toThrow(/事务进行中/);
-      await expect(staleTx.run('SELECT 1')).rejects.toThrow(/事务进行中/);
-      await expect(staleTx.getFirst('SELECT 1')).rejects.toThrow(/事务进行中/);
-      await expect(staleTx.getAll('SELECT 1')).rejects.toThrow(/事务进行中/);
+      await expect(staleTx.exec('SELECT 1')).rejects.toThrow(/已超出当前事务作用域/);
+      await expect(staleTx.run('SELECT 1')).rejects.toThrow(/已超出当前事务作用域/);
+      await expect(staleTx.getFirst('SELECT 1')).rejects.toThrow(/已超出当前事务作用域/);
+      await expect(staleTx.getAll('SELECT 1')).rejects.toThrow(/已超出当前事务作用域/);
+      // 过期 tx 的 withSavepoint 同样必须拒绝（不能靠 savepoint 继续写）。
+      await expect(staleTx.withSavepoint(async () => 1)).rejects.toThrow(
+        /已超出当前事务作用域/,
+      );
       // 新事务正常。
       const rows = await driver.getAll<{ id: number }>('SELECT id FROM t');
       expect(rows).toEqual([{ id: 1 }]);
@@ -89,23 +93,182 @@ describe('SerializedSqliteDriver 生命周期守卫', () => {
     }
   });
 
-  it('事务内四个顶层方法都抛 SqliteTransactionScopeError', async () => {
+  it('并发独立读写不会串进当前事务，也不会被打崩（B-01 / M-18 核心）', async () => {    const driver = await openNodeSqliteTestDriver();
+    try {
+      await driver.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, label TEXT NOT NULL)');
+      const order: string[] = [];
+      // 可控屏障：让事务 A 在 BEGIN IMMEDIATE 之后的 await 点挂起。
+      let releaseA: (() => void) | undefined;
+      const gate = new Promise<void>((resolve) => {
+        releaseA = resolve;
+      });
+
+      const transactionA = driver.withTransaction(async (tx) => {
+        await tx.run('INSERT INTO t (id, label) VALUES (?, ?)', [1, 'a']);
+        order.push('a-wrote');
+        await gate;
+        order.push('a-failing');
+        throw new Error('A 主动失败');
+      });
+
+      // 等 A 真正进入事务并挂起。
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 20);
+      });
+
+      // B：并发独立写（必须排队，不能进 A 的 savepoint）。
+      const writeB = driver.run('INSERT INTO t (id, label) VALUES (?, ?)', [2, 'b']);
+      // C：并发独立读（必须排队等 A 结束，绝不抛 SqliteTransactionScopeError）。
+      const readC = driver.getAll<{ id: number; label: string }>(
+        'SELECT id, label FROM t ORDER BY id',
+      );
+      // D：并发独立事务（同样排队独立开启，不能降级成 savepoint）。
+      const transactionD = driver.withTransaction(async (tx) => {
+        await tx.run('INSERT INTO t (id, label) VALUES (?, ?)', [3, 'd']);
+        return 'd-committed';
+      });
+
+      // 用非空断言收窄：TS 的控制流无法识别「赋值发生在 await 之前」。
+      releaseA!();
+      await expect(transactionA).rejects.toThrow('A 主动失败');
+      await expect(writeB).resolves.toMatchObject({ changes: 1 });
+      await expect(readC).resolves.toEqual([{ id: 2, label: 'b' }]);
+      await expect(transactionD).resolves.toBe('d-committed');
+
+      const rows = await driver.getAll<{ id: number; label: string }>(
+        'SELECT id, label FROM t ORDER BY id',
+      );
+      // A 的行随回滚消失；B 与 D 都独立提交成功。
+      expect(rows).toEqual([
+        { id: 2, label: 'b' },
+        { id: 3, label: 'd' },
+      ]);
+      expect(order).toEqual(['a-wrote', 'a-failing']);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('显式 tx.withSavepoint：单层局部回滚只撤销内层改动', async () => {
     const driver = await openNodeSqliteTestDriver();
     try {
       await driver.exec('CREATE TABLE t (id INTEGER PRIMARY KEY)');
-      const methods = ['exec', 'run', 'getFirst', 'getAll'] as const;
-      for (const method of methods) {
-        const error = await driver
-          .withTransaction(async () => {
-            await driver[method]('SELECT 1');
-            return null;
+      const result = await driver.withTransaction(async (tx) => {
+        await tx.run('INSERT INTO t (id) VALUES (?)', [1]);
+        const innerError = await tx
+          .withSavepoint(async (inner) => {
+            await inner.run('INSERT INTO t (id) VALUES (?)', [2]);
+            throw new Error('inner failed');
           })
-          .catch((caught: unknown) => caught);
-        expect(error).toBeInstanceOf(SqliteTransactionScopeError);
-        expect((error as Error).message).toContain(`driver.${method}()`);
-      }
-      // 事务结束后驱动可正常使用。
-      expect(await driver.getFirst('SELECT 1 AS one')).toEqual({ one: 1 });
+          .catch((error: unknown) => (error instanceof Error ? error.message : String(error)));
+        await tx.run('INSERT INTO t (id) VALUES (?)', [3]);
+        return innerError;
+      });
+      expect(result).toBe('inner failed');
+      const rows = await driver.getAll<{ id: number }>('SELECT id FROM t ORDER BY id');
+      expect(rows).toEqual([{ id: 1 }, { id: 3 }]);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('显式 tx.withSavepoint：三层嵌套回滚互不影响', async () => {
+    const driver = await openNodeSqliteTestDriver();
+    try {
+      await driver.exec('CREATE TABLE t (id INTEGER PRIMARY KEY)');
+      await driver.withTransaction(async (tx) => {
+        await tx.run('INSERT INTO t (id) VALUES (?)', [1]);
+        await tx.withSavepoint(async (tx2) => {
+          await tx2.run('INSERT INTO t (id) VALUES (?)', [2]);
+          await tx2
+            .withSavepoint(async (tx3) => {
+              await tx3.run('INSERT INTO t (id) VALUES (?)', [3]);
+              throw new Error('l3 fails');
+            })
+            .catch(() => undefined);
+          // 第三层已回滚，第二层继续写。
+          await tx2.run('INSERT INTO t (id) VALUES (?)', [4]);
+        });
+        await tx.run('INSERT INTO t (id) VALUES (?)', [5]);
+      });
+      const rows = await driver.getAll<{ id: number }>('SELECT id FROM t ORDER BY id');
+      expect(rows).toEqual([{ id: 1 }, { id: 2 }, { id: 4 }, { id: 5 }]);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('同一 tx 上并发调用 withSavepoint 按到达顺序严格嵌套执行', async () => {
+    const driver = await openNodeSqliteTestDriver();
+    try {
+      await driver.exec('CREATE TABLE log (value TEXT NOT NULL)');
+      await driver.withTransaction(async (tx) => {
+        // 两个并发 savepoint：必须串行，绝不交错放行。
+        await Promise.all([
+          tx.withSavepoint(async (inner) => {
+            await inner.run(`INSERT INTO log (value) VALUES ('first-open')`);
+            await Promise.resolve();
+            await inner.run(`INSERT INTO log (value) VALUES ('first-close')`);
+          }),
+          tx.withSavepoint(async (inner) => {
+            await inner.run(`INSERT INTO log (value) VALUES ('second-open')`);
+            await inner.run(`INSERT INTO log (value) VALUES ('second-close')`);
+          }),
+        ]);
+      });
+      const rows = await driver.getAll<{ value: string }>('SELECT value FROM log ORDER BY rowid');
+      expect(rows.map((row) => row.value)).toEqual([
+        'first-open',
+        'first-close',
+        'second-open',
+        'second-close',
+      ]);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('executeAtomicSyncWrite 传入 tx 时走 savepoint，外层回滚连带撤销', async () => {
+    const driver = await openNodeSqliteTestDriver();
+    try {
+      await driver.exec('PRAGMA foreign_keys = OFF;');
+      await runLocalMigrations(driver);
+      await expect(
+        driver.withTransaction(async (tx) => {
+          await tx.withSavepoint(async (inner) => {
+            await inner.run(
+              `INSERT INTO app_meta (key, value, updated_at_ms) VALUES ('inner', 'v', 1)`,
+            );
+          });
+          await tx.run(`INSERT INTO app_meta (key, value, updated_at_ms) VALUES ('outer', 'v', 1)`);
+          throw new Error('outer failed');
+        }),
+      ).rejects.toThrow('outer failed');
+      const rows = await driver.getAll<{ key: string }>('SELECT key FROM app_meta');
+      expect(rows).toEqual([]);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('外层 tx 不得越过未结束的内层 savepoint 插队执行 SQL', async () => {
+    const driver = await openNodeSqliteTestDriver();
+    try {
+      await driver.exec('CREATE TABLE t (id INTEGER PRIMARY KEY)');
+      let insideError: unknown = null;
+      await driver.withTransaction(async (tx) => {
+        await tx.withSavepoint(async () => {
+          // 内层作用域尚未 RELEASE：外层 tx 此刻裸跑 SQL 必须被拒绝。
+          insideError = await tx
+            .run('INSERT INTO t (id) VALUES (?)', [99])
+            .catch((caught: unknown) => caught);
+        });
+        // 内层已释放，外层恢复正常。
+        await tx.run('INSERT INTO t (id) VALUES (?)', [1]);
+      });
+      expect(insideError).toBeInstanceOf(SqliteTransactionScopeError);
+      const rows = await driver.getAll<{ id: number }>('SELECT id FROM t');
+      expect(rows).toEqual([{ id: 1 }]);
     } finally {
       await driver.close();
     }
@@ -134,19 +297,18 @@ describe('SerializedSqliteDriver 生命周期守卫', () => {
     }
   });
 
-  it('并发事务按队列串行执行，全部成功且不交错', async () => {
+  it('并发独立事务按队列串行执行，全部成功且不交错', async () => {
     const driver = await openNodeSqliteTestDriver();
     try {
       await driver.exec('CREATE TABLE counter (value INTEGER NOT NULL)');
       await driver.run('INSERT INTO counter (value) VALUES (0)');
       await Promise.all(
-        Array.from({ length: 20 }, (_, index) =>
+        Array.from({ length: 20 }, () =>
           driver.withTransaction(async (tx) => {
             const row = await tx.getFirst<{ value: number }>('SELECT value FROM counter');
             // 人为让出事件循环：若事务不独占，这里必然读到过期值。
             await Promise.resolve();
             await tx.run('UPDATE counter SET value = ?', [(row?.value ?? 0) + 1]);
-            expect(index).toBeLessThan(20);
           }),
         ),
       );
@@ -214,8 +376,8 @@ describe('SerializedSqliteDriver 生命周期守卫', () => {
     };
     const driver = createSerializedDriver(raw);
     await expect(
-      driver.withTransaction(async () =>
-        driver.withTransaction(async () => {
+      driver.withTransaction(async (tx) =>
+        tx.withSavepoint(async () => {
           throw new Error('inner failure');
         }),
       ),

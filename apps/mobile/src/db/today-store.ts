@@ -9,7 +9,8 @@
  * - 「本周分」与「累计已练」严格分开：前者来自 `sync_outbox` 事件重放，
  *   后者来自业务表真实行数，两者不混用、不互相推算；
  * - 收藏 / 感悟一律复用 `highlight-store` 的原子写（`upsertParagraphHighlight` /
- *   `softDeleteHighlight`），保证「今日书见」与「我的收藏金句本」即时互通；
+ *   `setHighlightFavorite`），**取消收藏只翻收藏位、绝不软删划线**，
+ *   保证「今日书见」与「我的收藏金句本」即时互通且批注零丢失；
  * - 任何一行坏数据（非法 payload、坏 JSON、越界落点）都只跳过该行，绝不整页抛错。
  *
  * 平台无关：本文件不 import 任何原生模块，也不触碰 React。
@@ -30,10 +31,12 @@ import type { DailyScoreEvent, PosterHue, PosterMotif, SyncOrderedRecord } from 
 
 import type { SqliteDriver } from './driver';
 import {
-  softDeleteHighlight,
+  isAnchoredHighlight,
+  setHighlightFavorite,
   upsertParagraphHighlight,
   type HighlightNoteRecord,
 } from './highlight-store';
+import { countPendingSyncOutbox } from './outbox';
 import { listLibraryBooks } from './library-store';
 import { listReviewQueue } from './practice-store';
 
@@ -400,7 +403,9 @@ async function readCumulativeStats(driver: SqliteDriver): Promise<TodayCumulativ
   );
   const favoriteHighlightCount = await readCount(
     driver,
-    'SELECT COUNT(*) AS value FROM highlights WHERE deleted_at_ms IS NULL AND is_favorite = 1',
+    `SELECT COUNT(*) AS value FROM highlights h
+       JOIN books b ON b.id = h.book_id AND b.archived = 0
+      WHERE h.deleted_at_ms IS NULL AND h.is_favorite = 1 AND h.member_id IS NULL`,
   );
   return {
     masteredQuestionCount,
@@ -486,12 +491,15 @@ interface InspirationRow {
   readonly book_title: string;
   readonly cover_hue: string | null;
   readonly cover_motif: string | null;
+  readonly pack_id: string | null;
+  readonly pack_version: number | null;
 }
 
 interface ChapterAnchorRow {
   readonly chapter_index: number;
   readonly title: string;
   readonly paragraph_count: number;
+  readonly content_hash: string;
 }
 
 interface FavoriteRow {
@@ -499,13 +507,18 @@ interface FavoriteRow {
   readonly chapter_index: number;
   readonly paragraph_index: number;
   readonly is_favorite: number;
+  readonly chapter_content_hash: string;
+  readonly detached_to_chapter_summary: number;
+  readonly pack_id: string | null;
+  readonly pack_version: number | null;
 }
 
 async function readInspirationPool(driver: SqliteDriver): Promise<InspirationRow[]> {
   return driver.getAll<InspirationRow>(
     `SELECT i.book_id, i.id, i.quote, i.note, i.chapter_index,
             i.evidence_chapter_index, i.evidence_paragraph_index,
-            b.title AS book_title, b.cover_hue, b.cover_motif
+            b.title AS book_title, b.cover_hue, b.cover_motif,
+            b.pack_id, b.pack_version
        FROM inspirations i
        JOIN books b ON b.id = i.book_id AND b.archived = 0
       WHERE i.archived = 0
@@ -530,7 +543,7 @@ async function resolveLanding(
     return null;
   }
   const chapter = await driver.getFirst<ChapterAnchorRow>(
-    `SELECT chapter_index, title, paragraph_count FROM chapters
+    `SELECT chapter_index, title, paragraph_count, content_hash FROM chapters
       WHERE book_id = ? AND chapter_index = ? AND archived = 0`,
     [row.book_id, chapterIndex],
   );
@@ -540,22 +553,57 @@ async function resolveLanding(
   return { chapter, paragraphIndex };
 }
 
-/** 读取同段活跃划线（任意收藏态），按更新时间取最新一条。 */
+/**
+ * 读取同段「真实可挂载」的活跃划线（任意收藏态），按更新时间取最新一条。
+ *
+ * 安全红线（M3.5-A / M-05）：
+ * - 只认本机所有权（`member_id IS NULL`）与未软删行；
+ * - 必须同时满足当前活跃章节的 `content_hash` 一致、未标
+ *   `detached_to_chapter_summary`、书包 id / 版本兼容（复用
+ *   `isAnchoredHighlight` 的同一口径）；
+ * - 绝不把章节改写后「已脱离正文」的旧批注错挂到新版同坐标灵感上。
+ */
 async function readParagraphHighlight(
   driver: SqliteDriver,
-  bookId: string,
-  chapterIndex: number,
-  paragraphIndex: number,
+  params: {
+    readonly bookId: string;
+    readonly chapterIndex: number;
+    readonly paragraphIndex: number;
+    readonly chapterContentHash: string;
+    readonly chapterParagraphCount: number;
+    readonly packId: string | null;
+    readonly packVersion: number | null;
+  },
 ): Promise<{ readonly highlightId: string; readonly isFavorite: boolean; readonly userNote: string | null } | null> {
   const row = await driver.getFirst<FavoriteRow>(
-    `SELECT id, chapter_index, paragraph_index, is_favorite FROM highlights
+    `SELECT id, chapter_index, paragraph_index, is_favorite, chapter_content_hash,
+            detached_to_chapter_summary, pack_id, pack_version
+       FROM highlights
       WHERE book_id = ? AND chapter_index = ? AND paragraph_index = ?
-        AND deleted_at_ms IS NULL
+        AND deleted_at_ms IS NULL AND member_id IS NULL
       ORDER BY updated_at_ms DESC, created_at_ms DESC
       LIMIT 1`,
-    [bookId, chapterIndex, paragraphIndex],
+    [params.bookId, params.chapterIndex, params.paragraphIndex],
   );
   if (row === null) {
+    return null;
+  }
+  const anchored = isAnchoredHighlight(
+    {
+      detachedToChapterSummary: row.detached_to_chapter_summary === 1,
+      chapterContentHash: row.chapter_content_hash,
+      paragraphIndex: row.paragraph_index,
+      packId: row.pack_id,
+      packVersion: row.pack_version,
+    },
+    {
+      packId: params.packId,
+      packVersion: params.packVersion,
+      contentHash: params.chapterContentHash,
+      paragraphCount: params.chapterParagraphCount,
+    },
+  );
+  if (!anchored) {
     return null;
   }
   const note = await driver.getFirst<{ readonly body: string }>(
@@ -603,12 +651,15 @@ async function buildInspiration(
       rotationIndex,
     };
   }
-  const existing = await readParagraphHighlight(
-    driver,
-    row.book_id,
-    landing.chapter.chapter_index,
-    landing.paragraphIndex,
-  );
+  const existing = await readParagraphHighlight(driver, {
+    bookId: row.book_id,
+    chapterIndex: landing.chapter.chapter_index,
+    paragraphIndex: landing.paragraphIndex,
+    chapterContentHash: landing.chapter.content_hash,
+    chapterParagraphCount: landing.chapter.paragraph_count,
+    packId: row.pack_id,
+    packVersion: row.pack_version,
+  });
   const chapterTitle = landing.chapter.title.trim();
   return {
     bookId: row.book_id,
@@ -845,7 +896,9 @@ export interface ToggleTodayFavoriteInput {
  * 红心收藏 / 取消收藏。
  *
  * - 无合法落点：返回 `{ kind: 'unavailable' }`，不写任何行；
- * - 同段已有活跃划线：已收藏则 `softDeleteHighlight`（移出金句本），未收藏则复活为收藏；
+ * - 同段已有活跃划线：已收藏则 `setHighlightFavorite(isFavorite: false)`
+ *   （**只翻收藏位**，划线本体与 user / ai_companion 双槽批注 100% 保留），
+ *   未收藏则原地翻回 `isFavorite: true`；
  * - 同段没有划线：新建一条 `isFavorite: true` 的划线。
  */
 export async function toggleTodayInspirationFavorite(
@@ -856,21 +909,37 @@ export async function toggleTodayInspirationFavorite(
   if (input.chapterIndex === null || input.paragraphIndex === null) {
     return { kind: 'unavailable' };
   }
-  const existing = await readParagraphHighlight(
-    driver,
-    input.bookId,
-    input.chapterIndex,
-    input.paragraphIndex,
-  );
-  if (existing !== null && existing.isFavorite) {
-    const result = await softDeleteHighlight(driver, {
+  const anchor = await readInspirationAnchor(driver, input.bookId, input.chapterIndex, input.paragraphIndex);
+  if (anchor === null) {
+    return { kind: 'unavailable' };
+  }
+  const existing = await readParagraphHighlight(driver, {
+    bookId: input.bookId,
+    chapterIndex: input.chapterIndex,
+    paragraphIndex: input.paragraphIndex,
+    chapterContentHash: anchor.contentHash,
+    chapterParagraphCount: anchor.paragraphCount,
+    packId: anchor.packId,
+    packVersion: anchor.packVersion,
+  });
+  if (existing !== null) {
+    // 已有活跃划线：只改收藏位，绝不软删（取消收藏不等于删掉用户的心血）。
+    const result = await setHighlightFavorite(driver, {
       highlightId: existing.highlightId,
+      isFavorite: !existing.isFavorite,
       localDate,
       ...(input.nowMs === undefined ? {} : { nowMs: input.nowMs }),
     });
+    if (!existing.isFavorite) {
+      return {
+        kind: 'saved',
+        highlightId: existing.highlightId,
+        userNote: existing.userNote,
+      };
+    }
     return {
       kind: 'removed',
-      highlightId: result.deleted ? existing.highlightId : null,
+      highlightId: result.updated ? existing.highlightId : null,
     };
   }
   const saved = await upsertParagraphHighlight(driver, {
@@ -941,9 +1010,56 @@ export async function saveTodayInspirationNote(
 /* 本机同步状态                                                        */
 /* ------------------------------------------------------------------ */
 
+/**
+ * 读取今日灵感对应的活跃章节锚点（供收藏切换校验正文是否仍可挂载）。
+ *
+ * 返回 null 表示章节已归档 / 落点越界：此时一律不写任何行。
+ */
+async function readInspirationAnchor(
+  driver: SqliteDriver,
+  bookId: string,
+  chapterIndex: number,
+  paragraphIndex: number,
+): Promise<{
+  readonly contentHash: string;
+  readonly paragraphCount: number;
+  readonly packId: string | null;
+  readonly packVersion: number | null;
+} | null> {
+  const chapter = await driver.getFirst<{
+    readonly content_hash: string;
+    readonly paragraph_count: number;
+  }>(
+    `SELECT content_hash, paragraph_count FROM chapters
+      WHERE book_id = ? AND chapter_index = ? AND archived = 0`,
+    [bookId, chapterIndex],
+  );
+  if (chapter === null) {
+    return null;
+  }
+  if (paragraphIndex >= Math.max(0, chapter.paragraph_count)) {
+    return null;
+  }
+  const book = await driver.getFirst<{
+    readonly pack_id: string | null;
+    readonly pack_version: number | null;
+  }>('SELECT pack_id, pack_version FROM books WHERE id = ? AND archived = 0', [bookId]);
+  if (book === null) {
+    return null;
+  }
+  return {
+    contentHash: chapter.content_hash,
+    paragraphCount: chapter.paragraph_count,
+    packId: book.pack_id,
+    packVersion: book.pack_version,
+  };
+}
+
 /** 读取本机离线模式 / 待同步队列 / 设备短码（供设置页消费）。 */
 export async function readLocalSyncStatus(driver: SqliteDriver): Promise<LocalSyncStatus> {
-  const pending = await readCount(driver, 'SELECT COUNT(*) AS value FROM sync_outbox');
+  // 待推送只统计「本机产生且尚未被服务端确认」的事件；
+  // 已确认 / 远端拉取的历史事件仍留在持久账本里参与积分重放，但不再计为待办。
+  const pending = await countPendingSyncOutbox(driver);
   const acked = await readCount(driver, 'SELECT COUNT(*) AS value FROM sync_acked_events');
   const cursor = await driver.getFirst<{ readonly last_server_seq: number }>(
     'SELECT last_server_seq FROM sync_cursor WHERE id = 1',
