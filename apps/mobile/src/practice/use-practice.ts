@@ -37,6 +37,7 @@ import { getMobileDatabase, initMobileLocalDatabase } from '../db/init';
 import {
   advanceCardProgress,
   advancePracticeSessionCursor,
+  isPracticeSessionInvalidatedError,
   listPracticeCards,
   listPracticeScopeBooks,
   listReviewQueue,
@@ -152,6 +153,13 @@ export interface PracticeController {
   ) => Promise<PracticeSubmitResult | null>;
   /** 重新加载错题复习队列（作用域变化 / 有任何作答后调用）。 */
   readonly refreshReviewQueue: () => Promise<void>;
+  /**
+   * 校验当前未完成会话是否仍有效（M3.5-C / R-M06）。
+   *
+   * 书库内容变更（题包升级删题 / 改题）后由宿主调用：无会话时零副作用；
+   * 有会话但已失效时清空并自动重抽，有效时只合并同一会话的新快照。
+   */
+  readonly revalidateActiveSession: () => Promise<void>;
   /** 暂停 / 恢复某题复习；返回 'updated' 表示确实变更，'unchanged' 幂等命中，'failed' 写库失败。 */
   readonly setReviewControl: (input: {
     readonly bookId: string;
@@ -518,9 +526,15 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
       if (options.initialScopeBookId != null) {
         return;
       }
+      // M3.5-C / R-M05：记录挂载代数；await 回来若用户已手点切书则丢弃迟到的被动恢复。
+      const mountGen = sessionGenerationRef.current;
       try {
         const restored = await restorePracticeSession(driver);
-        if (!mountedRef.current || restored === null) {
+        if (
+          !mountedRef.current ||
+          mountGen !== sessionGenerationRef.current ||
+          restored === null
+        ) {
           return;
         }
         applySession(restored);
@@ -577,6 +591,9 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
       // 切书即让所有在途组卷结果失效（代数递增）。
       sessionGenerationRef.current += 1;
       const next = bookId !== null && bookId.trim().length > 0 ? bookId.trim() : null;
+      // M3.5-C / R-M05：同步更新作用域镜像，后续任何组卷 / 落库都以新书为准，
+      // 绝不把旧书的组卷结果写进「已切走」的界面或数据库。
+      scopeBookIdRef.current = next;
       // 切书即放弃当前对练：abort 在途请求 + 失效迟到回包，零落库。
       invalidateRoleplay();
       applyRoleplaySession(null);
@@ -629,6 +646,8 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
           localDate: localDateOf(),
           forceNew: request.forceNew === true,
           ...(seedQuestions.length > 0 ? { seedQuestions } : {}),
+          // M3.5-C / R-B04：代数已变（用户切书 / 又组了一次）时绝不落盘污染活跃会话。
+          shouldCommit: () => mountedRef.current && gen === sessionGenerationRef.current,
         });
         // 代数不一致（用户已切书 / 又点了一次组卷）：丢弃结果，绝不覆盖新状态。
         if (!mountedRef.current || gen !== sessionGenerationRef.current) {
@@ -700,49 +719,41 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
   }, [scopeBookId]);
 
   /**
-   * 题包中途热升级导致旧会话失效（M-10）。
+   * 题包中途热升级导致旧会话失效（M-10 / M3.5-C：结构化错误优先）。
    *
-   * 落库层抛出的是带「练习途中更新了」的清晰错误：这类失败绝不能当成普通
-   * 写库失败静默吞掉 —— 用户面前的题已经和快照不是同一道题了。
+   * 落库层抛出的是 `PracticeSessionInvalidatedError`（题目被删 / 归档 / 对齐失效 /
+   * 内容签名不一致）：这类失败绝不能当成普通写库失败静默吞掉 ——
+   * 用户面前的题已经和快照不是同一道题了。
    */
   const isStaleSessionError = useCallback((error: unknown): boolean => {
-    return error instanceof Error && error.message.includes('在练习途中更新了');
+    return (
+      isPracticeSessionInvalidatedError(error) ||
+      (error instanceof Error && error.message.includes('在练习途中更新了'))
+    );
   }, []);
 
   /**
-   * 从失效会话中恢复（M-10）。
+   * 从失效会话中恢复（M-10 / R-M06）。
    *
-   * 丢弃当前会话、温和提示、并按当前作用域重新拉取（恢复优先，失败才新组卷）。
+   * 丢弃当前会话、温和提示，并按当前作用域**强制新开**一组（绝不试图恢复
+   * 已经失效的死题）；组卷失败则保持空会话，用户可手动再点「开始微练」。
    */
   const recoverFromStaleSession = useCallback(async (): Promise<void> => {
     showPillToast({
-      message: '这组题在练习途中更新了，已为你重新准备',
+      message: '题包刚刚更新，已为你刷新本组练习',
       kind: 'poke',
     });
     applySession(null);
-    const driver = await resolveDriver();
-    if (!mountedRef.current || driver === null) {
+    const next = await ensureSession({
+      bookId: scopeBookIdRef.current,
+      forceNew: true,
+    });
+    if (!mountedRef.current || next === null) {
       return;
     }
-    const gen = ++sessionGenerationRef.current;
-    try {
-      const next = await loadOrStartPracticeSession(driver, {
-        scopeBookId: scopeBookIdRef.current,
-        localDate: localDateOf(),
-      });
-      if (!mountedRef.current || gen !== sessionGenerationRef.current) {
-        return;
-      }
-      if (next === null) {
-        return;
-      }
-      applySession(next);
-      void loadCards(scopeBookIdRef.current);
-      void refreshReviewQueue();
-    } catch {
-      // 恢复失败保持空会话：用户可手动再点「开始微练」。
-    }
-  }, [applySession, loadCards, refreshReviewQueue, resolveDriver]);
+    void loadCards(scopeBookIdRef.current);
+    void refreshReviewQueue();
+  }, [applySession, ensureSession, loadCards, refreshReviewQueue]);
 
   const markUnderstood = useCallback(
     async (card: PracticeCardRef): Promise<boolean> => {
@@ -798,11 +809,9 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
           localDate: localDateOf(),
         });
         if (mountedRef.current) {
-          applySession({
-            snapshot: result.snapshot,
-            questions: current.questions,
-            resumed: false,
-          });
+          // M3.5-C / R-M05：统一走 `mergeSnapshot` —— 切书后 `sessionRef` 已清空，
+          // 迟到的旧会话快照绝不能被 `applySession` 强行盖回来。
+          mergeSnapshot(result.snapshot);
         }
         if (!result.alreadyAnswered) {
           onAttemptSavedRef.current?.();
@@ -826,7 +835,7 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
         }
       }
     },
-    [applySession, recoverFromStaleSession, refreshReviewQueue, resolveDriver, session],
+    [mergeSnapshot, recoverFromStaleSession, refreshReviewQueue, resolveDriver, session],
   );
 
   const goNext = useCallback(async (): Promise<void> => {
@@ -843,13 +852,14 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
         sessionId: current.snapshot.sessionId,
         nextIndex: current.snapshot.currentIndex + 1,
       });
+      // M3.5-C / R-M05：切书后 `sessionRef` 已清空 / 换会话，旧会话游标绝不盖回。
       if (mountedRef.current) {
-        applySession({ snapshot: nextSnapshot, questions: current.questions, resumed: false });
+        mergeSnapshot(nextSnapshot);
       }
     } catch {
       // 游标推进失败不阻塞作答：下一次作答仍会覆盖写快照。
     }
-  }, [applySession, resolveDriver, session]);
+  }, [mergeSnapshot, resolveDriver, session]);
 
   const completeSession = useCallback(async (): Promise<void> => {
     const current = session;
@@ -866,13 +876,14 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
         nextIndex: current.snapshot.currentIndex,
         completed: true,
       });
+      // 同上：只接受仍属于当前会话、且更新版本的回包。
       if (mountedRef.current) {
-        applySession({ snapshot: nextSnapshot, questions: current.questions, resumed: false });
+        mergeSnapshot(nextSnapshot);
       }
     } catch {
       // 同上：完成标记失败不影响已落库的作答。
     }
-  }, [applySession, resolveDriver, session]);
+  }, [mergeSnapshot, resolveDriver, session]);
 
   /**
    * 保存主观题草稿（空文本清草稿）；成功后静默合并快照，不触发 onAttemptSaved。
@@ -1174,6 +1185,45 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
     [refreshReviewQueue, resolveDriver],
   );
 
+  /**
+   * 校验当前未完成会话（M3.5-C / R-M06）。
+   *
+   * 书库内容变更（题包升级删题 / 改题 / 归档）后由宿主 `refreshCatalog` 调用：
+   * - 当前无会话：零副作用（绝不组卷、绝不抢用户的「开始微练」）；
+   * - 会话已失效（`restorePracticeSession` 返回 null）：温和提示后自动重抽；
+   * - 会话仍有效：只合并同一会话的新快照（无签名旧快照会被补齐签名落盘）。
+   */
+  const revalidateActiveSession = useCallback(async (): Promise<void> => {
+    const current = sessionRef.current;
+    if (current === null) {
+      return;
+    }
+    const driver = await resolveDriver();
+    if (!mountedRef.current || driver === null) {
+      return;
+    }
+    try {
+      const restored = await restorePracticeSession(driver);
+      if (!mountedRef.current) {
+        return;
+      }
+      // 期间用户切书 / 开新一轮 / 完成本轮：结果不再属于当前会话，直接丢弃。
+      if (sessionRef.current?.snapshot.sessionId !== current.snapshot.sessionId) {
+        return;
+      }
+      if (restored === null) {
+        await recoverFromStaleSession();
+        return;
+      }
+      if (restored.snapshot.sessionId !== current.snapshot.sessionId) {
+        return;
+      }
+      mergeSnapshot(restored.snapshot);
+    } catch {
+      // 校验失败保持现状：下一次提交仍会走同一套失效识别。
+    }
+  }, [mergeSnapshot, recoverFromStaleSession, resolveDriver]);
+
   /** 一键开启「只练到期错题」会话；今天没有到期错题时温和提示并返回 null。 */
   const startDueReviewSession = useCallback(async (): Promise<PracticeSession | null> => {
     const gen = ++sessionGenerationRef.current;
@@ -1191,6 +1241,8 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
         localDate: localDateOf(),
         forceNew: true,
         dueOnly: true,
+        // M3.5-C / R-B04：组卷期间切书 → 不落盘，界面也绝不用旧作用域结果。
+        shouldCommit: () => mountedRef.current && gen === sessionGenerationRef.current,
       });
       if (!mountedRef.current || gen !== sessionGenerationRef.current) {
         return null;
@@ -1587,6 +1639,7 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
     cancelGrading,
     selfRateSubjective,
     refreshReviewQueue,
+    revalidateActiveSession,
     setReviewControl,
     startDueReviewSession,
     roleplayScenarios,

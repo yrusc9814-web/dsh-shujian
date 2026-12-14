@@ -72,8 +72,15 @@ export const PracticeTab = forwardRef<PracticeTabHandle, PracticeTabProps>(
         controller.refreshCards(),
         controller.refreshReviewQueue(),
         controller.refreshRoleplay(),
+        // M3.5-C / R-M06：题包升级可能删题 / 改题，顺手校验当前会话避免卡在死题上。
+        controller.revalidateActiveSession(),
       ]);
-    }, [controller.refreshCards, controller.refreshReviewQueue, controller.refreshRoleplay]);
+    }, [
+      controller.refreshCards,
+      controller.refreshReviewQueue,
+      controller.revalidateActiveSession,
+      controller.refreshRoleplay,
+    ]);
 
     useImperativeHandle(
       ref,

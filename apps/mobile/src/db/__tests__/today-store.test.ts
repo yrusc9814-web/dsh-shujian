@@ -605,6 +605,60 @@ describe('VAN-247 / 积分与累计沉淀', () => {
     }
   });
 
+  it('同段更新时间更晚的脱落旧行不遮蔽新版合法锚定划线（M3.5-C / R-M04）', async () => {
+    const driver = await openDemoDriver();
+    try {
+      const snapshot = await readTodaySnapshot(driver, { asOfLocalDate: AS_OF, rotationIndex: 0 });
+      const inspiration = snapshot.inspiration;
+      if (inspiration === null || inspiration.chapterIndex === null) {
+        throw new Error('演示书应存在可跳转的今日灵感');
+      }
+      const paragraphIndex = inspiration.paragraphIndex ?? 0;
+      const valid = await upsertParagraphHighlight(driver, {
+        bookId: inspiration.bookId,
+        chapterIndex: inspiration.chapterIndex,
+        paragraphIndex,
+        quote: inspiration.quote,
+        note: '新版锚定划线。',
+        isFavorite: true,
+        localDate: AS_OF,
+        nowMs: AS_OF_NOON_MS,
+      });
+
+      // 同段插入一条「更新时间更晚、已脱离正文」的历史旧行（历史改版遗留）。
+      await driver.run(
+        `INSERT INTO highlights (
+           id, book_id, member_id, chapter_index, paragraph_index, quote,
+           pack_id, pack_version, chapter_content_hash, detached_to_chapter_summary,
+           is_favorite, shared_to_club, client_event_id, server_seq,
+           deleted_at_ms, created_at_ms, updated_at_ms
+         ) VALUES (?, ?, NULL, ?, ?, ?, NULL, NULL, ?, 1, 0, 0, ?, NULL, NULL, ?, ?)`,
+        [
+          'highlight-detached-older',
+          inspiration.bookId,
+          inspiration.chapterIndex,
+          paragraphIndex,
+          '改版前旧段落原文',
+          'stale-content-hash',
+          'client-event-detached-older',
+          AS_OF_NOON_MS - 1_000,
+          AS_OF_NOON_MS + 10_000,
+        ],
+      );
+
+      const refreshed = await readTodaySnapshot(driver, {
+        asOfLocalDate: AS_OF,
+        rotationIndex: 0,
+      });
+      // 仍命中合法锚定划线：收藏态与想法都来自新版行，旧脱落行被跳过。
+      expect(refreshed.inspiration?.highlightId).toBe(valid.highlightId);
+      expect(refreshed.inspiration?.isFavorite).toBe(true);
+      expect(refreshed.inspiration?.userNote).toBe('新版锚定划线。');
+    } finally {
+      await driver.close();
+    }
+  });
+
   it('未知 / 远端拉取事件的回执一律忽略，不写 ack 也不改投递状态', async () => {
     const driver = await openDemoDriver();
     try {

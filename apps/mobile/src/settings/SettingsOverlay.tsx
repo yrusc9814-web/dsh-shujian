@@ -149,23 +149,39 @@ export function SettingsOverlay({
   const [keyboardHeight, setKeyboardHeight] = useState(0);
   const mountedRef = useRef(true);
   /**
-   * N-06c：首屏异步回填的「脏输入」保护。
+   * N-06c / R-N01：首屏异步回填的「脏输入」保护（逐字段）。
    *
-   * 数据库 / 安全存储读得慢时，用户可能已经开始在输入框里敲字；此时再把
-   * 异步回填值写进受控输入框，就会把刚敲的内容冲掉。用户在任一 AI 控件
-   * 交互后置 true，回填只覆盖尚未被用户触碰的字段。
+   * 数据库 / 安全存储读得慢时，用户可能已经改了某一个字段；此时只跳过用户
+   * 确实动过的那个字段，其余未动过的字段仍要正常回填真实配置 —— 不再用
+   * 一个全局布尔把整组字段一刀切地放弃回填。
    */
-  const aiEditedRef = useRef(false);
+  const editedFieldsRef = useRef({
+    provider: false,
+    baseUrl: false,
+    model: false,
+  });
   /** 同上：用户动过提醒开关 / 时间控件后，回填不再覆盖时间草稿。 */
   const reminderEditedRef = useRef(false);
+  /** 提醒开关的最新镜像：AppState 复查权限回调需要读实时值（不随订阅重建）。 */
+  const reminderEnabledRef = useRef(false);
 
-  /** 用户对 AI 字段的任意编辑：标记脏输入（之后不再被首屏回填覆盖）。 */
-  const markAiEdited = useCallback(() => {
-    aiEditedRef.current = true;
+  /** 用户对某个 AI 字段的编辑：只标记该字段为脏输入（其余字段仍可回填）。 */
+  const markAiFieldEdited = useCallback((field: 'provider' | 'baseUrl' | 'model') => {
+    editedFieldsRef.current[field] = true;
   }, []);
   /** 用户对提醒控件的任意操作：标记脏输入。 */
   const markReminderEdited = useCallback(() => {
     reminderEditedRef.current = true;
+  }, []);
+  /**
+   * 同时写状态与镜像的提醒开关更新。
+   *
+   * AppState 复查权限的回调不随渲染重建，必须通过 ref 读到最新开关值，
+   * 因此所有 `setReminderEnabled` 调用点统一走这里，绝不漏同步镜像。
+   */
+  const updateReminderEnabled = useCallback((enabled: boolean) => {
+    reminderEnabledRef.current = enabled;
+    setReminderEnabled(enabled);
   }, []);
 
   // 键盘高度：弹起时按实际高度抬高滚动内容底部，卸载时移除两个订阅。
@@ -206,10 +222,15 @@ export function SettingsOverlay({
           return;
         }
         setHasApiKey(settings.hasApiKey);
-        // N-06c：用户已经开始编辑的字段绝不被慢回填冲掉（hasApiKey 仍正常回填）。
-        if (!aiEditedRef.current) {
+        // N-06c / R-N01：首屏回填逐字段判断 —— 只跳过用户确实动过的那个字段，
+        // 未动过的字段照常补上真实配置（不再一个字段被碰就放弃整组回填）。
+        if (!editedFieldsRef.current.provider) {
           setProvider(settings.provider);
+        }
+        if (!editedFieldsRef.current.baseUrl) {
           setBaseUrlDraft(settings.baseUrl);
+        }
+        if (!editedFieldsRef.current.model) {
           setModelDraft(settings.model);
         }
       } catch {
@@ -229,7 +250,7 @@ export function SettingsOverlay({
         if (!mountedRef.current) {
           return;
         }
-        setReminderEnabled(config.enabled);
+        updateReminderEnabled(config.enabled);
         // N-06c：用户动过时间控件后，回填不再覆盖他的时间草稿（开关状态仍回填）。
         if (!reminderEditedRef.current) {
           setReminderHour(config.hour);
@@ -254,13 +275,14 @@ export function SettingsOverlay({
     return () => {
       mountedRef.current = false;
     };
-  }, [port]);
+  }, [port, updateReminderEnabled]);
 
   /**
-   * M-17：从系统通知设置页切回前台时重查权限。
+   * M-17 / R-N03：从系统通知设置页切回前台时重查权限（双向同步）。
    *
-   * 用户在系统设置里允许通知后回到 App，页面上那条「去系统设置」引导必须
-   * 自动消失 —— 否则界面会一直暗示「权限还没有」，与实际状态不符。
+   * - 系统已允许 → 引导块自动消失；
+   * - 提醒开关仍开着但系统权限被收回（用户去系统设置里关了通知）→ 同步把
+   *   `permissionDenied` 置真，绝不让界面假装提醒还在正常送达。
    */
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (next) => {
@@ -275,6 +297,10 @@ export function SettingsOverlay({
           }
           if (status === 'granted') {
             setPermissionDenied(false);
+            return;
+          }
+          if (reminderEnabledRef.current) {
+            setPermissionDenied(true);
           }
         })
         .catch(() => {
@@ -363,7 +389,7 @@ export function SettingsOverlay({
         if (!mountedRef.current) {
           return;
         }
-        setReminderEnabled(false);
+        updateReminderEnabled(false);
         setReminderHour(config.hour);
         setReminderMinute(config.minute);
         showPillToast({ message: '每日提醒已关闭', kind: 'checkin' });
@@ -377,7 +403,7 @@ export function SettingsOverlay({
         return;
       }
       if (result.kind === 'scheduled') {
-        setReminderEnabled(true);
+        updateReminderEnabled(true);
         setReminderHour(result.config.hour);
         setReminderMinute(result.config.minute);
         setPermissionDenied(false);
@@ -386,12 +412,12 @@ export function SettingsOverlay({
           kind: 'checkin',
         });
       } else if (result.kind === 'permission_denied') {
-        setReminderEnabled(false);
+        updateReminderEnabled(false);
         setReminderHour(result.config.hour);
         setReminderMinute(result.config.minute);
         setPermissionDenied(true);
       } else {
-        setReminderEnabled(false);
+        updateReminderEnabled(false);
         setReminderHour(result.config.hour);
         setReminderMinute(result.config.minute);
         showPillToast({ message: '提醒没能排定，请稍后再试', kind: 'poke' });
@@ -413,6 +439,7 @@ export function SettingsOverlay({
     reminderEnabled,
     reminderHour,
     reminderMinute,
+    updateReminderEnabled,
   ]);
 
   /**
@@ -439,17 +466,17 @@ export function SettingsOverlay({
           return;
         }
         if (result.kind === 'scheduled') {
-          setReminderEnabled(true);
+          updateReminderEnabled(true);
           setPermissionDenied(false);
           showPillToast({
             message: `提醒时间已改为每日 ${formatReminderTime(result.config.hour, result.config.minute)}`,
             kind: 'checkin',
           });
         } else if (result.kind === 'permission_denied') {
-          setReminderEnabled(false);
+          updateReminderEnabled(false);
           setPermissionDenied(true);
         } else {
-          setReminderEnabled(false);
+          updateReminderEnabled(false);
           showPillToast({ message: '提醒没能重新排定，请稍后再试', kind: 'poke' });
         }
       } catch {
@@ -462,7 +489,7 @@ export function SettingsOverlay({
         }
       }
     },
-    [driver, markReminderEdited, port, reminderBusy, reminderEnabled],
+    [driver, markReminderEdited, port, reminderBusy, reminderEnabled, updateReminderEnabled],
   );
 
   const handleOpenSystemSettings = useCallback(async () => {
@@ -523,7 +550,7 @@ export function SettingsOverlay({
                 label={chip.label}
                 selected={provider === chip.value}
                 onPress={() => {
-                  markAiEdited();
+                  markAiFieldEdited('provider');
                   setProvider(chip.value);
                 }}
               />
@@ -536,7 +563,7 @@ export function SettingsOverlay({
                 hint="留空则使用该厂商默认地址。"
                 value={baseUrlDraft}
                 onChangeText={(text) => {
-                  markAiEdited();
+                  markAiFieldEdited('baseUrl');
                   setBaseUrlDraft(text);
                 }}
                 placeholder={placeholderBaseUrl(provider)}
@@ -548,7 +575,7 @@ export function SettingsOverlay({
                 hint="留空则使用该厂商默认模型。"
                 value={modelDraft}
                 onChangeText={(text) => {
-                  markAiEdited();
+                  markAiFieldEdited('model');
                   setModelDraft(text);
                 }}
                 placeholder={placeholderModel(provider)}
@@ -560,7 +587,7 @@ export function SettingsOverlay({
                 hint="保存后只写入系统安全存储，可随时清除。"
                 value={apiKeyDraft}
                 onChangeText={(text) => {
-                  markAiEdited();
+                  // API Key 输入框没有首屏回填（恒为空串），无需脏输入标记。
                   setApiKeyDraft(text);
                 }}
                 placeholder={hasApiKey ? '已保存密钥，留空保持不变' : '粘贴你的 API Key'}

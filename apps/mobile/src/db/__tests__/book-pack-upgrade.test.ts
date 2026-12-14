@@ -292,6 +292,58 @@ describe('M3.5-A：判分字段哈希 / 快路径完整性 / 归档复活 / 划�
     };
   }
 
+  it('仅改解析 / 原书引文（判分哈希不变）：升级成功落库且 stale 仍为 0', async () => {
+    const driver = await openNodeSqliteTestDriver();
+    try {
+      await runLocalMigrations(driver);
+      const base = {
+        id: 'q-explain',
+        type: 'true_false',
+        prompt: '判断题',
+        correctAnswer: true,
+      } as const;
+      await upsertBookPack(
+        driver,
+        buildSingleQuestionPack({
+          packVersion: 1,
+          question: { ...base, explanation: '旧解析', evidenceQuote: '旧引文' },
+        }),
+        { nowMs: 1_000 },
+      );
+      const result = await upsertBookPack(
+        driver,
+        buildSingleQuestionPack({
+          packVersion: 2,
+          question: {
+            ...base,
+            // 只改「非判分展示字段」：哈希不变 → unchanged 分支，
+            // 但新解析与新引文必须立即落库，且 stale 保持 0（保留 SRS 掌握度）。
+            explanation: '新解析：这一句更准确。',
+            evidenceQuote: '新引文：原文第 1 章第 1 段。',
+          },
+        }),
+        { nowMs: 2_000 },
+      );
+      expect(result.action).toBe('upgraded');
+      expect(result.summary.staleQuestions).toBe(0);
+      const row = await driver.getFirst<{
+        stale: number;
+        explanation: string;
+        evidence_quote: string;
+      }>('SELECT stale, explanation, evidence_quote FROM questions WHERE book_id = ? AND id = ?', [
+        PACK_ID,
+        'q-explain',
+      ]);
+      expect(row).toEqual({
+        stale: 0,
+        explanation: '新解析：这一句更准确。',
+        evidence_quote: '新引文：原文第 1 章第 1 段。',
+      });
+    } finally {
+      await driver.close();
+    }
+  });
+
   it('仅改判断题真值：哈希变化 → 识别 stale 且新真值生效', async () => {
     const driver = await openNodeSqliteTestDriver();
     try {
@@ -686,6 +738,69 @@ describe('M3.5-A：判分字段哈希 / 快路径完整性 / 归档复活 / 划�
         [PACK_ID],
       );
       expect(row).toEqual({ question_count: 1, card_count: 0 });
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('两章正文完全相同且互换顺序：各章划线按原归属章节 id 迁移，绝不串章', async () => {
+    const driver = await openNodeSqliteTestDriver();
+    try {
+      await runLocalMigrations(driver);
+      // 两章正文（含标题）逐字节相同 → content_hash 相同，是串章最容易发生的场景。
+      const duplicateChapter = {
+        title: '重复正文',
+        paragraphs: ['同一段正文。', '第二段。'],
+      };
+      const v1Chapters: readonly ChapterSpec[] = [
+        { id: 'ch-a', index: 0, ...duplicateChapter },
+        { id: 'ch-b', index: 1, ...duplicateChapter },
+      ];
+      const v2Chapters: readonly ChapterSpec[] = [
+        { id: 'ch-a', index: 1, ...duplicateChapter },
+        { id: 'ch-b', index: 0, ...duplicateChapter },
+      ];
+      await upsertBookPack(
+        driver,
+        buildPack({
+          packVersion: 1,
+          chapters: v1Chapters,
+          questions: [{ id: 'q-1', prompt: '题干' }],
+        }),
+        { nowMs: 1_000 },
+      );
+      const sharedHash = computeChapterHash(duplicateChapter.title, duplicateChapter.paragraphs);
+      const insertHighlight = async (id: string, chapterIndex: number): Promise<void> => {
+        await driver.run(
+          `INSERT INTO highlights (
+             id, book_id, chapter_index, paragraph_index, quote, pack_id, pack_version,
+             chapter_content_hash, detached_to_chapter_summary, is_favorite, shared_to_club,
+             client_event_id, created_at_ms, updated_at_ms
+           ) VALUES (?, ?, ?, 0, ?, ?, 1, ?, 0, 1, 0, ?, 1500, 1500)`,
+          [id, PACK_ID, chapterIndex, `划线 ${id}`, PACK_ID, sharedHash, `evt-${id}`],
+        );
+      };
+      await insertHighlight('hl-ch-a', 0);
+      await insertHighlight('hl-ch-b', 1);
+
+      const result = await upsertBookPack(
+        driver,
+        buildPack({
+          packVersion: 2,
+          chapters: v2Chapters,
+          questions: [{ id: 'q-1', prompt: '题干' }],
+        }),
+        { nowMs: 2_000 },
+      );
+      expect(result.action).toBe('upgraded');
+      const rows = await driver.getAll<{ id: string; chapter_index: number; pack_version: number }>(
+        'SELECT id, chapter_index, pack_version FROM highlights ORDER BY id',
+      );
+      // 按原章节归属迁移：A 的划线跟着 A 到新章号 1，B 的跟着 B 到 0。
+      expect(rows).toEqual([
+        { id: 'hl-ch-a', chapter_index: 1, pack_version: 2 },
+        { id: 'hl-ch-b', chapter_index: 0, pack_version: 2 },
+      ]);
     } finally {
       await driver.close();
     }

@@ -427,10 +427,15 @@ describe('saveAiSettings：跨存储失败保护', () => {
     }
   });
 
-  it('保存前 getSecret 失败不影响保存本身（回滚基线降级为 null）', async () => {
+  it('保存前 getSecret 失败 → 直接抛错，绝不盲写 / 瞎删既有密钥', async () => {
     const driver = await openDriver();
     const secretStore = createMemorySecretStore();
     try {
+      await saveAiSettings(driver, secretStore, {
+        provider: 'openai_compatible',
+        model: 'gpt-4o-mini',
+        apiKey: SAMPLE_SECRET,
+      });
       const brokenGetStore: SecretKeyValueStore = {
         async getSecret(): Promise<string | null> {
           throw new Error('keystore read failed');
@@ -442,20 +447,51 @@ describe('saveAiSettings：跨存储失败保护', () => {
           secretStore.map.delete(key);
         },
       };
-      // 保存本身不抛错（getSecret 失败只影响回滚基线，降级为 null）。
-      const result = await saveAiSettings(driver, brokenGetStore, {
-        model: 'gpt-4o',
+      const setSpy = vi.spyOn(secretStore, 'setSecret');
+      const deleteSpy = vi.spyOn(secretStore, 'deleteSecret');
+      await expect(
+        saveAiSettings(driver, brokenGetStore, { model: 'gpt-4o', apiKey: 'sk-new' }),
+      ).rejects.toThrowError('keystore read failed');
+      // 连安全存储都读不出来时不写不删：旧密钥与旧元数据都被完整保留。
+      expect(setSpy).toHaveBeenCalledTimes(0);
+      expect(deleteSpy).toHaveBeenCalledTimes(0);
+      expect(secretStore.map.get(AI_API_KEY_SECRET)).toBe(SAMPLE_SECRET);
+      expect((await readAiSettings(driver, secretStore)).model).toBe('gpt-4o-mini');
+    } finally {
+      vi.restoreAllMocks();
+      await driver.close();
+    }
+  });
+
+  it('只改模型名时 app_meta 事务失败 → 原有 API Key 完好，deleteSecret 0 次调用', async () => {
+    const driver = await openDriver();
+    const secretStore = createMemorySecretStore();
+    try {
+      await saveAiSettings(driver, secretStore, {
+        provider: 'openai_compatible',
+        model: 'gpt-4o-mini',
         apiKey: SAMPLE_SECRET,
       });
-      // 返回值由同一个坏 store 读取，密钥读取降级为「未配置」属预期行为。
-      expect(result.hasApiKey).toBe(false);
-      // 明文确实写进了安全存储：换好 store 读回验证。
-      const reread = await readAiSettings(driver, secretStore);
-      expect(reread.apiKey).toBe(SAMPLE_SECRET);
-      expect(reread.hasApiKey).toBe(true);
-      expect(reread.model).toBe('gpt-4o');
+      const getSpy = vi.spyOn(secretStore, 'getSecret');
+      const setSpy = vi.spyOn(secretStore, 'setSecret');
+      const deleteSpy = vi.spyOn(secretStore, 'deleteSecret');
+      vi.spyOn(driver, 'withTransaction').mockRejectedValueOnce(
+        new Error('app_meta write failed'),
+      );
+
+      await expect(
+        saveAiSettings(driver, secretStore, { model: 'deepseek-reasoner' }),
+      ).rejects.toThrowError('app_meta write failed');
+
+      // apiKey 缺席：安全存储零读取、零写入、零删除。
+      expect(getSpy).toHaveBeenCalledTimes(0);
+      expect(setSpy).toHaveBeenCalledTimes(0);
+      expect(deleteSpy).toHaveBeenCalledTimes(0);
+      // 原有 API Key 与元数据都完好无损。
       expect(secretStore.map.get(AI_API_KEY_SECRET)).toBe(SAMPLE_SECRET);
+      expect((await readAiSettings(driver, secretStore)).model).toBe('gpt-4o-mini');
     } finally {
+      vi.restoreAllMocks();
       await driver.close();
     }
   });

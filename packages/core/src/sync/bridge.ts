@@ -32,15 +32,14 @@ export interface SyncOrderedRecord {
  * 云端聚合多本书时必须带上 bookId 前缀。`bookId` 缺失或 trim 后为空时原样
  * 返回 `entityId`，向下兼容单书 / 老客户端调用。
  *
- * 无碰撞编码（M-20）：
- * - 正常业务 id（不含 `::` 且不以 `#` 开头）保持 `bookId::entityId` 的既有形状，
- *   与历史输出 / 现有测试 100% 一致；
- * - 含 `::` 或以 `#` 开头的 `bookId`（极可能是病态 / 伪造输入）改用长度前缀
- *   编码 `#${bookId.length}:${bookId}::${entityId}`。长度前缀让分隔符落在
- *   可被前缀唯一确定的位置，因此
- *   `scopeBookEntityId('c', 'a::b')`（→ `c::a::b`）与
- *   `scopeBookEntityId('b::c', 'a')`（→ `#3:b::c::a`）不可能相等，
- *   形如 `#4:a` 的伪造前缀也会被再次转义，从数学上消除所有碰撞。
+ * 无碰撞编码（M-20 / M3.5-C 再次收紧）：
+ * - 正常业务 id（不含任何 `:` 且不以 `#` 开头）保持 `bookId::entityId` 的既有形状，
+ *   与历史输出 / 现有测试 100% 一致（`shan-yue-ji` / UUID 都不含冒号）；
+ * - **只要 `bookId` 含任何单个冒号或以 `#` 开头**，就改用长度前缀编码
+ *   `#${bookId.length}:${bookId}::${entityId}`。仅判断 `::` 是不够的：
+ *   `scopeBookEntityId('b', 'a:')`（→ `a:::b`）与
+ *   `scopeBookEntityId(':b', 'a')`（→ `a:::b`）会撞成同一字符串；
+ *   收紧到单字符后，任何含冒号的 bookId 都走前缀编码，边界重叠从数学上消失。
  */
 export function scopeBookEntityId(entityId: string, bookId?: string): string {
   if (bookId === undefined) {
@@ -50,7 +49,7 @@ export function scopeBookEntityId(entityId: string, bookId?: string): string {
   if (trimmedBookId.length === 0) {
     return entityId;
   }
-  if (trimmedBookId.includes('::') || trimmedBookId.startsWith('#')) {
+  if (trimmedBookId.includes(':') || trimmedBookId.startsWith('#')) {
     return `#${trimmedBookId.length}:${trimmedBookId}::${entityId}`;
   }
   return `${trimmedBookId}::${entityId}`;

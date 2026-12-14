@@ -16,6 +16,7 @@ import { runLocalMigrations } from '../migrations';
 import { APP_META_KEYS, readAppMeta } from '../app-meta';
 import {
   advancePracticeSessionCursor,
+  isPracticeSessionInvalidatedError,
   loadOrStartPracticeSession,
   restorePracticeSession,
   savePracticeDraft,
@@ -236,7 +237,7 @@ describe('K. M-09 会话版本号：revision 单调递增且解析向后兼容',
     }
   });
 
-  it('K5 旧快照（无 revision / itemSignatures）解析为 undefined，仍可被动恢复', async () => {
+  it('K5 旧快照（无 revision / itemSignatures）解析为 undefined，恢复时按当前库内行补齐签名落盘', async () => {
     const driver = await openDemoDriver();
     try {
       const started = (await loadOrStartPracticeSession(driver, {
@@ -253,17 +254,32 @@ describe('K. M-09 会话版本号：revision 单调递增且解析向后兼容',
            ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
         [APP_META_KEYS.practiceActiveSession, JSON.stringify(parsed)],
       );
+      // M3.5-C / R-M06：首次恢复补算签名 —— 既不丢未完成进度，又让后续热升级可识别改题。
       const restored = await restorePracticeSession(driver);
       expect(restored).not.toBeNull();
       expect(restored?.snapshot.revision).toBeUndefined();
-      expect(restored?.snapshot.itemSignatures).toBeUndefined();
       expect(restored?.snapshot.sessionId).toBe(started.snapshot.sessionId);
+      const signatures = restored?.snapshot.itemSignatures ?? {};
+      expect(Object.keys(signatures)).toHaveLength(restored?.snapshot.items.length ?? 0);
+      for (const key of restored?.snapshot.items ?? []) {
+        const answerKey = practiceAnswerKey(key.bookId, key.questionId);
+        const row = await driver.getFirst<{ type: string; content_hash: string }>(
+          'SELECT type, content_hash FROM questions WHERE book_id = ? AND id = ?',
+          [key.bookId, key.questionId],
+        );
+        expect(signatures[answerKey]).toBe(`${row?.type}:${row?.content_hash}`);
+      }
+      // 已真正落盘：直接读 app_meta 也能看到补齐的签名。
+      const persisted = JSON.parse(
+        (await readAppMeta(driver, APP_META_KEYS.practiceActiveSession)) ?? '{}',
+      ) as Record<string, unknown>;
+      expect(persisted['itemSignatures']).toEqual(signatures);
     } finally {
       await driver.close();
     }
   });
 
-  it('K6 非法 revision / itemSignatures 形状被安全丢弃（不废整轮）', async () => {
+  it('K6 非法 revision / itemSignatures 形状：revision 丢弃，半截签名表直接判会话无效', async () => {
     const driver = await openDemoDriver();
     try {
       const started = (await loadOrStartPracticeSession(driver, {
@@ -272,20 +288,29 @@ describe('K. M-09 会话版本号：revision 单调递增且解析向后兼容',
         nowMs: 2000,
       })) as PracticeSession;
       expect(started.snapshot.revision).toBe(1);
-      const raw = await readAppMeta(driver, APP_META_KEYS.practiceActiveSession);
-      const parsed = JSON.parse(raw ?? '{}') as Record<string, unknown>;
-      parsed.revision = -3;
-      parsed.itemSignatures = { 'not-in-session': 'x:y', nested: 42 };
-      await driver.run(
-        `INSERT INTO app_meta (key, value, updated_at_ms) VALUES (?, ?, 2000)
-           ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-        [APP_META_KEYS.practiceActiveSession, JSON.stringify(parsed)],
-      );
+      const overwrite = async (mutate: (parsed: Record<string, unknown>) => void) => {
+        const raw = await readAppMeta(driver, APP_META_KEYS.practiceActiveSession);
+        const parsed = JSON.parse(raw ?? '{}') as Record<string, unknown>;
+        mutate(parsed);
+        await driver.run(
+          `INSERT INTO app_meta (key, value, updated_at_ms) VALUES (?, ?, 2000)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+          [APP_META_KEYS.practiceActiveSession, JSON.stringify(parsed)],
+        );
+      };
+      // 非法 revision 单独出现：只丢弃版本号，会话仍可安全恢复。
+      await overwrite((parsed) => {
+        parsed.revision = -3;
+      });
       const restored = await restorePracticeSession(driver);
       expect(restored).not.toBeNull();
       expect(restored?.snapshot.revision).toBeUndefined();
-      // 形状非法的签名表整体丢弃：此时不做签名校验（向后兼容旧快照）。
-      expect(restored?.snapshot.itemSignatures).toBeUndefined();
+
+      // 半截签名表（缺题键 / 值类型非法）：直接判整份快照无效，绝不降级成不校验。
+      await overwrite((parsed) => {
+        parsed.itemSignatures = { 'not-in-session': 'x:y', nested: 42 };
+      });
+      expect(await restorePracticeSession(driver)).toBeNull();
     } finally {
       await driver.close();
     }
@@ -472,6 +497,240 @@ describe('K. M-14 主观题判对口径复用 @glint/core 的 isAnswerCorrect', 
       expect(await submit('k11-edge', { mode: 'ai', aiScore: 7 })).toBe(true);
       expect(await submit('k11-self-ok', { mode: 'self', selfRatedMastered: true })).toBe(true);
       expect(await submit('k11-self-no', { mode: 'self', selfRatedMastered: false })).toBe(false);
+    } finally {
+      await driver.close();
+    }
+  });
+});
+
+describe('L. M3.5-C：快速切书 / 题包热升级删题的会话一致性', () => {
+  /**
+   * L1：B 书未完成会话（含草稿）→ 切到 A 组卷（慢查询期间用户秒切回 B）→
+   * 最终必须 B 书会话在 UI 与 SQLite 中一致，且 B 的草稿完好无损。
+   */
+  it('L1 组卷闸门拒绝过期提交：B 书未完成会话与草稿不被 A 书迟到结果覆盖', async () => {
+    const driver = await openDemoDriver();
+    try {
+      // 1) B 书开一轮并写一条主观草稿。
+      const bSession = (await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'demo-bei-ying',
+        localDate: '2026-12-13',
+        forceNew: true,
+        nowMs: 2000,
+      })) as PracticeSession;
+      let gen = 1;
+      const draftQuestion = bSession.questions.find((item) => item.type === 'subjective');
+      if (draftQuestion !== undefined) {
+        await savePracticeDraft(driver, {
+          sessionId: bSession.snapshot.sessionId,
+          bookId: draftQuestion.bookId,
+          questionId: draftQuestion.questionId,
+          text: 'B 书未提交的草稿。',
+          nowMs: 2100,
+        });
+      }
+      const bSnapshotBefore = await readAppMeta(driver, APP_META_KEYS.practiceActiveSession);
+
+      // 2) 用户切到 A 书（代际 +1），启动 A 的组卷；组卷 await 期间用户又秒切回 B
+      //    （代际再 +1）—— 这份迟到的 A 结果必须被提交闸门拒绝。
+      gen += 1; // 切到 A
+      const aGen = gen;
+      const pendingA = loadOrStartPracticeSession(driver, {
+        scopeBookId: 'demo-shan-yue-ji',
+        localDate: '2026-12-13',
+        forceNew: true,
+        nowMs: 3000,
+        // 用户已切回 B：这次组卷必须放弃落盘，绝不污染活跃会话。
+        shouldCommit: () => aGen === gen,
+      });
+      gen += 1; // 秒切回 B
+      const aResult = await pendingA;
+      expect(aResult).toBeNull();
+
+      // 3) SQLite 里的活跃会话仍是 B（sessionId 与草稿一字未变）。
+      expect(await readAppMeta(driver, APP_META_KEYS.practiceActiveSession)).toBe(
+        bSnapshotBefore,
+      );
+      const restoredB = (await restorePracticeSession(driver)) as PracticeSession;
+      expect(restoredB.snapshot.sessionId).toBe(bSession.snapshot.sessionId);
+      expect(restoredB.snapshot.scopeBookId).toBe('demo-bei-ying');
+      if (draftQuestion !== undefined) {
+        const answerKey = practiceAnswerKey(draftQuestion.bookId, draftQuestion.questionId);
+        expect(restoredB.snapshot.draftTexts?.[answerKey]).toBe('B 书未提交的草稿。');
+      }
+
+      // 4) 对照：代数未变时同样的组卷会正常落盘（闸门本身不误伤正常路径）。
+      const committedGen = gen;
+      const committed = await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'demo-shan-yue-ji',
+        localDate: '2026-12-13',
+        forceNew: true,
+        nowMs: 4000,
+        shouldCommit: () => committedGen === gen,
+      });
+      expect(committed).not.toBeNull();
+      const persisted = (await restorePracticeSession(driver)) as PracticeSession;
+      expect(persisted.snapshot.sessionId).toBe(committed?.snapshot.sessionId);
+      expect(persisted.snapshot.scopeBookId).toBe('demo-shan-yue-ji');
+    } finally {
+      await driver.close();
+    }
+  });
+
+  /** L2：题包热升级删掉当前在练题 → restore 返回 null，提交抛结构化失效错误。 */
+  it('L2 题包升级删题：restore 失效且提交抛可识别的 PracticeSessionInvalidatedError', async () => {
+    const driver = await openDemoDriver();
+    try {
+      const session = (await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'demo-bei-ying',
+        localDate: '2026-12-13',
+        forceNew: true,
+        nowMs: 2000,
+      })) as PracticeSession;
+      const victim = session.questions[0];
+      if (victim === undefined) {
+        throw new Error('演示卷缺少题目');
+      }
+      // 模拟「题包升级把这题删了」：先归档，旧会话立刻失效。
+      await driver.run('UPDATE questions SET archived = 1 WHERE book_id = ? AND id = ?', [
+        victim.bookId,
+        victim.questionId,
+      ]);
+      expect(await restorePracticeSession(driver)).toBeNull();
+
+      let caught: unknown = null;
+      try {
+        await submitObjectiveAttempt(driver, {
+          sessionId: session.snapshot.sessionId,
+          bookId: victim.bookId,
+          questionId: victim.questionId,
+          selectedOptionIndex: 0,
+          localDate: '2026-12-13',
+          nowMs: 4000,
+        });
+      } catch (error) {
+        caught = error;
+      }
+      expect(isPracticeSessionInvalidatedError(caught)).toBe(true);
+      expect(
+        isPracticeSessionInvalidatedError(caught) ? caught.reason : null,
+      ).toBe('question_missing');
+    } finally {
+      await driver.close();
+    }
+  });
+
+  /** L4：无签名旧快照在提交时按当前库内行现场补算签名，正常提交并写回签名。 */
+  it('L4 无签名旧快照提交时按需补算签名：未改题正常落库，改题则抛 content_changed', async () => {
+    const driver = await openDemoDriver();
+    try {
+      const started = (await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'demo-bei-ying',
+        localDate: '2026-12-13',
+        forceNew: true,
+        nowMs: 2000,
+      })) as PracticeSession;
+      const victim = started.questions.find((item) => item.type !== 'subjective');
+      if (victim === undefined) {
+        throw new Error('演示卷缺少客观题');
+      }
+      // 剥掉签名（模拟升级前旧快照，且未经过 restore / loadOrStart 补齐）。
+      const raw = await readAppMeta(driver, APP_META_KEYS.practiceActiveSession);
+      const parsed = JSON.parse(raw ?? '{}') as Record<string, unknown>;
+      delete parsed.itemSignatures;
+      await driver.run(
+        `INSERT INTO app_meta (key, value, updated_at_ms) VALUES (?, ?, 2000)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        [APP_META_KEYS.practiceActiveSession, JSON.stringify(parsed)],
+      );
+
+      // 未改题：提交成功，写回的会话快照已补齐完整签名。
+      const submitted = await submitObjectiveAttempt(driver, {
+        sessionId: started.snapshot.sessionId,
+        bookId: victim.bookId,
+        questionId: victim.questionId,
+        selectedOptionIndex: victim.type === 'single_choice' ? 0 : undefined,
+        selectedBoolean: victim.type === 'true_false' ? true : undefined,
+        localDate: '2026-12-13',
+        nowMs: 3000,
+      });
+      expect(submitted.alreadyAnswered).toBe(false);
+      expect(Object.keys(submitted.snapshot.itemSignatures ?? {})).toHaveLength(
+        submitted.snapshot.items.length,
+      );
+
+      // 签名已随上次提交落盘：此后热升级改掉另一道题 → 提交被识别为 content_changed。
+      const other = started.questions.find(
+        (item) => item.type !== 'subjective' && item.questionId !== victim.questionId,
+      );
+      if (other === undefined) {
+        throw new Error('演示卷缺少第二道客观题');
+      }
+      await driver.run('UPDATE questions SET content_hash = ? WHERE book_id = ? AND id = ?', [
+        '8'.repeat(64),
+        other.bookId,
+        other.questionId,
+      ]);
+      let caught: unknown = null;
+      try {
+        await submitObjectiveAttempt(driver, {
+          sessionId: started.snapshot.sessionId,
+          bookId: other.bookId,
+          questionId: other.questionId,
+          selectedOptionIndex: other.type === 'single_choice' ? 0 : undefined,
+          selectedBoolean: other.type === 'true_false' ? true : undefined,
+          localDate: '2026-12-13',
+          nowMs: 4000,
+        });
+      } catch (error) {
+        caught = error;
+      }
+      expect(isPracticeSessionInvalidatedError(caught)).toBe(true);
+      expect(isPracticeSessionInvalidatedError(caught) ? caught.reason : null).toBe(
+        'content_changed',
+      );
+    } finally {
+      await driver.close();
+    }
+  });
+
+  /** L3：题包升级改题（内容签名漂移）→ 提交抛 content_changed。 */
+  it('L3 题包升级改题：提交抛 content_changed，可被控制器识别后自动重抽', async () => {
+    const driver = await openDemoDriver();
+    try {
+      const session = (await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'demo-bei-ying',
+        localDate: '2026-12-13',
+        forceNew: true,
+        nowMs: 2000,
+      })) as PracticeSession;
+      const victim = session.questions.find((item) => item.type !== 'subjective');
+      if (victim === undefined) {
+        throw new Error('演示卷缺少客观题');
+      }
+      await driver.run('UPDATE questions SET content_hash = ? WHERE book_id = ? AND id = ?', [
+        '9'.repeat(64),
+        victim.bookId,
+        victim.questionId,
+      ]);
+      let caught: unknown = null;
+      try {
+        await submitObjectiveAttempt(driver, {
+          sessionId: session.snapshot.sessionId,
+          bookId: victim.bookId,
+          questionId: victim.questionId,
+          selectedOptionIndex: victim.type === 'single_choice' ? 0 : undefined,
+          selectedBoolean: victim.type === 'true_false' ? true : undefined,
+          localDate: '2026-12-13',
+          nowMs: 4000,
+        });
+      } catch (error) {
+        caught = error;
+      }
+      expect(isPracticeSessionInvalidatedError(caught)).toBe(true);
+      expect(isPracticeSessionInvalidatedError(caught) ? caught.reason : null).toBe(
+        'content_changed',
+      );
     } finally {
       await driver.close();
     }

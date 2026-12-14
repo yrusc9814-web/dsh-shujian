@@ -816,13 +816,22 @@ export async function bindQuestionPackToLocalBook(
             record.question.contentHash ?? '',
           );
         } else {
-          // unchanged：保留历史作答与复习进度，只同步排序位与对齐缓存。
+          // unchanged：判分语义未变 → 保留历史作答与复习进度；
+          // 但非判分展示 / 定位字段必须一并写正（M3.5-C / R-M02）：
+          // 修错别字、润色解析、修正原书引文都不改判分哈希，却必须立即生效。
           await tx.run(
             `UPDATE questions
-                SET sort_order = ?, aligned_chapter_index = ?, aligned_paragraph_index = ?,
+                SET explanation = ?, evidence_quote = ?, chapter_index = ?,
+                    evidence_chapter_index = ?, evidence_paragraph_index = ?,
+                    sort_order = ?, aligned_chapter_index = ?, aligned_paragraph_index = ?,
                     alignment_status = ?, stale = 0, archived = 0
               WHERE book_id = ? AND id = ?`,
             [
+              record.question.explanation,
+              record.question.evidenceQuote,
+              record.question.chapterIndex ?? null,
+              record.question.evidenceLocator?.chapterIndex ?? null,
+              record.question.evidenceLocator?.paragraphIndex ?? null,
               record.sortOrder,
               record.alignedChapterIndex,
               record.alignedParagraphIndex,

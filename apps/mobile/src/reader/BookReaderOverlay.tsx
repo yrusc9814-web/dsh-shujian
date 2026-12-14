@@ -112,6 +112,7 @@ import {
   ParagraphActionsPanel,
   type ReaderParagraphTarget,
 } from './reader-panels';
+import { reconcileParagraphTargetAfterReload } from './reader-note-draft';
 import { shouldFlushReadingSeconds, listPendingSecondsBuckets, shouldRolloverReadingDate } from './reader-timer';
 
 /** 三档纸色展示顺序与中文标签。 */
@@ -491,24 +492,11 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
         }
         setChapterNotes(result);
         // 面板打开期间刷新：按 id 或段位重新对齐划线快照，首次收藏后按钮立刻变「已收藏」。
-        setParagraphTarget((previous) => {
-          if (previous === null) {
-            return previous;
-          }
-          const merged = [...result.anchored, ...result.summary];
-          const byId =
-            previous.highlight === null
-              ? undefined
-              : merged.find((row) => row.id === previous.highlight?.id);
-          const matched =
-            byId ??
-            merged.find(
-              (row) =>
-                row.chapterIndex === previous.chapterIndex &&
-                row.paragraphIndex === previous.paragraphIndex,
-            );
-          return { ...previous, highlight: matched ?? null };
-        });
+        // M3.5-C / R-B03：纯函数只从 `anchored`（精确挂载）匹配 —— 改版后脱落进
+        // 历史批注汇总（summary）的旧划线绝不挂回当前正文段落。
+        setParagraphTarget((previous) =>
+          previous === null ? null : reconcileParagraphTargetAfterReload(previous, result),
+        );
       } catch {
         // 读取失败不打断阅读：下一次换章 / 写入成功会重新拉取。
       }
@@ -572,7 +560,9 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
         readonly note?: string | null;
       }): Promise<boolean> => {
         const target = paragraphTarget;
-        if (target === null || highlightBusy || isPreview) {
+        // `chapterNotes === null` = 本章划线仍在首屏异步读取，此时 UI 快照可能缺旧记；
+        // 任何写库都会把「空串」当成清空，必须等首屏读完再允许落库。
+        if (target === null || highlightBusy || isPreview || chapterNotes === null) {
           return false;
         }
         const driver = getMobileDatabase();
@@ -606,13 +596,13 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
           }
         }
       },
-      [highlightBusy, isPreview, onHighlightsChanged, paragraphTarget, reloadChapterNotes, session.bookId],
+      [chapterNotes, highlightBusy, isPreview, onHighlightsChanged, paragraphTarget, reloadChapterNotes, session.bookId],
     );
 
     /** 收藏金句：未划线时立即原子创建 `isFavorite = 1`，已有则只翻收藏位。 */
     const handleToggleFavorite = useCallback(() => {
       const target = paragraphTarget;
-      if (target === null) {
+      if (target === null || highlightBusy || isPreview || chapterNotes === null) {
         return;
       }
       const nextFavorite = !(target.highlight?.isFavorite ?? false);
@@ -623,6 +613,8 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
           showPillToast({ message: '本地书房还没准备好，稍后再试一次', kind: 'poke' });
           return;
         }
+        // 与共享 / 保存想法共用同一把忙锁：连点「收藏 → 共享」不会各自拿旧快照互相覆盖。
+        setHighlightBusy(true);
         void setHighlightFavorite(driver, {
           highlightId: target.highlight.id,
           isFavorite: nextFavorite,
@@ -639,6 +631,11 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
           })
           .catch(() => {
             showPillToast({ message: '收藏状态没存进去，再点一次就好', kind: 'poke' });
+          })
+          .finally(() => {
+            if (mountedRef.current) {
+              setHighlightBusy(false);
+            }
           });
         return;
       }
@@ -652,7 +649,15 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
           kind: nextFavorite ? 'checkin' : 'poke',
         });
       });
-    }, [applyHighlight, onHighlightsChanged, paragraphTarget, reloadChapterNotes]);
+    }, [
+      applyHighlight,
+      chapterNotes,
+      highlightBusy,
+      isPreview,
+      onHighlightsChanged,
+      paragraphTarget,
+      reloadChapterNotes,
+    ]);
 
     /** 共享到亲友圈：开关直接落库；未划线时顺手建一条划线条目（不改任何批注槽位）。 */
     const handleToggleShared = useCallback(() => {
@@ -679,7 +684,8 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
     const handleSaveNote = useCallback(
       (note: string) => {
         const target = paragraphTarget;
-        if (target === null) {
+        // 首屏划线未读完前不允许保存：空输入框会被误判为「清空想法」。
+        if (target === null || highlightBusy || isPreview || chapterNotes === null) {
           return;
         }
         const trimmed = note.trim();
@@ -701,13 +707,13 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
           });
         });
       },
-      [applyHighlight, paragraphTarget, updatePanel],
+      [applyHighlight, chapterNotes, highlightBusy, isPreview, paragraphTarget, updatePanel],
     );
 
     /** 软删除划线：划线与全部批注同事务标删，重复删除幂等。 */
     const handleDeleteHighlight = useCallback(
       (highlightId: string) => {
-        if (highlightBusy || isPreview) {
+        if (highlightBusy || isPreview || chapterNotes === null) {
           return;
         }
         const driver = getMobileDatabase();
@@ -744,7 +750,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
           }
         })();
       },
-      [highlightBusy, isPreview, onHighlightsChanged, panel, reloadChapterNotes, updatePanel],
+      [chapterNotes, highlightBusy, isPreview, onHighlightsChanged, panel, reloadChapterNotes, updatePanel],
     );
 
     /** 轻点 / 长按正文段落：只读查阅模式绝不打开编辑面板。 */
@@ -2327,7 +2333,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
                 theme={paperTheme}
                 insetsBottom={insets.bottom}
                 target={paragraphTarget}
-                busy={highlightBusy}
+                busy={highlightBusy || chapterNotes === null}
                 onToggleFavorite={handleToggleFavorite}
                 onToggleShared={handleToggleShared}
                 onSaveNote={handleSaveNote}

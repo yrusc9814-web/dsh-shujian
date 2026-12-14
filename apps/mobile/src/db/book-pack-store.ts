@@ -87,6 +87,18 @@ interface ExistingQuestionRow {
   readonly aligned_chapter_index: number | null;
   readonly aligned_paragraph_index: number | null;
   readonly alignment_status: string;
+  /**
+   * 以下为「非判分展示 / 定位字段」（M3.5-C / R-M02）。
+   *
+   * 它们不参与判分哈希，但会影响用户看到的解析、原书引文与可点跳转位置；
+   * 快速幂等比对必须一并比较，否则修错别字 / 润色解析的同版本重放
+   * 会被误判为「完全没变」而永不落库。
+   */
+  readonly explanation: string;
+  readonly evidence_quote: string;
+  readonly chapter_index: number | null;
+  readonly evidence_chapter_index: number | null;
+  readonly evidence_paragraph_index: number | null;
 }
 
 /** 已有书籍的完整元数据快照（快速幂等比对用）。 */
@@ -554,6 +566,18 @@ function isFastIdempotentReplay(
     ) {
       return false;
     }
+    // 非判分展示 / 定位字段（M3.5-C / R-M02）：解析、原引文、章节落点任一有变
+    // 都必须走正式升级路径，让「修错别字 / 润色解析」立即生效。
+    const columns = questionColumns(question, packQuestionHash(question));
+    if (
+      row.explanation !== columns.explanation ||
+      row.evidence_quote !== columns.evidenceQuote ||
+      row.chapter_index !== columns.chapterIndex ||
+      row.evidence_chapter_index !== columns.evidenceChapterIndex ||
+      row.evidence_paragraph_index !== columns.evidenceParagraphIndex
+    ) {
+      return false;
+    }
   }
   // 书籍计数列（正式路径每次都会重写）也必须一致，否则走正式路径修正。
   if (
@@ -924,6 +948,11 @@ async function syncSideCollections(
  * 在段落上。判定标准与 `isAnchoredHighlight` 同口径：未软删 + 未脱离正文 +
  * 章节内容哈希一致；若章节只是发生了重排（id 与 content_hash 均未变），
  * 也按稳定章节把 `chapter_index` 与 `pack_version` 一并迁移对齐。
+ *
+ * M3.5-C / R-B02 防串章：先按每个 unchanged 章节的**旧章号 + 内容哈希**
+ * 查出各自原本归属的 `highlight.id`，再按 id 更新到新章号 —— 绝不在循环里
+ * 边改 `chapter_index` 边只按 `chapter_content_hash` 匹配（一旦循环推进，
+ * 后续章节就可能把前面已改过的行按同哈希再次「认领」，导致划线串章）。
  */
 async function syncUnchangedChapterHighlights(
   tx: SqliteTransactionExecutor,
@@ -937,6 +966,13 @@ async function syncUnchangedChapterHighlights(
     readonly nowMs: number;
   },
 ): Promise<void> {
+  /**
+   * 第一步：先把每个 unchanged 章节「旧章号 + 内容哈希」下归属的划线 id 全部认领。
+   *
+   * 必须在任何 UPDATE 之前完成所有查询：若边查边改，后面章节的查询会把前面已
+   * 迁到同章号的行再次认领（两章正文完全相同时尤其致命），划线就会来回串章。
+   */
+  const assignments: { readonly chapterIndex: number; readonly ids: readonly string[] }[] = [];
   for (const entry of input.plan.chapters) {
     if (entry.status !== 'unchanged') {
       continue;
@@ -951,13 +987,34 @@ async function syncUnchangedChapterHighlights(
     if (previous !== undefined && previous.content_hash !== contentHash) {
       continue;
     }
-    await tx.run(
-      `UPDATE highlights
-          SET pack_id = ?, pack_version = ?, chapter_index = ?, updated_at_ms = ?
-        WHERE book_id = ? AND chapter_content_hash = ?
+    // 旧章号以数据库里的真实值为准（此时尚未被本轮更新过）。
+    const chapterIndex = previous?.chapter_index ?? chapter.index;
+    const rows = await tx.getAll<{ readonly id: string }>(
+      `SELECT id FROM highlights
+        WHERE book_id = ? AND chapter_index = ? AND chapter_content_hash = ?
           AND deleted_at_ms IS NULL AND detached_to_chapter_summary = 0`,
-      [input.packId, input.packVersion, chapter.index, input.nowMs, input.bookId, contentHash],
+      [input.bookId, chapterIndex, contentHash],
     );
+    assignments.push({
+      chapterIndex: chapter.index,
+      ids: rows.map((row) => row.id),
+    });
+  }
+  // 第二步：按认领到的 id 精确迁移（同一条划线绝不被两章同时认领）。
+  const updated = new Set<string>();
+  for (const assignment of assignments) {
+    for (const id of assignment.ids) {
+      if (updated.has(id)) {
+        continue;
+      }
+      updated.add(id);
+      await tx.run(
+        `UPDATE highlights
+            SET pack_id = ?, pack_version = ?, chapter_index = ?, updated_at_ms = ?
+          WHERE id = ? AND deleted_at_ms IS NULL AND detached_to_chapter_summary = 0`,
+        [input.packId, input.packVersion, assignment.chapterIndex, input.nowMs, id],
+      );
+    }
   }
 }
 
@@ -1020,7 +1077,9 @@ export async function upsertBookPack(
     );
     const existingQuestionRows = await tx.getAll<ExistingQuestionRow>(
       `SELECT id, content_hash, archived, sort_order,
-              aligned_chapter_index, aligned_paragraph_index, alignment_status
+              aligned_chapter_index, aligned_paragraph_index, alignment_status,
+              explanation, evidence_quote, chapter_index,
+              evidence_chapter_index, evidence_paragraph_index
          FROM questions WHERE book_id = ?`,
       [bookId],
     );
@@ -1200,25 +1259,34 @@ export async function upsertBookPack(
           );
         }
       } else {
-        // unchanged：保留历史作答与复习进度；同步排序位、对齐缓存，并复活可能归档的同 id 题。
-        // `aligned_*` 必须一并写正：否则历史脏落点会在同版本重放后永久留存。
+        // unchanged：判分语义未变 → 保留 `stale = 0` 与用户 SRS 掌握度；
+        // 但非判分展示 / 定位字段必须一并写正（M3.5-C / R-M02）：修错别字、润色解析、
+        // 修正原书引文都属「判分不变但用户可见内容变了」，绝不静默保留旧值。
         const question = incomingQuestions.get(entry.id);
         const alignment =
           question === undefined
             ? null
             : expectedQuestionAlignment(question);
-        if (alignment === null) {
+        if (question === undefined || alignment === null) {
           await tx.run(
             'UPDATE questions SET sort_order = ?, stale = 0, archived = 0 WHERE book_id = ? AND id = ?',
             [questionOrder.get(entry.id) ?? 0, bookId, entry.id],
           );
         } else {
+          const columns = questionColumns(question, packQuestionHash(question));
           await tx.run(
             `UPDATE questions
-                SET sort_order = ?, aligned_chapter_index = ?, aligned_paragraph_index = ?,
+                SET explanation = ?, evidence_quote = ?, chapter_index = ?,
+                    evidence_chapter_index = ?, evidence_paragraph_index = ?,
+                    sort_order = ?, aligned_chapter_index = ?, aligned_paragraph_index = ?,
                     alignment_status = ?, stale = 0, archived = 0
               WHERE book_id = ? AND id = ?`,
             [
+              columns.explanation,
+              columns.evidenceQuote,
+              columns.chapterIndex,
+              columns.evidenceChapterIndex,
+              columns.evidenceParagraphIndex,
               questionOrder.get(entry.id) ?? 0,
               alignment.chapter,
               alignment.paragraph,

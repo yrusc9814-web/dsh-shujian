@@ -1048,10 +1048,24 @@ describe('scopeBookEntityId：实体 id 书包作用域化', () => {
     expect(scopeBookEntityId('a', 'b::c')).toBe('#4:b::c::a');
     // 伪造 `#4:a` 前缀的 bookId 同样被再次转义，无法与正常输出相等。
     expect(scopeBookEntityId('q-1', '#4:a')).not.toBe(scopeBookEntityId('q-1', '4:a'));
-    expect(scopeBookEntityId('q-1', '4:a')).toBe('4:a::q-1');
+    expect(scopeBookEntityId('q-1', '#4:a')).toBe('#4:#4:a::q-1');
+    expect(scopeBookEntityId('q-1', '4:a')).toBe('#3:4:a::q-1');
     // 正常业务 id 的输出形状与历史完全一致（100% 向下兼容）。
     expect(scopeBookEntityId('q-1', 'book-1')).toBe('book-1::q-1');
     expect(scopeBookEntityId('card-1', 'book-1')).toBe('book-1::card-1');
+  });
+
+  it('单字符冒号边界也绝不重叠（M3.5-C / R-M09）', () => {
+    // 仅判断 `::` 时，这两种输入都会朴素拼成 `a:::b`：
+    // `'a:'` + `'b'` → `a:::b`；`'a'` + `':b'` → `a:::b`。
+    expect(scopeBookEntityId('b', 'a:')).not.toBe(scopeBookEntityId(':b', 'a'));
+    // 含任何冒号的 bookId 一律走长度前缀编码（输出可被前缀唯一解码）。
+    expect(scopeBookEntityId('b', 'a:')).toBe('#2:a:::b');
+    // `':b'` 作为实体 id 时拼接结果仍是 `a:::b`，与上一行绝不相等。
+    expect(scopeBookEntityId(':b', 'a')).toBe('a:::b');
+    // 尾随 / 内嵌冒号同样被转义。
+    expect(scopeBookEntityId('q-1', 'book:1')).toBe('#6:book:1::q-1');
+    expect(scopeBookEntityId('q-1', 'a:b:c')).toBe('#5:a:b:c::q-1');
   });
 });
 

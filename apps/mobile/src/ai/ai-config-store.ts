@@ -178,12 +178,14 @@ export async function readPublicAiSettings(
 /**
  * 保存 AI 配置（非敏感字段进 `app_meta`，密钥进安全存储）。
  *
- * 跨存储写入顺序（失败保护，VAN-243 收紧）：
- * 1. 有密钥补丁时**先写安全存储**：`setSecret` / `deleteSecret` 失败 → 直接抛错，
- *    `app_meta` 尚未改写，旧配置完整保留；
+ * 跨存储写入顺序（失败保护，VAN-243 收紧；M3.5-C 修正误删）：
+ * 1. 有密钥补丁时**先写安全存储**：`getSecret` 读旧密钥失败 → 直接抛错（不盲写不瞎删）；
+ *    `setSecret` / `deleteSecret` 失败 → 直接抛错，`app_meta` 尚未改写，旧配置完整保留；
  * 2. 安全存储成功后再写 `app_meta`（单笔事务）；若 `app_meta` 写入失败（极罕见），
- *    尝试把密钥回滚为写入前的旧值（回滚本身失败也吞掉），最后抛出原始错误；
- * 3. 无密钥补丁（`patch.apiKey === undefined`）时只写 `app_meta`，完全不触碰安全存储。
+ *    且本次确实改写过安全存储，才尝试把密钥回滚为写入前的旧值（回滚本身失败也吞掉），
+ *    最后抛出原始错误；
+ * 3. 无密钥补丁（`patch.apiKey === undefined`）时只写 `app_meta`，完全不触碰安全存储
+ *    （读写删均 0 次）——只改模型名 / BaseURL 失败绝不能误删用户原有密钥。
  *
  * 返回值是脱敏的 `PublicAiSettings`，绝不向 UI 回传明文 apiKey。
  *
@@ -204,12 +206,13 @@ export async function saveAiSettings(
   const nextModel = patch.model === undefined ? undefined : patch.model.trim();
 
   // 步骤 1：先落安全存储，失败时直接抛错，app_meta 保持旧配置。
-  // 回滚基线：写新密钥前读取旧密钥，供 app_meta 失败时恢复（读取失败不影响保存）。
+  // 回滚基线：写新密钥前读取旧密钥，供 app_meta 失败时恢复。
+  // 读取失败不能降级为「原无密钥」——否则 app_meta 失败时会误删用户原有密钥，直接失败退出。
   let previousSecret: string | null = null;
+  /** 安全存储是否已被本函数成功改写（只有成功改写过才有资格回滚）。 */
+  let secretMutated = false;
   if (patch.apiKey !== undefined) {
-    previousSecret = await secretStore
-      .getSecret(AI_API_KEY_SECRET)
-      .catch(() => null);
+    previousSecret = await secretStore.getSecret(AI_API_KEY_SECRET);
     const trimmed = patch.apiKey.trim();
     if (trimmed.length > 0) {
       // 只写入用户实际录入的内容（原样写入，仅用 trim 判定是否为空）。
@@ -217,6 +220,7 @@ export async function saveAiSettings(
     } else {
       await secretStore.deleteSecret(AI_API_KEY_SECRET);
     }
+    secretMutated = true;
   }
 
   // 步骤 2：再写 app_meta（单笔事务）；失败时回滚密钥并抛出原始错误。
@@ -238,14 +242,17 @@ export async function saveAiSettings(
       });
     } catch (error) {
       // 极罕见：安全存储已写入新密钥但元数据事务失败 → 尝试回滚密钥到写入前的旧值。
-      try {
-        if (previousSecret !== null) {
-          await secretStore.setSecret(AI_API_KEY_SECRET, previousSecret);
-        } else {
-          await secretStore.deleteSecret(AI_API_KEY_SECRET);
+      // 只有本函数真正改写过安全存储才回滚；纯元数据保存失败时对安全存储 0 次写删。
+      if (secretMutated) {
+        try {
+          if (previousSecret !== null) {
+            await secretStore.setSecret(AI_API_KEY_SECRET, previousSecret);
+          } else {
+            await secretStore.deleteSecret(AI_API_KEY_SECRET);
+          }
+        } catch {
+          // 回滚失败：吞掉，保留原始 app_meta 错误向上抛。
         }
-      } catch {
-        // 回滚失败：吞掉，保留原始 app_meta 错误向上抛。
       }
       throw error;
     }

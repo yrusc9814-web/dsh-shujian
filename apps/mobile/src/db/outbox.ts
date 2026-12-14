@@ -209,59 +209,98 @@ export async function countPendingSyncOutbox(
   return Number.isSafeInteger(value) && value > 0 ? value : 0;
 }
 
-/** 按 `local_seq ASC` 读取待 Push 事件（供 Push 分批上传）。 */
+/** `listPendingSyncOutbox` 选项（M3.5-C / R-M10）。 */
+export interface ListPendingSyncOutboxOptions {
+  /** 本批最多返回多少条合法事件（默认 200，上限 1000）。 */
+  readonly limit?: number;
+  /** 从该 `local_seq` 之后开始扫描（默认 0 = 从头）。 */
+  readonly afterLocalSeq?: number;
+}
+
+/**
+ * 按 `local_seq ASC` 读取待 Push 事件（供 Push 分批上传）。
+ *
+ * 安全语义（M3.5-C / R-M10）：
+ * - `schema_version` 一律读真实列（与 `today-store` 完全同口径），绝不硬编码覆盖；
+ * - 队首即便有坏 JSON / 协议不合法的行，也只跳过该行，并**继续向后扫描**，
+ *   直到凑够 `safeLimit` 条合法事件或扫描到底 —— 单条坏行绝不把后面的正常
+ *   待同步事件堵死。
+ */
 export async function listPendingSyncOutbox(
   driver: SqliteDriver | SqliteTransactionExecutor,
-  limit: number = 200,
+  limitOrOptions: number | ListPendingSyncOutboxOptions = 200,
 ): Promise<PendingSyncOutboxEvent[]> {
+  const options = typeof limitOrOptions === 'number' ? { limit: limitOrOptions } : limitOrOptions;
+  const rawLimit = options.limit ?? 200;
   const safeLimit =
-    Number.isSafeInteger(limit) && limit > 0 ? Math.min(limit, 1000) : 200;
-  const rows = await driver.getAll<{
-    readonly local_seq: number;
-    readonly client_event_id: string;
-    readonly event_type: string;
-    readonly local_date: string;
-    readonly historical: number;
-    readonly payload_json: string;
-    readonly created_at_ms: number;
-  }>(
-    `SELECT local_seq, client_event_id, event_type, local_date, historical,
-            payload_json, created_at_ms
-       FROM sync_outbox
-      WHERE origin = 'local' AND delivery_state = 'pending'
-      ORDER BY local_seq ASC
-      LIMIT ?`,
-    [safeLimit],
-  );
+    Number.isSafeInteger(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 1000) : 200;
+  const rawAfter = options.afterLocalSeq ?? 0;
+  let cursor = Number.isSafeInteger(rawAfter) && rawAfter > 0 ? rawAfter : 0;
   const events: PendingSyncOutboxEvent[] = [];
-  for (const row of rows) {
-    // 坏 JSON 只跳过该行，绝不阻断整批 Push。
-    let payload: unknown;
-    try {
-      payload = JSON.parse(row.payload_json);
-    } catch {
-      continue;
+  // 逐批向后扫描：每批最多 safeLimit 行；跳过坏行后仍不足时继续推进游标。
+  for (;;) {
+    const rows = await driver.getAll<{
+      readonly local_seq: number;
+      readonly client_event_id: string;
+      readonly event_type: string;
+      readonly schema_version: number;
+      readonly local_date: string;
+      readonly historical: number;
+      readonly payload_json: string;
+      readonly created_at_ms: number;
+    }>(
+      `SELECT local_seq, client_event_id, event_type, schema_version, local_date,
+              historical, payload_json, created_at_ms
+         FROM sync_outbox
+        WHERE origin = 'local' AND delivery_state = 'pending' AND local_seq > ?
+        ORDER BY local_seq ASC
+        LIMIT ?`,
+      [cursor, safeLimit],
+    );
+    if (rows.length === 0) {
+      break;
     }
-    const parsed = syncEventSchema.safeParse({
-      clientEventId: row.client_event_id,
-      schemaVersion: SYNC_SCHEMA_VERSION,
-      localDate: row.local_date,
-      historical: row.historical === 1,
-      type: row.event_type,
-      payload,
-    });
-    if (!parsed.success) {
-      continue;
+    for (const row of rows) {
+      // 坏 JSON 只跳过该行，绝不阻断整批 Push。
+      let payload: unknown;
+      try {
+        payload = JSON.parse(row.payload_json);
+      } catch {
+        continue;
+      }
+      const parsed = syncEventSchema.safeParse({
+        clientEventId: row.client_event_id,
+        schemaVersion: row.schema_version,
+        localDate: row.local_date,
+        historical: row.historical === 1,
+        type: row.event_type,
+        payload,
+      });
+      if (!parsed.success) {
+        continue;
+      }
+      events.push({
+        localSeq: row.local_seq,
+        clientEventId: row.client_event_id,
+        eventType: row.event_type,
+        localDate: row.local_date,
+        historical: row.historical === 1,
+        payload: parsed.data.payload,
+        createdAtMs: row.created_at_ms,
+      });
+      if (events.length >= safeLimit) {
+        return events;
+      }
     }
-    events.push({
-      localSeq: row.local_seq,
-      clientEventId: row.client_event_id,
-      eventType: row.event_type,
-      localDate: row.local_date,
-      historical: row.historical === 1,
-      payload: parsed.data.payload,
-      createdAtMs: row.created_at_ms,
-    });
+    if (rows.length < safeLimit) {
+      break;
+    }
+    const last = rows[rows.length - 1];
+    if (last === undefined || last.local_seq <= cursor) {
+      // 防御：游标不前进则结束，绝不死循环。
+      break;
+    }
+    cursor = last.local_seq;
   }
   return events;
 }

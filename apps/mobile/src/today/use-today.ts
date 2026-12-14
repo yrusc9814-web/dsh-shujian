@@ -281,12 +281,15 @@ export function useToday(options: UseTodayOptions = {}): TodayController {
         return;
       }
       try {
+        // M3.5-C / R-N05：localDate 取点击当下的本地日，而非快照缓存里的旧日。
+        // 用户开着今日页跨过零点后再点收藏，绝不能把今天的操作记到昨天。
+        const clickLocalDate = localDateOf();
         const outcome = await toggleTodayInspirationFavorite(driver, {
           bookId: inspiration.bookId,
           chapterIndex: inspiration.chapterIndex,
           paragraphIndex: inspiration.paragraphIndex,
           quote: inspiration.quote,
-          localDate: current.asOfLocalDate,
+          localDate: clickLocalDate,
         });
         if (!mountedRef.current) {
           return;
@@ -296,6 +299,7 @@ export function useToday(options: UseTodayOptions = {}): TodayController {
         if (outcome.kind === 'unavailable') {
           return;
         }
+        // 跨零点：写完后的 refresh 会按新的 localDateOf() 重取，自然把今日页刷到新一天。
         await refresh();
         onChangedRef.current?.();
       } catch {
@@ -325,13 +329,16 @@ export function useToday(options: UseTodayOptions = {}): TodayController {
           return;
         }
         try {
+          // M3.5-C / R-N05：localDate 取点击当下的本地日，而非快照缓存里的旧日；
+          // 跨零点后写完的 `refresh()` 会按新的 `localDateOf()` 把今日页刷到新一天。
+          const clickLocalDate = localDateOf();
           const outcome = await saveTodayInspirationNote(driver, {
             bookId: inspiration.bookId,
             chapterIndex: inspiration.chapterIndex,
             paragraphIndex: inspiration.paragraphIndex,
             quote: inspiration.quote,
             note,
-            localDate: current.asOfLocalDate,
+            localDate: clickLocalDate,
           });
           if (!mountedRef.current) {
             return;

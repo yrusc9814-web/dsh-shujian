@@ -564,14 +564,16 @@ async function resolveLanding(
 }
 
 /**
- * 读取同段「真实可挂载」的活跃划线（任意收藏态），按更新时间取最新一条。
+ * 读取同段「真实可挂载」的活跃划线（任意收藏态），按更新时间优先取最新一条。
  *
  * 安全红线（M3.5-A / M-05）：
  * - 只认本机所有权（`member_id IS NULL`）与未软删行；
  * - 必须同时满足当前活跃章节的 `content_hash` 一致、未标
  *   `detached_to_chapter_summary`、书包 id / 版本兼容（复用
  *   `isAnchoredHighlight` 的同一口径）；
- * - 绝不把章节改写后「已脱离正文」的旧批注错挂到新版同坐标灵感上。
+ * - 绝不把章节改写后「已脱离正文」的旧批注错挂到新版同坐标灵感上；
+ * - M3.5-C：同段常驻 1~2 条历史行，遍历全部候选并返回**第一条通过锚定校验**的记录，
+ *   避免更新时间戳更晚的脱落旧行遮蔽新版合法划线。
  */
 async function readParagraphHighlight(
   driver: SqliteDriver,
@@ -585,35 +587,33 @@ async function readParagraphHighlight(
     readonly packVersion: number | null;
   },
 ): Promise<{ readonly highlightId: string; readonly isFavorite: boolean; readonly userNote: string | null } | null> {
-  const row = await driver.getFirst<FavoriteRow>(
+  const rows = await driver.getAll<FavoriteRow>(
     `SELECT id, chapter_index, paragraph_index, is_favorite, chapter_content_hash,
             detached_to_chapter_summary, pack_id, pack_version
        FROM highlights
       WHERE book_id = ? AND chapter_index = ? AND paragraph_index = ?
         AND deleted_at_ms IS NULL AND member_id IS NULL
-      ORDER BY updated_at_ms DESC, created_at_ms DESC
-      LIMIT 1`,
+      ORDER BY updated_at_ms DESC, created_at_ms DESC`,
     [params.bookId, params.chapterIndex, params.paragraphIndex],
   );
-  if (row === null) {
-    return null;
-  }
-  const anchored = isAnchoredHighlight(
-    {
-      detachedToChapterSummary: row.detached_to_chapter_summary === 1,
-      chapterContentHash: row.chapter_content_hash,
-      paragraphIndex: row.paragraph_index,
-      packId: row.pack_id,
-      packVersion: row.pack_version,
-    },
-    {
-      packId: params.packId,
-      packVersion: params.packVersion,
-      contentHash: params.chapterContentHash,
-      paragraphCount: params.chapterParagraphCount,
-    },
+  const row = rows.find((candidate) =>
+    isAnchoredHighlight(
+      {
+        detachedToChapterSummary: candidate.detached_to_chapter_summary === 1,
+        chapterContentHash: candidate.chapter_content_hash,
+        paragraphIndex: candidate.paragraph_index,
+        packId: candidate.pack_id,
+        packVersion: candidate.pack_version,
+      },
+      {
+        packId: params.packId,
+        packVersion: params.packVersion,
+        contentHash: params.chapterContentHash,
+        paragraphCount: params.chapterParagraphCount,
+      },
+    ),
   );
-  if (!anchored) {
+  if (row === undefined) {
     return null;
   }
   const note = await driver.getFirst<{ readonly body: string }>(
