@@ -355,6 +355,15 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
     const [appActive, setAppActive] = useState(() => AppState.currentState !== 'background');
     /** 本章划线分桶（精确挂载 / 历史批注汇总）。 */
     const [chapterNotes, setChapterNotes] = useState<ChapterHighlightsResult | null>(null);
+    /**
+     * 本章批注首读三态（M3.5-D / C-M05）：loading / ready / error。
+     *
+     * 读取失败绝不能表现为永久「正在保存…」：busy 只锁 loading，error 态给用户
+     * 自动重试与温和提示，绝不盲写清空旧笔记。`chapterNotes` 仍保持 null 防止误写。
+     */
+    const [chapterNotesStatus, setChapterNotesStatus] = useState<'loading' | 'ready' | 'error'>(
+      'loading',
+    );
     /** 段落操作面板当前目标（null 表示面板未打开）。 */
     const [paragraphTarget, setParagraphTarget] = useState<ReaderParagraphTarget | null>(null);
     /** 批注面板范围（汇总 / 全部）。 */
@@ -466,6 +475,15 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
 
     /* ---------------- 本章划线分桶（零全文搜索，只走 book_id + chapter_index） ---------------- */
     const highlightReloadTokenRef = useRef(0);
+    const chapterNotesStatusRef = useRef<'loading' | 'ready' | 'error'>('loading');
+    const applyChapterNotesStatus = useCallback((
+      next: 'loading' | 'ready' | 'error',
+    ): void => {
+      chapterNotesStatusRef.current = next;
+      if (mountedRef.current) {
+        setChapterNotesStatus(next);
+      }
+    }, []);
     const reloadChapterNotes = useCallback(async (): Promise<void> => {
       // 只读查阅只呈现原书依据，不加载（也绝不改动）个人划线。
       if (modeRef.current === 'evidence_preview') {
@@ -482,6 +500,10 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       }
       const token = highlightReloadTokenRef.current + 1;
       highlightReloadTokenRef.current = token;
+      // 首读尚未完成（loading / error）时重试先回到 loading，避免面板停留在旧错误态。
+      if (chapterNotesStatusRef.current !== 'ready') {
+        applyChapterNotesStatus('loading');
+      }
       try {
         const result = await listChapterHighlights(driver, {
           bookId: session.bookId,
@@ -491,6 +513,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
           return;
         }
         setChapterNotes(result);
+        applyChapterNotesStatus('ready');
         // 面板打开期间刷新：按 id 或段位重新对齐划线快照，首次收藏后按钮立刻变「已收藏」。
         // M3.5-C / R-B03：纯函数只从 `anchored`（精确挂载）匹配 —— 改版后脱落进
         // 历史批注汇总（summary）的旧划线绝不挂回当前正文段落。
@@ -498,16 +521,20 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
           previous === null ? null : reconcileParagraphTargetAfterReload(previous, result),
         );
       } catch {
-        // 读取失败不打断阅读：下一次换章 / 写入成功会重新拉取。
+        // M3.5-D / C-M05：读取失败进入 error 态（自动可重试，绝不永久卡死面板）。
+        if (token === highlightReloadTokenRef.current) {
+          applyChapterNotesStatus('error');
+        }
       }
-    }, [chapters, session.bookId]);
+    }, [applyChapterNotesStatus, chapters, session.bookId]);
 
     useEffect(() => {
       setChapterNotes(null);
+      applyChapterNotesStatus('loading');
       setSummaryHintDismissed(false);
       setParagraphTarget(null);
       void reloadChapterNotes();
-    }, [chapterSlot, reloadChapterNotes]);
+    }, [applyChapterNotesStatus, chapterSlot, reloadChapterNotes]);
 
     /** 按段落下标建索引：精确挂载划线（同段多条时取最早一条，其余进汇总）。 */
     const anchoredByParagraph = useMemo(() => {
@@ -551,6 +578,19 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
     /** 本章批注总数（顶栏 / 章节眉题入口用）。 */
     const chapterNoteCount = (chapterNotes?.anchored.length ?? 0) + (chapterNotes?.summary.length ?? 0);
 
+    /** 本章批注尚未 ready 时：自动触发一次重读并温和提示，绝不盲写。 */
+    const guardChapterNotesNotReady = useCallback((): boolean => {
+      if (chapterNotesStatusRef.current === 'ready') {
+        return false;
+      }
+      void reloadChapterNotes();
+      showPillToast({
+        message: '本章批注正在重新加载，稍后再点一次就好',
+        kind: 'poke',
+      });
+      return true;
+    }, [reloadChapterNotes]);
+
     /* ---------------- 段落划线操作（全部经原子服务层） ---------------- */
     const applyHighlight = useCallback(
       async (input: {
@@ -562,7 +602,11 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
         const target = paragraphTarget;
         // `chapterNotes === null` = 本章划线仍在首屏异步读取，此时 UI 快照可能缺旧记；
         // 任何写库都会把「空串」当成清空，必须等首屏读完再允许落库。
-        if (target === null || highlightBusy || isPreview || chapterNotes === null) {
+        if (target === null || highlightBusy || isPreview) {
+          return false;
+        }
+        // M3.5-D / C-M05：首读失败（error）时自动重试并温和提示，绝不永久卡死。
+        if (guardChapterNotesNotReady()) {
           return false;
         }
         const driver = getMobileDatabase();
@@ -596,13 +640,16 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
           }
         }
       },
-      [chapterNotes, highlightBusy, isPreview, onHighlightsChanged, paragraphTarget, reloadChapterNotes, session.bookId],
+      [chapterNotes, guardChapterNotesNotReady, highlightBusy, isPreview, onHighlightsChanged, paragraphTarget, reloadChapterNotes, session.bookId],
     );
 
     /** 收藏金句：未划线时立即原子创建 `isFavorite = 1`，已有则只翻收藏位。 */
     const handleToggleFavorite = useCallback(() => {
       const target = paragraphTarget;
-      if (target === null || highlightBusy || isPreview || chapterNotes === null) {
+      if (target === null || highlightBusy || isPreview) {
+        return;
+      }
+      if (guardChapterNotesNotReady()) {
         return;
       }
       const nextFavorite = !(target.highlight?.isFavorite ?? false);
@@ -652,6 +699,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
     }, [
       applyHighlight,
       chapterNotes,
+      guardChapterNotesNotReady,
       highlightBusy,
       isPreview,
       onHighlightsChanged,
@@ -685,7 +733,10 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       (note: string) => {
         const target = paragraphTarget;
         // 首屏划线未读完前不允许保存：空输入框会被误判为「清空想法」。
-        if (target === null || highlightBusy || isPreview || chapterNotes === null) {
+        if (target === null || highlightBusy || isPreview) {
+          return;
+        }
+        if (guardChapterNotesNotReady()) {
           return;
         }
         const trimmed = note.trim();
@@ -707,13 +758,24 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
           });
         });
       },
-      [applyHighlight, chapterNotes, highlightBusy, isPreview, paragraphTarget, updatePanel],
+      [
+        applyHighlight,
+        chapterNotes,
+        guardChapterNotesNotReady,
+        highlightBusy,
+        isPreview,
+        paragraphTarget,
+        updatePanel,
+      ],
     );
 
     /** 软删除划线：划线与全部批注同事务标删，重复删除幂等。 */
     const handleDeleteHighlight = useCallback(
       (highlightId: string) => {
-        if (highlightBusy || isPreview || chapterNotes === null) {
+        if (highlightBusy || isPreview) {
+          return;
+        }
+        if (guardChapterNotesNotReady()) {
           return;
         }
         const driver = getMobileDatabase();
@@ -750,7 +812,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
           }
         })();
       },
-      [chapterNotes, highlightBusy, isPreview, onHighlightsChanged, panel, reloadChapterNotes, updatePanel],
+      [chapterNotes, guardChapterNotesNotReady, highlightBusy, isPreview, onHighlightsChanged, panel, reloadChapterNotes, updatePanel],
     );
 
     /** 轻点 / 长按正文段落：只读查阅模式绝不打开编辑面板。 */
@@ -758,6 +820,10 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       (index: number, quote: string) => {
         if (isPreview) {
           return;
+        }
+        // M3.5-D / C-M05：点开段落时若本章批注首读失败，立即自动触发一次重试。
+        if (chapterNotesStatusRef.current === 'error') {
+          void reloadChapterNotes();
         }
         setParagraphTarget({
           // 落库身份必须是真实章号（段落面板后续的划线写入全靠它）。
@@ -770,7 +836,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
         setConfirmReset(false);
         onPanelChange?.(true);
       },
-      [anchoredByParagraph, chapters, isPreview, onPanelChange],
+      [anchoredByParagraph, chapters, isPreview, onPanelChange, reloadChapterNotes],
     );
 
     /* ---------------- AI 伴读（按需抽屉，零网络请求读设置） ---------------- */
@@ -2333,7 +2399,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
                 theme={paperTheme}
                 insetsBottom={insets.bottom}
                 target={paragraphTarget}
-                busy={highlightBusy || chapterNotes === null}
+                busy={highlightBusy || chapterNotesStatus === 'loading'}
                 onToggleFavorite={handleToggleFavorite}
                 onToggleShared={handleToggleShared}
                 onSaveNote={handleSaveNote}

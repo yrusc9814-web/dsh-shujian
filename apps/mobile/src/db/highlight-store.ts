@@ -457,16 +457,44 @@ export async function upsertParagraphHighlight(
         existingRow = existingById;
         created = existingById === null;
       } else {
-        const existing = await tx.getFirst<HighlightRow>(
+        // M3.5-D / C-B03：隐式坐标复用必须同时校验书包版本 / 章节哈希与段位，
+        // 绝不误复用旧归档章遗留的同坐标历史行（版本不兼容的旧行应当被隔离）。
+        const candidates = await tx.getAll<HighlightRow>(
           `SELECT ${HIGHLIGHT_COLUMNS} FROM highlights
             WHERE book_id = ? AND chapter_index = ? AND paragraph_index = ?
               AND chapter_content_hash = ?
               AND member_id IS NULL AND deleted_at_ms IS NULL
               AND detached_to_chapter_summary = 0
-            ORDER BY updated_at_ms DESC, created_at_ms DESC
-            LIMIT 1`,
+            ORDER BY updated_at_ms DESC, created_at_ms DESC`,
           [bookId, chapterIndex, paragraphIndex, chapter.content_hash],
         );
+        const activePackId =
+          book.pack_id === null || book.pack_id.trim().length === 0 ? null : book.pack_id;
+        const activePackVersion =
+          book.pack_version !== null &&
+          Number.isInteger(book.pack_version) &&
+          book.pack_version > 0
+            ? book.pack_version
+            : null;
+        const bucketContext: HighlightBucketContext = {
+          packId: activePackId,
+          packVersion: activePackVersion,
+          contentHash: chapter.content_hash,
+          paragraphCount: Math.max(0, chapter.paragraph_count),
+        };
+        const existing =
+          candidates.find((candidate) =>
+            isAnchoredHighlight(
+              {
+                detachedToChapterSummary: candidate.detached_to_chapter_summary === 1,
+                chapterContentHash: candidate.chapter_content_hash,
+                paragraphIndex: candidate.paragraph_index,
+                packId: candidate.pack_id,
+                packVersion: candidate.pack_version,
+              },
+              bucketContext,
+            ),
+          ) ?? null;
         highlightId = existing?.id ?? generateUuidV4();
         existingRow = existing;
         created = existing === null;

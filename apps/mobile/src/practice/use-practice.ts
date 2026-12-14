@@ -55,7 +55,11 @@ import {
   listRoleplaySummaries,
 } from '../db/roleplay-store';
 import { practiceAnswerKey, roleplayAttemptKey, roleplayScenarioKey, ROLEPLAY_TOTAL_ROUNDS } from './types';
-import { resolveRoleplayTurnEffect } from './view-model';
+import {
+  resolvePracticeRevalidation,
+  resolveRoleplayTurnEffect,
+  shouldSkipSessionRevalidation,
+} from './view-model';
 import type {
   PracticeCardItem,
   PracticeQuestionKey,
@@ -278,6 +282,36 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
    * 绝不把旧作用域的组卷结果写进新界面，也绝不让它去改 `busy`。
    */
   const sessionGenerationRef = useRef(0);
+  /**
+   * 组卷 / 提交 `busy` 的归属代数（M3.5-D / C-M04）。
+   *
+   * 旧请求被抢占后，其 `await` 回来时 `gen !== sessionGenerationRef.current`，
+   * 原来的 `setBusy(false)` 会因代际不符被跳过，导致 `busy` 永久为 `true` 锁死题目选项。
+   * 统一用 ownerId 归属：抢占方递增代数时立即释放旧 busy；旧请求 finally 里的
+   * `releaseBusy(oldOwner)` 因归属不符不会误清新 owner 的 busy。
+   */
+  const busyGenRef = useRef<number | null>(null);
+  const acquireBusy = useCallback((ownerId: number): void => {
+    busyGenRef.current = ownerId;
+    setBusy(true);
+  }, []);
+  const releaseBusy = useCallback((ownerId: number): void => {
+    if (busyGenRef.current !== ownerId) {
+      return;
+    }
+    busyGenRef.current = null;
+    if (mountedRef.current) {
+      setBusy(false);
+    }
+  }, []);
+  const releaseStaleBusy = useCallback((nextOwner: number): void => {
+    if (busyGenRef.current !== null && busyGenRef.current !== nextOwner) {
+      busyGenRef.current = null;
+      if (mountedRef.current) {
+        setBusy(false);
+      }
+    }
+  }, []);
 
   /** 当前停留题的归属键（用于判断异步回包是否仍属于这题）。 */
   const currentOwnerKey = useCallback((): string | null => {
@@ -348,6 +382,7 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
       gradeAbortRef.current?.abort();
       gradeAbortRef.current = null;
       gradeOwnerRef.current = null;
+      busyGenRef.current = null;
     };
   }, []);
 
@@ -512,6 +547,9 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
   // 对主动进入只加载目录，绝不重复组卷。
   useEffect(() => {
     void (async () => {
+      // M3.5-D / C-M04：必须在 `await loadCards` 之前立即采集挂载代数。
+      // 否则卡组加载期间用户手点书目 Chip 递增代数后，迟到的被动恢复会覆盖新选的书。
+      const mountGen = sessionGenerationRef.current;
       await loadCards(scopeBookId);
       void loadReviewQueue(scopeBookIdRef.current);
       void loadRoleplay(scopeBookIdRef.current);
@@ -526,10 +564,10 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
       if (options.initialScopeBookId != null) {
         return;
       }
-      // M3.5-C / R-M05：记录挂载代数；await 回来若用户已手点切书则丢弃迟到的被动恢复。
-      const mountGen = sessionGenerationRef.current;
       try {
-        const restored = await restorePracticeSession(driver);
+        const restored = await restorePracticeSession(driver, {
+          shouldCommit: () => mountedRef.current && mountGen === sessionGenerationRef.current,
+        });
         if (
           !mountedRef.current ||
           mountGen !== sessionGenerationRef.current ||
@@ -588,8 +626,9 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
 
   const setScopeBookId = useCallback(
     (bookId: string | null) => {
-      // 切书即让所有在途组卷结果失效（代数递增）。
+      // 切书即让所有在途组卷结果失效（代数递增），并立即释放被作废请求的 busy 锁。
       sessionGenerationRef.current += 1;
+      releaseStaleBusy(sessionGenerationRef.current);
       const next = bookId !== null && bookId.trim().length > 0 ? bookId.trim() : null;
       // M3.5-C / R-M05：同步更新作用域镜像，后续任何组卷 / 落库都以新书为准，
       // 绝不把旧书的组卷结果写进「已切走」的界面或数据库。
@@ -614,6 +653,7 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
       loadCards,
       loadReviewQueue,
       loadRoleplay,
+      releaseStaleBusy,
     ],
   );
 
@@ -624,6 +664,8 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
       readonly seedQuestions?: readonly PracticeQuestionKey[];
     } = {}): Promise<PracticeSession | null> => {
       const gen = ++sessionGenerationRef.current;
+      // M3.5-D / C-M04：抢占旧组卷时立即释放旧 busy，避免旧请求 finally 因代数不符跳过清理而永久锁死。
+      releaseStaleBusy(gen);
       const driver = await resolveDriver();
       if (!mountedRef.current || gen !== sessionGenerationRef.current) {
         return null;
@@ -640,7 +682,7 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
             : null;
       const seedQuestions = request.seedQuestions ?? [];
       try {
-        setBusy(true);
+        acquireBusy(gen);
         const next = await loadOrStartPracticeSession(driver, {
           scopeBookId: targetScope,
           localDate: localDateOf(),
@@ -674,17 +716,19 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
         }
         return null;
       } finally {
-        if (mountedRef.current && gen === sessionGenerationRef.current) {
-          setBusy(false);
-        }
+        // M3.5-D / C-M04：按归属代数释放 busy，绝不误清新 owner 的锁，也绝不遗留永久 busy。
+        releaseBusy(gen);
       }
     },
     [
+      acquireBusy,
       applyRoleplaySession,
       applySession,
       clearRoleplayLists,
       invalidateRoleplay,
       loadRoleplay,
+      releaseBusy,
+      releaseStaleBusy,
       resolveDriver,
       scopeBookId,
     ],
@@ -798,8 +842,10 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
         showPillToast({ message: '本地书房还没有准备好，稍后再试一次。', kind: 'poke' });
         return null;
       }
+      // M3.5-D / C-M04：提交也纳入 busy 归属管理（代数取值，不与组卷互相误清）。
+      const owner = sessionGenerationRef.current;
       try {
-        setBusy(true);
+        acquireBusy(owner);
         const result = await submitObjectiveAttempt(driver, {
           sessionId: current.snapshot.sessionId,
           bookId: question.bookId,
@@ -830,12 +876,10 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
         }
         return null;
       } finally {
-        if (mountedRef.current) {
-          setBusy(false);
-        }
+        releaseBusy(owner);
       }
     },
-    [mergeSnapshot, recoverFromStaleSession, refreshReviewQueue, resolveDriver, session],
+    [acquireBusy, mergeSnapshot, recoverFromStaleSession, refreshReviewQueue, releaseBusy, resolveDriver, session],
   );
 
   const goNext = useCallback(async (): Promise<void> => {
@@ -1186,16 +1230,18 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
   );
 
   /**
-   * 校验当前未完成会话（M3.5-C / R-M06）。
+   * 校验当前未完成会话（M3.5-C / R-M06 / M3.5-D / C-M01, C-M02）。
    *
    * 书库内容变更（题包升级删题 / 改题 / 归档）后由宿主 `refreshCatalog` 调用：
-   * - 当前无会话：零副作用（绝不组卷、绝不抢用户的「开始微练」）；
+   * - 当前无会话或**本轮已完成**：零副作用（答完 5 题停在小结页时绝不能被重开新卷）；
    * - 会话已失效（`restorePracticeSession` 返回 null）：温和提示后自动重抽；
-   * - 会话仍有效：只合并同一会话的新快照（无签名旧快照会被补齐签名落盘）。
+   * - 会话仍有效：同步刷新快照与 `questions` 展示视图（题包只润色了解析 / 引文时
+   *   当前题目视图也要即时拿到新文案）。
    */
   const revalidateActiveSession = useCallback(async (): Promise<void> => {
     const current = sessionRef.current;
-    if (current === null) {
+    // M3.5-D / C-M01：已完成会话绝不能被目录刷新当成失效会话重开。
+    if (shouldSkipSessionRevalidation(current) || current === null) {
       return;
     }
     const driver = await resolveDriver();
@@ -1207,26 +1253,31 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
       if (!mountedRef.current) {
         return;
       }
-      // 期间用户切书 / 开新一轮 / 完成本轮：结果不再属于当前会话，直接丢弃。
-      if (sessionRef.current?.snapshot.sessionId !== current.snapshot.sessionId) {
+      // M3.5-D / C-M01, C-M02：纯函数决策 —— 期间已完成 / 切走 → 丢弃；
+      // 失效 → 重抽；仍有效 → 同步刷新快照与 `questions` 展示视图。
+      const decision = resolvePracticeRevalidation({
+        expectedSessionId: current.snapshot.sessionId,
+        latest: sessionRef.current,
+        restored,
+      });
+      if (decision.kind === 'discard') {
         return;
       }
-      if (restored === null) {
+      if (decision.kind === 'recover') {
         await recoverFromStaleSession();
         return;
       }
-      if (restored.snapshot.sessionId !== current.snapshot.sessionId) {
-        return;
-      }
-      mergeSnapshot(restored.snapshot);
+      applySession(decision.session);
     } catch {
       // 校验失败保持现状：下一次提交仍会走同一套失效识别。
     }
-  }, [mergeSnapshot, recoverFromStaleSession, resolveDriver]);
+  }, [applySession, recoverFromStaleSession, resolveDriver]);
 
   /** 一键开启「只练到期错题」会话；今天没有到期错题时温和提示并返回 null。 */
   const startDueReviewSession = useCallback(async (): Promise<PracticeSession | null> => {
     const gen = ++sessionGenerationRef.current;
+    // M3.5-D / C-M04：抢占旧组卷时立即释放旧 busy。
+    releaseStaleBusy(gen);
     const driver = await resolveDriver();
     if (!mountedRef.current || gen !== sessionGenerationRef.current) {
       return null;
@@ -1236,6 +1287,7 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
       return null;
     }
     try {
+      acquireBusy(gen);
       const next = await loadOrStartPracticeSession(driver, {
         scopeBookId: scopeBookIdRef.current,
         localDate: localDateOf(),
@@ -1258,8 +1310,10 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
         showPillToast({ message: '组卷失败，稍后再试一次。', kind: 'poke' });
       }
       return null;
+    } finally {
+      releaseBusy(gen);
     }
-  }, [applySession, resolveDriver]);
+  }, [acquireBusy, applySession, releaseBusy, releaseStaleBusy, resolveDriver]);
 
   /**
    * 选中一个情境开新局（VAN-246）。

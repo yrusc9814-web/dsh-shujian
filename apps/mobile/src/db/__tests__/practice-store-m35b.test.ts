@@ -12,6 +12,7 @@ import { describe, expect, it } from 'vitest';
 import { DEMO_BOOK_PACKS } from '../demo-packs';
 import { upsertBookPack } from '../book-pack-store';
 import type { SqliteDriver } from '../driver';
+
 import { runLocalMigrations } from '../migrations';
 import { APP_META_KEYS, readAppMeta } from '../app-meta';
 import {
@@ -24,6 +25,10 @@ import {
   submitSubjectiveAttempt,
 } from '../practice-store';
 import { practiceAnswerKey, type PracticeSession } from '../../practice/types';
+import {
+  resolvePracticeRevalidation,
+  shouldSkipSessionRevalidation,
+} from '../../practice/view-model';
 import { openNodeSqliteTestDriver } from './node-sqlite-driver';
 
 /** 打开迁移完毕的内存库并导入 3 本示范书。 */
@@ -254,10 +259,11 @@ describe('K. M-09 会话版本号：revision 单调递增且解析向后兼容',
            ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
         [APP_META_KEYS.practiceActiveSession, JSON.stringify(parsed)],
       );
-      // M3.5-C / R-M06：首次恢复补算签名 —— 既不丢未完成进度，又让后续热升级可识别改题。
+      // M3.5-C / R-M06 + M3.5-D / C-B02：首次恢复补算签名并条件写回（revision 推进到 1），
+      // 既不丢未完成进度，又让后续热升级可识别改题。
       const restored = await restorePracticeSession(driver);
       expect(restored).not.toBeNull();
-      expect(restored?.snapshot.revision).toBeUndefined();
+      expect(restored?.snapshot.revision).toBe(1);
       expect(restored?.snapshot.sessionId).toBe(started.snapshot.sessionId);
       const signatures = restored?.snapshot.itemSignatures ?? {};
       expect(Object.keys(signatures)).toHaveLength(restored?.snapshot.items.length ?? 0);
@@ -508,31 +514,37 @@ describe('L. M3.5-C：快速切书 / 题包热升级删题的会话一致性', (
    * L1：B 书未完成会话（含草稿）→ 切到 A 组卷（慢查询期间用户秒切回 B）→
    * 最终必须 B 书会话在 UI 与 SQLite 中一致，且 B 的草稿完好无损。
    */
-  it('L1 组卷闸门拒绝过期提交：B 书未完成会话与草稿不被 A 书迟到结果覆盖', async () => {
+  it('L1 组卷闸门拒绝过期提交：B 书未完成会话与主观草稿不被 A 书迟到结果覆盖', async () => {
     const driver = await openDemoDriver();
     try {
-      // 1) B 书开一轮并写一条主观草稿。
+      // 1) 自造一本含主观题的书 B（questionContentSignature 依赖 content_hash，不能只靠演示包）。
+      await insertSubjectiveBook(driver, 'l1-book-b', ['l1-b-sub', 'l1-b-q2']);
       const bSession = (await loadOrStartPracticeSession(driver, {
-        scopeBookId: 'demo-bei-ying',
+        scopeBookId: 'l1-book-b',
         localDate: '2026-12-13',
         forceNew: true,
         nowMs: 2000,
       })) as PracticeSession;
-      let gen = 1;
       const draftQuestion = bSession.questions.find((item) => item.type === 'subjective');
-      if (draftQuestion !== undefined) {
-        await savePracticeDraft(driver, {
-          sessionId: bSession.snapshot.sessionId,
-          bookId: draftQuestion.bookId,
-          questionId: draftQuestion.questionId,
-          text: 'B 书未提交的草稿。',
-          nowMs: 2100,
-        });
+      // 无条件硬断言：必须真的抽到主观题，禁止跳过测试主体。
+      expect(draftQuestion).toBeDefined();
+      if (draftQuestion === undefined) {
+        throw new Error('L1 自造书缺少主观题');
       }
+      const draftAnswerKey = practiceAnswerKey(draftQuestion.bookId, draftQuestion.questionId);
+      const draftSaved = await savePracticeDraft(driver, {
+        sessionId: bSession.snapshot.sessionId,
+        bookId: draftQuestion.bookId,
+        questionId: draftQuestion.questionId,
+        text: 'B 书未提交的草稿。',
+        nowMs: 2100,
+      });
+      expect(draftSaved.draftTexts?.[draftAnswerKey]).toBe('B 书未提交的草稿。');
       const bSnapshotBefore = await readAppMeta(driver, APP_META_KEYS.practiceActiveSession);
 
       // 2) 用户切到 A 书（代际 +1），启动 A 的组卷；组卷 await 期间用户又秒切回 B
       //    （代际再 +1）—— 这份迟到的 A 结果必须被提交闸门拒绝。
+      let gen = 1;
       gen += 1; // 切到 A
       const aGen = gen;
       const pendingA = loadOrStartPracticeSession(driver, {
@@ -547,17 +559,23 @@ describe('L. M3.5-C：快速切书 / 题包热升级删题的会话一致性', (
       const aResult = await pendingA;
       expect(aResult).toBeNull();
 
-      // 3) SQLite 里的活跃会话仍是 B（sessionId 与草稿一字未变）。
+      // 3) SQLite 里的活跃会话仍是 B（sessionId 与草稿一字未变），持久草稿表同样完好。
       expect(await readAppMeta(driver, APP_META_KEYS.practiceActiveSession)).toBe(
         bSnapshotBefore,
       );
+      const persistedDraftsRaw = await readAppMeta(driver, APP_META_KEYS.practiceQuestionDrafts);
+      const persistedDrafts = JSON.parse(persistedDraftsRaw ?? '{}') as Record<
+        string,
+        { readonly text: string; readonly signature: string }
+      >;
+      expect(persistedDrafts[draftAnswerKey]?.text).toBe('B 书未提交的草稿。');
+      expect(typeof persistedDrafts[draftAnswerKey]?.signature).toBe('string');
+      expect((persistedDrafts[draftAnswerKey]?.signature ?? '').length).toBeGreaterThan(0);
+
       const restoredB = (await restorePracticeSession(driver)) as PracticeSession;
       expect(restoredB.snapshot.sessionId).toBe(bSession.snapshot.sessionId);
-      expect(restoredB.snapshot.scopeBookId).toBe('demo-bei-ying');
-      if (draftQuestion !== undefined) {
-        const answerKey = practiceAnswerKey(draftQuestion.bookId, draftQuestion.questionId);
-        expect(restoredB.snapshot.draftTexts?.[answerKey]).toBe('B 书未提交的草稿。');
-      }
+      expect(restoredB.snapshot.scopeBookId).toBe('l1-book-b');
+      expect(restoredB.snapshot.draftTexts?.[draftAnswerKey]).toBe('B 书未提交的草稿。');
 
       // 4) 对照：代数未变时同样的组卷会正常落盘（闸门本身不误伤正常路径）。
       const committedGen = gen;
@@ -731,6 +749,282 @@ describe('L. M3.5-C：快速切书 / 题包热升级删题的会话一致性', (
       expect(isPracticeSessionInvalidatedError(caught) ? caught.reason : null).toBe(
         'content_changed',
       );
+    } finally {
+      await driver.close();
+    }
+  });
+
+  /** C-B01：题包热升级修改同卷另一题触发强制重抽，未变主观题 Q1 的草稿 100% 保留。 */
+  it('M3.5-D / C-B01 热升级重抽保留未变主观题草稿，改题旧草稿自动清理绝不串题', async () => {
+    const driver = await openDemoDriver();
+    try {
+      await insertSubjectiveBook(driver, 'cb01-book', ['cb01-q1', 'cb01-q2', 'cb01-q3']);
+      const started = (await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'cb01-book',
+        localDate: '2026-12-13',
+        forceNew: true,
+        nowMs: 2000,
+      })) as PracticeSession;
+      const q1Key = practiceAnswerKey('cb01-book', 'cb01-q1');
+      const q2Key = practiceAnswerKey('cb01-book', 'cb01-q2');
+      const q3Key = practiceAnswerKey('cb01-book', 'cb01-q3');
+
+      // 为 q1 与 q3 写草稿（q1 保持不变；q3 随后会被判分内容改写）。
+      await savePracticeDraft(driver, {
+        sessionId: started.snapshot.sessionId,
+        bookId: 'cb01-book',
+        questionId: 'cb01-q1',
+        text: '未变题的宝贵草稿。',
+        nowMs: 2100,
+      });
+      await savePracticeDraft(driver, {
+        sessionId: started.snapshot.sessionId,
+        bookId: 'cb01-book',
+        questionId: 'cb01-q3',
+        text: '会被改题失效的草稿。',
+        nowMs: 2200,
+      });
+
+      // 模拟题包热升级：修改 q2 的判分内容（content_hash 变化 → 旧会话失效），改写 q3 的 content_hash。
+      await driver.run('UPDATE questions SET content_hash = ? WHERE book_id = ? AND id = ?', [
+        '2'.repeat(64),
+        'cb01-book',
+        'cb01-q2',
+      ]);
+      await driver.run('UPDATE questions SET content_hash = ? WHERE book_id = ? AND id = ?', [
+        '3'.repeat(64),
+        'cb01-book',
+        'cb01-q3',
+      ]);
+
+      // 旧会话已失效：restore 返回 null。
+      expect(await restorePracticeSession(driver)).toBeNull();
+
+      // 强制重抽新卷（热升级恢复路径）。
+      const rerolled = (await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'cb01-book',
+        localDate: '2026-12-13',
+        forceNew: true,
+        nowMs: 3000,
+      })) as PracticeSession;
+      expect(rerolled).not.toBeNull();
+      expect(rerolled.snapshot.sessionId).not.toBe(started.snapshot.sessionId);
+      // 新卷重新抽到全部 3 题（≤5）：q1 草稿自动带入新快照。
+      expect(rerolled.snapshot.draftTexts?.[q1Key]).toBe('未变题的宝贵草稿。');
+      // q3 判分内容已改写：旧草稿被自动清理，绝不串题；q2 无草稿。
+      expect(rerolled.snapshot.draftTexts?.[q3Key]).toBeUndefined();
+      expect(rerolled.snapshot.draftTexts?.[q2Key]).toBeUndefined();
+
+      const persistedDrafts = JSON.parse(
+        (await readAppMeta(driver, APP_META_KEYS.practiceQuestionDrafts)) ?? '{}',
+      ) as Record<string, { readonly text: string; readonly signature: string }>;
+      expect(persistedDrafts[q1Key]?.text).toBe('未变题的宝贵草稿。');
+      expect(persistedDrafts[q3Key]).toBeUndefined();
+    } finally {
+      await driver.close();
+    }
+  });
+
+  /** C-B02 & C-M03：无签名旧快照升级改题拒绝盲签 + 补签条件锁。 */
+  it('M3.5-D / C-B02 & C-M03 无签名旧快照升级改题拒绝盲签；shouldCommit 为假绝不覆写', async () => {
+    const driver = await openDemoDriver();
+    try {
+      await insertSubjectiveBook(driver, 'cb02-book', ['cb02-q1', 'cb02-q2']);
+      const started = (await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'cb02-book',
+        localDate: '2026-12-13',
+        forceNew: true,
+        nowMs: 2000,
+      })) as PracticeSession;
+      await savePracticeDraft(driver, {
+        sessionId: started.snapshot.sessionId,
+        bookId: 'cb02-book',
+        questionId: 'cb02-q1',
+        text: '升级前草稿。',
+        nowMs: 2200,
+      });
+
+      // 剥掉 revision / itemSignatures，模拟升级前无签名旧快照。
+      const stripSignatures = async (): Promise<Record<string, unknown>> => {
+        const raw = await readAppMeta(driver, APP_META_KEYS.practiceActiveSession);
+        const parsed = JSON.parse(raw ?? '{}') as Record<string, unknown>;
+        delete parsed.revision;
+        delete parsed.itemSignatures;
+        await driver.run(
+          `INSERT INTO app_meta (key, value, updated_at_ms) VALUES (?, ?, 2200)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+          [APP_META_KEYS.practiceActiveSession, JSON.stringify(parsed)],
+        );
+        return parsed;
+      };
+      const strippedBefore = await stripSignatures();
+
+      // ① 升级改题（stale = 1，且书 updated_at_ms 晚于快照保存时间）：
+      //    首次恢复必须识别失效返回 null，绝不盲目把新题签名钉进旧作答快照。
+      await driver.run(
+        'UPDATE questions SET stale = 1, content_hash = ? WHERE book_id = ? AND id = ?',
+        ['4'.repeat(64), 'cb02-book', 'cb02-q2'],
+      );
+      await driver.run('UPDATE books SET updated_at_ms = 9999 WHERE id = ?', ['cb02-book']);
+      expect(await restorePracticeSession(driver)).toBeNull();
+      const afterStale = JSON.parse(
+        (await readAppMeta(driver, APP_META_KEYS.practiceActiveSession)) ?? '{}',
+      ) as Record<string, unknown>;
+      expect(afterStale['itemSignatures']).toBeUndefined();
+      expect(afterStale['sessionId']).toBe(strippedBefore['sessionId']);
+      // 未变题的持久草稿仍完整保留。
+      expect((await readAppMeta(driver, APP_META_KEYS.practiceQuestionDrafts)) ?? '').toContain(
+        '升级前草稿。',
+      );
+
+      // 还原 stale 与 books.updated_at_ms，回到「未改题、但提交闸门拒绝」场景。
+      await driver.run(
+        'UPDATE questions SET stale = 0, content_hash = ? WHERE book_id = ? AND id = ?',
+        ['a'.repeat(64), 'cb02-book', 'cb02-q2'],
+      );
+      await driver.run('UPDATE books SET updated_at_ms = 2000 WHERE id = ?', ['cb02-book']);
+      await stripSignatures();
+
+      // ② shouldCommit 返回 false：补签绝不落盘，返回 null。
+      const blocked = await restorePracticeSession(driver, { shouldCommit: () => false });
+      expect(blocked).toBeNull();
+      const afterBlocked = JSON.parse(
+        (await readAppMeta(driver, APP_META_KEYS.practiceActiveSession)) ?? '{}',
+      ) as Record<string, unknown>;
+      expect(afterBlocked['itemSignatures']).toBeUndefined();
+
+      // ③ 无签名旧快照事务条件重读：期间被新会话 B 接管时绝不覆写 B。
+      const rawA = await readAppMeta(driver, APP_META_KEYS.practiceActiveSession);
+      const parsedA = JSON.parse(rawA ?? '{}') as Record<string, unknown>;
+      // 先正常恢复一次（验证有效旧快照补签成功并 revision +1）。
+      const restoredOnce = (await restorePracticeSession(driver)) as PracticeSession;
+      expect(restoredOnce).not.toBeNull();
+      expect(restoredOnce.snapshot.revision).toBe(1);
+      expect(restoredOnce.snapshot.itemSignatures).toBeDefined();
+      expect(parsedA['sessionId']).toBe(started.snapshot.sessionId);
+
+      // 再剥一次签名，然后用「事务启动瞬间把活跃会话替换成会话 B」的驱动代理，
+      // 确定性验证补签事务内重读条件：sessionId 不匹配 → 返回 null 且绝不覆写 B。
+      await stripSignatures();
+      const replacement = {
+        sessionId: 'session-b-replacement',
+        scopeBookId: 'cb02-book',
+        items: [{ bookId: 'cb02-book', questionId: 'cb02-q1' }],
+        currentIndex: 0,
+        completed: false,
+        answers: {},
+        sources: { [practiceAnswerKey('cb02-book', 'cb02-q1')]: 'new' },
+        revision: 7,
+        itemSignatures: {
+          [practiceAnswerKey('cb02-book', 'cb02-q1')]: 'subjective:cccc',
+        },
+        updatedAtMs: 6000,
+      };
+      let swapped = false;
+      const racingDriver: SqliteDriver = {
+        exec: (sql) => driver.exec(sql),
+        run: (sql, params) => driver.run(sql, params),
+        getFirst: (sql, params) => driver.getFirst(sql, params),
+        getAll: (sql, params) => driver.getAll(sql, params),
+        withTransaction: async (work) => {
+          if (!swapped) {
+            swapped = true;
+            await driver.run(
+              `INSERT INTO app_meta (key, value, updated_at_ms) VALUES (?, ?, 6000)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+              [APP_META_KEYS.practiceActiveSession, JSON.stringify(replacement)],
+            );
+          }
+          return driver.withTransaction(work);
+        },
+        withSavepoint: (work) => driver.withSavepoint(work),
+        close: () => driver.close(),
+      };
+      const raced = await restorePracticeSession(racingDriver);
+      expect(raced).toBeNull();
+      expect(swapped).toBe(true);
+      const finalStatus = JSON.parse(
+        (await readAppMeta(driver, APP_META_KEYS.practiceActiveSession)) ?? '{}',
+      ) as Record<string, unknown>;
+      expect(finalStatus['sessionId']).toBe('session-b-replacement');
+      expect(finalStatus['revision']).toBe(7);
+      expect(finalStatus['itemSignatures']).toEqual({
+        [practiceAnswerKey('cb02-book', 'cb02-q1')]: 'subjective:cccc',
+      });
+    } finally {
+      await driver.close();
+    }
+  });
+
+  /** C-M01 & C-M02：已完成会话不重开 + 题包只改解析时视图同步刷新。 */
+  it('M3.5-D / C-M01 & C-M02 已完成会话刷新跳过重开；只改解析同步更新题目视图', async () => {
+    const driver = await openDemoDriver();
+    try {
+      await insertSubjectiveBook(driver, 'cm01-book', ['cm01-q1', 'cm01-q2']);
+      const started = (await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'cm01-book',
+        localDate: '2026-12-13',
+        forceNew: true,
+        nowMs: 2000,
+      })) as PracticeSession;
+      await advancePracticeSessionCursor(driver, {
+        sessionId: started.snapshot.sessionId,
+        nextIndex: 0,
+        completed: true,
+        nowMs: 2500,
+      });
+      // 已完成态：restore 返回 null，但刷新决策纯函数必须跳过（绝不重抽）。
+      expect(await restorePracticeSession(driver)).toBeNull();
+      const rawParsed = JSON.parse(
+        (await readAppMeta(driver, APP_META_KEYS.practiceActiveSession)) ?? '{}',
+      ) as Record<string, unknown>;
+      expect(rawParsed['completed']).toBe(true);
+      expect(
+        shouldSkipSessionRevalidation({
+          ...started,
+          snapshot: { ...started.snapshot, completed: true },
+        }),
+      ).toBe(true);
+      expect(shouldSkipSessionRevalidation(null)).toBe(true);
+      expect(shouldSkipSessionRevalidation(started)).toBe(false);
+
+      // 未完成会话 + 题包只润色解析（content_hash 不变）：restore 能拿到新 explanation。
+      const fresh = (await loadOrStartPracticeSession(driver, {
+        scopeBookId: 'cm01-book',
+        localDate: '2026-12-13',
+        forceNew: true,
+        nowMs: 3000,
+      })) as PracticeSession;
+      const firstQuestionBefore = fresh.questions[0];
+      if (firstQuestionBefore === undefined) {
+        throw new Error('cm01 缺少题目');
+      }
+      expect(firstQuestionBefore.explanation).toBe('自造解析：非空。');
+      await driver.run(
+        `UPDATE questions SET explanation = ?, evidence_quote = ? WHERE book_id = ? AND id = ?`,
+        ['新解析：题包升级润色。', '新引文：第 1 章。', 'cm01-book', firstQuestionBefore.questionId],
+      );
+      const restored = (await restorePracticeSession(driver)) as PracticeSession;
+      expect(restored).not.toBeNull();
+      const decision = resolvePracticeRevalidation({
+        expectedSessionId: fresh.snapshot.sessionId,
+        latest: fresh,
+        restored,
+      });
+      expect(decision.kind).toBe('apply');
+      if (decision.kind !== 'apply') {
+        throw new Error('期望决策为 apply（同会话刷新题目视图）');
+      }
+      expect(decision.session.questions[0]?.explanation).toBe('新解析：题包升级润色。');
+      expect(decision.session.snapshot.sessionId).toBe(fresh.snapshot.sessionId);
+      // 内存已处于完成态时（即使库内恢复为 null）决策必须是 discard，绝不重开。
+      expect(
+        resolvePracticeRevalidation({
+          expectedSessionId: fresh.snapshot.sessionId,
+          latest: { ...fresh, snapshot: { ...fresh.snapshot, completed: true } },
+          restored: null,
+        }).kind,
+      ).toBe('discard');
     } finally {
       await driver.close();
     }

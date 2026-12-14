@@ -224,4 +224,32 @@ describe('listPendingSyncOutbox：坏行不堵队首 + 真实 schema_version（M
       await driver.close();
     }
   });
+
+  it('硬断言：真实 schema_version = 999（payload 形状完全合法）被过滤，准确返回 schema_version = 1 的合法行', async () => {
+    const driver = await openNodeSqliteTestDriver();
+    await runLocalMigrations(driver);
+    try {
+      // 第一条：schema_version = 999，但 payload 其余字段全部合法（不能靠 payload 损坏蒙混过关）。
+      await insertPendingRow(driver, {
+        clientEventId: 'future-schema-999',
+        payloadJson: VALID_PAYLOAD,
+        schemaVersion: 999,
+        createdAtMs: 1_000,
+      });
+      // 第二条：schema_version = 1（SYNC_SCHEMA_VERSION）的合法 pending 行。
+      await insertPendingRow(driver, {
+        clientEventId: 'valid-schema-1',
+        payloadJson: VALID_PAYLOAD,
+        schemaVersion: SYNC_SCHEMA_VERSION,
+        createdAtMs: 1_001,
+      });
+
+      const events = await listPendingSyncOutbox(driver);
+      // 必须确实因真实 schema_version = 999 过滤掉第一条，只返回第二条。
+      expect(events.map((event) => event.clientEventId)).toEqual(['valid-schema-1']);
+      expect(events).toHaveLength(1);
+    } finally {
+      await driver.close();
+    }
+  });
 });

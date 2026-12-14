@@ -20,6 +20,7 @@ import type {
   PracticeQuestionSource,
   PracticeReviewQueueItem,
   PracticeReviewQueueSummary,
+  PracticeSession,
   PracticeSessionAnswer,
   PracticeSessionSnapshot,
   PracticeSessionSummary,
@@ -661,5 +662,75 @@ export function resolveRoleplayTurnEffect(input: {
 /** 历史复盘区的标题与空状态文案。 */
 export const ROLEPLAY_HISTORY_TITLE = '往期复盘';
 export const ROLEPLAY_HISTORY_EMPTY = '还没有完成过的对练，跑完三轮后会自动留档。';
+
+/* ------------------------------------------------------------------ */
+/* 目录刷新时的会话校验决策（M3.5-D / C-M01, C-M02）                     */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 目录刷新校验前是否跳过：无会话或本轮已完成都必须是零副作用。
+ *
+ * C-M01：答完 5 题停在本轮小结页时，去书房粘贴长文 / 导入书触发 `refreshCatalog`
+ * 绝不能被当成「题包失效」重开新卷。
+ */
+export function shouldSkipSessionRevalidation(session: PracticeSession | null): boolean {
+  return session === null || session.snapshot.completed;
+}
+
+/** 目录刷新后会话校验的纯决策结果。 */
+export type PracticeRevalidationDecision =
+  | { readonly kind: 'discard' }
+  | { readonly kind: 'recover' }
+  | { readonly kind: 'apply'; readonly session: PracticeSession };
+
+/**
+ * 解析目录刷新后的会话校验决策（纯函数，无 React / 无 SQLite）。
+ *
+ * - 期间会话已完成 / 已切走 / 开了新一轮 → `discard`（绝不重开也不覆盖）；
+ * - 持久化恢复返回 null → `recover`（温和提示后重抽）；
+ * - 恢复出的快照属于同一会话 → `apply`，且必须用恢复出的 `questions` 覆盖
+ *   展示视图（C-M02：题包只润色解析 / 引文时，当前题目要即时拿到新文案）；
+ *   若当前内存快照 `revision` 更高，保留内存快照但仍替换最新题目视图。
+ */
+export function resolvePracticeRevalidation(input: {
+  /** 发起校验时那一轮会话 id。 */
+  readonly expectedSessionId: string;
+  /** `restorePracticeSession` 返回后的最新内存会话（期间可能已变）。 */
+  readonly latest: PracticeSession | null;
+  /** `restorePracticeSession` 的返回结果（null = 题包失效）。 */
+  readonly restored: PracticeSession | null;
+}): PracticeRevalidationDecision {
+  const { latest, restored } = input;
+  if (
+    latest === null ||
+    latest.snapshot.completed ||
+    latest.snapshot.sessionId !== input.expectedSessionId
+  ) {
+    return { kind: 'discard' };
+  }
+  if (restored === null) {
+    return { kind: 'recover' };
+  }
+  if (restored.snapshot.sessionId !== latest.snapshot.sessionId) {
+    return { kind: 'discard' };
+  }
+  if ((restored.snapshot.revision ?? 0) >= (latest.snapshot.revision ?? 0)) {
+    return {
+      kind: 'apply',
+      session: {
+        snapshot: restored.snapshot,
+        questions: restored.questions,
+        resumed: latest.resumed,
+      },
+    };
+  }
+  return {
+    kind: 'apply',
+    session: {
+      ...latest,
+      questions: restored.questions,
+    },
+  };
+}
 export const ROLEPLAY_SCENARIO_EMPTY = '当前范围还没有可对练的情境。';
 export const ROLEPLAY_DIALOGUE_TITLE = '本场对话';

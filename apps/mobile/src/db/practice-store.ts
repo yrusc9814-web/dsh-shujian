@@ -1330,6 +1330,88 @@ async function writePracticeSessionSnapshot(
   );
 }
 
+/** 持久主观题草稿条目（M3.5-D / C-B01）：带题目内容签名，防题包改题后串题。 */
+interface PersistedQuestionDraft {
+  readonly text: string;
+  readonly signature: string;
+  readonly updatedAtMs: number;
+}
+
+/** 宽松解析持久草稿表：脏条目直接丢弃，绝不因此废掉整张表。 */
+function parsePersistedQuestionDrafts(
+  raw: string | null,
+): Record<string, PersistedQuestionDraft> {
+  if (raw === null) {
+    return {};
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return {};
+  }
+  if (!isRecord(parsed)) {
+    return {};
+  }
+  const result: Record<string, PersistedQuestionDraft> = {};
+  for (const [key, value] of Object.entries(parsed)) {
+    if (!isRecord(value)) {
+      continue;
+    }
+    const text = value.text;
+    const signature = value.signature;
+    const updatedAtMs = value.updatedAtMs;
+    if (typeof text !== 'string' || text.trim().length === 0) {
+      continue;
+    }
+    if (typeof signature !== 'string' || signature.trim().length === 0) {
+      continue;
+    }
+    if (typeof updatedAtMs !== 'number' || !Number.isFinite(updatedAtMs)) {
+      continue;
+    }
+    result[key] = { text: text.trim(), signature, updatedAtMs };
+  }
+  return result;
+}
+
+/** 快照是否已包含已答记录或未提交草稿（用于判断旧快照补签是否早于书包升级）。 */
+function snapshotHasProgress(snapshot: PracticeSessionSnapshot): boolean {
+  return (
+    Object.keys(snapshot.answers).length > 0 ||
+    Object.keys(snapshot.draftTexts ?? {}).length > 0
+  );
+}
+
+/** 写回持久草稿表（单条 upsert）。 */
+async function writePersistedQuestionDrafts(
+  executor: SqliteTransactionExecutor,
+  drafts: Readonly<Record<string, PersistedQuestionDraft>>,
+  nowMs: number,
+): Promise<void> {
+  await writeAppMeta(
+    executor,
+    APP_META_KEYS.practiceQuestionDrafts,
+    JSON.stringify(drafts),
+    nowMs,
+  );
+}
+
+/** 事务内删除某题的持久草稿（若存在）。 */
+async function deletePersistedQuestionDraft(
+  executor: SqliteTransactionExecutor,
+  answerKey: string,
+  nowMs: number,
+): Promise<void> {
+  const raw = await readAppMeta(executor, APP_META_KEYS.practiceQuestionDrafts);
+  const persisted = parsePersistedQuestionDrafts(raw);
+  if (persisted[answerKey] === undefined) {
+    return;
+  }
+  delete persisted[answerKey];
+  await writePersistedQuestionDrafts(executor, persisted, nowMs);
+}
+
 /**
  * 题目内容签名：`` `${type}:${content_hash}` ``（M-10）。
  *
@@ -1490,7 +1572,30 @@ export interface LoadOrStartPracticeOptions {
 }
 
 /**
- * 按当前库内行计算每题内容签名；任一题缺行返回 null。
+ * 无签名旧快照保存之后，题包是否已被升级改题（M3.5-D / C-M03）。
+ *
+ * 仅靠 `row.stale === 1` 不足以识别「同版本重放改了解析 / 正文哈希被改」等场景；
+ * 快照存有已答 / 草稿进度时，若书行 `updated_at_ms` 晚于快照保存时间，
+ * 就无法安全地把新题签名钉进旧作答快照（题可能已被改写），必须判失效重抽。
+ */
+function snapshotModifiedSinceSaved(
+  snapshot: PracticeSessionSnapshot,
+  rows: ReadonlyMap<string, QuestionRow>,
+): boolean {
+  const hasProgress = snapshotHasProgress(snapshot);
+  for (const row of rows.values()) {
+    if (row.stale === 1) {
+      return true;
+    }
+    if (hasProgress && row.book_updated_at_ms > snapshot.updatedAtMs) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 按当前库内行计算每题内容签名；任一题缺行或旧快照已早于书包升级返回 null。
  *
  * 仅用于「无签名旧快照」的首次恢复补齐：把当前库内真实签名钉进快照后落盘，
  * 后续热升级即可 100% 识别改题，同时不丢未完成进度。
@@ -1499,6 +1604,12 @@ function computeItemSignatures(
   snapshot: PracticeSessionSnapshot,
   rows: ReadonlyMap<string, QuestionRow>,
 ): Record<string, string> | null {
+  if (rows.size !== snapshot.items.length) {
+    return null;
+  }
+  if (snapshotModifiedSinceSaved(snapshot, rows)) {
+    return null;
+  }
   const signatures: Record<string, string> = {};
   for (const key of snapshot.items) {
     const answerKey = practiceAnswerKey(key.bookId, key.questionId);
@@ -1512,35 +1623,72 @@ function computeItemSignatures(
 }
 
 /**
- * 无签名旧快照 → 补齐签名并写回；已有签名原样返回。
+ * 无签名旧快照 → 补齐签名并事务条件写回；已有签名原样返回。
  *
- * 返回 null 表示题目已缺行（会话不可恢复）。
+ * M3.5-D / C-B02：写回包在单笔事务里重读活跃快照，必须仍满足
+ * 「非空、同 sessionId、同 revision、仍无 itemSignatures」才落盘并 `revision + 1`；
+ * 若期间已被新会话 B 替换 / 推进，绝不覆写数据库，直接返回当前 call 方应视为失败（null）。
+ *
+ * 返回 null 表示题目已缺行 / 旧快照早于书包升级（C-M03）/ 事务内条件不再成立。
  */
 async function ensureSnapshotSignatures(
-  executor: SqliteTransactionExecutor,
+  driver: SqliteDriver,
   snapshot: PracticeSessionSnapshot,
   rows: ReadonlyMap<string, QuestionRow>,
   nowMs: number,
+  shouldCommit?: () => boolean,
 ): Promise<PracticeSessionSnapshot | null> {
   if (snapshot.itemSignatures !== undefined) {
     return snapshot;
+  }
+  if (shouldCommit !== undefined && !shouldCommit()) {
+    return null;
   }
   const signatures = computeItemSignatures(snapshot, rows);
   if (signatures === null) {
     return null;
   }
-  const next: PracticeSessionSnapshot = { ...snapshot, itemSignatures: signatures };
-  await writePracticeSessionSnapshot(executor, next, nowMs);
-  return next;
+  return driver.withTransaction(async (tx): Promise<PracticeSessionSnapshot | null> => {
+    if (shouldCommit !== undefined && !shouldCommit()) {
+      return null;
+    }
+    const raw = await readAppMeta(tx, APP_META_KEYS.practiceActiveSession);
+    const current = parseSessionSnapshot(raw);
+    if (current === null) {
+      return null;
+    }
+    if (current.sessionId !== snapshot.sessionId) {
+      return null;
+    }
+    if ((current.revision ?? 0) !== (snapshot.revision ?? 0)) {
+      return null;
+    }
+    if (current.itemSignatures !== undefined) {
+      // 已被并发补签：只要签名一致，直接视作成功结果返回；否则判失效。
+      const same =
+        Object.keys(current.itemSignatures).length === Object.keys(signatures).length &&
+        Object.entries(signatures).every(
+          ([key, value]) => current.itemSignatures?.[key] === value,
+        );
+      return same ? current : null;
+    }
+    const next: PracticeSessionSnapshot = {
+      ...current,
+      itemSignatures: signatures,
+      revision: (current.revision ?? 0) + 1,
+    };
+    await writePracticeSessionSnapshot(tx, next, nowMs);
+    return next;
+  });
 }
 
 /**
- * 提交路径上的签名按需补算（M3.5-C / R-M06）。
+ * 提交路径上的签名按需补算（M3.5-C / R-M06 / M3.5-D / C-M03）。
  *
  * 极少数路径下会话快照可能仍是升级前的无签名旧格式（未经 restore / loadOrStart
  * 补齐）；提交时若直接跳过签名校验，题包热升级改写后就会拿旧判分字段硬判新题。
  * 这里按当前库内全部题行现场补算完整签名（不落盘，随本次提交快照一起写回）；
- * 任一题已缺行直接判会话失效，由控制器自动重抽。
+ * 任一题已缺行或旧快照保存后书包已被升级修改，直接判会话失效，由控制器自动重抽。
  */
 async function resolveSnapshotSignaturesForSubmit(
   tx: SqliteTransactionExecutor,
@@ -1550,8 +1698,19 @@ async function resolveSnapshotSignaturesForSubmit(
     return snapshot;
   }
   const rows = await readSessionQuestions(tx, snapshot.items);
-  const signatures =
-    rows.size === snapshot.items.length ? computeItemSignatures(snapshot, rows) : null;
+  if (rows.size !== snapshot.items.length) {
+    throw new PracticeSessionInvalidatedError(
+      'question_missing',
+      '这道题已从题包中移除，已为你刷新本组练习',
+    );
+  }
+  if (snapshotModifiedSinceSaved(snapshot, rows)) {
+    throw new PracticeSessionInvalidatedError(
+      'content_changed',
+      '这道题在练习途中更新了，请重新开始这一组',
+    );
+  }
+  const signatures = computeItemSignatures(snapshot, rows);
   if (signatures === null) {
     throw new PracticeSessionInvalidatedError(
       'question_missing',
@@ -1573,8 +1732,17 @@ async function resolveSnapshotSignaturesForSubmit(
  * - 有效且未完成 → 原样恢复，并保留快照自身的 `scopeBookId`
  *   （无视调用方当前默认作用域）。
  */
+export interface RestorePracticeSessionOptions {
+  /**
+   * 落盘提交闸（M3.5-D / C-B02）：仅在无签名旧快照补签写回前检查。
+   * 返回 false 时不写数据库并返回 null，避免过期挂载覆盖新会话。
+   */
+  readonly shouldCommit?: () => boolean;
+}
+
 export async function restorePracticeSession(
   driver: SqliteDriver,
+  options: RestorePracticeSessionOptions = {},
 ): Promise<PracticeSession | null> {
   const existing = await loadPracticeSessionSnapshot(driver);
   if (existing === null || existing.completed) {
@@ -1589,7 +1757,13 @@ export async function restorePracticeSession(
   if (questions === null) {
     return null;
   }
-  const backfilled = await ensureSnapshotSignatures(driver, existing, rows, existing.updatedAtMs);
+  const backfilled = await ensureSnapshotSignatures(
+    driver,
+    existing,
+    rows,
+    existing.updatedAtMs,
+    options.shouldCommit,
+  );
   if (backfilled === null) {
     return null;
   }
@@ -1650,6 +1824,7 @@ export async function loadOrStartPracticeSession(
             existing,
             rows,
             existing.updatedAtMs,
+            options.shouldCommit,
           );
           if (backfilled !== null) {
             const restoredQuestions =
@@ -1684,6 +1859,62 @@ export async function loadOrStartPracticeSession(
     // M-10：把组卷那一刻的题型 + 内容哈希钉进快照，后续任何改写都能被识别。
     itemSignatures[answerKey] = questionContentSignature(entry.item.row);
   }
+  // M3.5-D / C-B01：热升级重抽 / 切换会话时，把未变题已落盘的主观草稿带入新快照。
+  // 签名不一致的旧草稿自动忽略并清理，绝不串题；未抽进本轮的草稿仍安全留在持久表里。
+  const previousRaw = await readAppMeta(driver, APP_META_KEYS.practiceQuestionDrafts);
+  const persistedDrafts = parsePersistedQuestionDrafts(previousRaw);
+  const previousSnapshot = await loadPracticeSessionSnapshot(driver);
+  const previousDraftTexts = previousSnapshot?.draftTexts ?? {};
+  const rowByAnswerKey = new Map<string, QuestionRow>();
+  for (const entry of composed.picked) {
+    rowByAnswerKey.set(
+      practiceAnswerKey(entry.item.key.bookId, entry.item.key.questionId),
+      entry.item.row,
+    );
+  }
+  let persistedChanged = false;
+  if (Object.keys(previousDraftTexts).length > 0 && previousSnapshot !== null) {
+    for (const [answerKey, text] of Object.entries(previousDraftTexts)) {
+      const trimmed = text.trim();
+      if (trimmed.length === 0 || persistedDrafts[answerKey] !== undefined) {
+        continue;
+      }
+      const signature = itemSignatures[answerKey];
+      const row = rowByAnswerKey.get(answerKey);
+      if (signature === undefined || row === undefined) {
+        continue;
+      }
+      const oldSignature = previousSnapshot.itemSignatures?.[answerKey];
+      const signatureMatches =
+        oldSignature !== undefined
+          ? oldSignature === signature
+          : row.stale !== 1 && row.book_updated_at_ms <= previousSnapshot.updatedAtMs;
+      if (!signatureMatches) {
+        continue;
+      }
+      persistedDrafts[answerKey] = {
+        text: trimmed,
+        signature,
+        updatedAtMs: previousSnapshot.updatedAtMs,
+      };
+      persistedChanged = true;
+    }
+  }
+  const draftTexts: Record<string, string> = {};
+  for (const [answerKey, draft] of Object.entries(persistedDrafts)) {
+    const signature = itemSignatures[answerKey];
+    if (signature === undefined) {
+      // 本轮没抽到该题：草稿留在持久表里，下次抽到自动恢复。
+      continue;
+    }
+    if (signature !== draft.signature) {
+      // 判分内容已改写：旧草稿自动清理，绝不串题。
+      delete persistedDrafts[answerKey];
+      persistedChanged = true;
+      continue;
+    }
+    draftTexts[answerKey] = draft.text;
+  }
   const snapshot: PracticeSessionSnapshot = {
     sessionId: generateUuidV4(),
     scopeBookId: normalizedScope,
@@ -1692,6 +1923,7 @@ export async function loadOrStartPracticeSession(
     completed: false,
     answers: {},
     sources,
+    draftTexts,
     revision: 1,
     itemSignatures,
     updatedAtMs: nowMs,
@@ -1708,7 +1940,12 @@ export async function loadOrStartPracticeSession(
   if (options.shouldCommit !== undefined && !options.shouldCommit()) {
     return null;
   }
-  await writePracticeSessionSnapshot(driver, snapshot, nowMs);
+  await driver.withTransaction(async (tx) => {
+    await writePracticeSessionSnapshot(tx, snapshot, nowMs);
+    if (persistedChanged) {
+      await writePersistedQuestionDrafts(tx, persistedDrafts, nowMs);
+    }
+  });
   return { snapshot, questions, resumed: false };
 }
 
@@ -1960,6 +2197,8 @@ export async function submitObjectiveAttempt(
         updatedAtMs: nowMs,
       };
       await writePracticeSessionSnapshot(tx, next, nowMs);
+      // 判分落盘即清掉该题持久草稿（与快照 `draftTexts` 同事务）。
+      await deletePersistedQuestionDraft(tx, answerKey, nowMs);
       return { answer, alreadyAnswered: false, snapshot: next, question };
     },
     input.nowMs === undefined ? {} : { nowMs: input.nowMs },
@@ -2034,6 +2273,44 @@ export async function savePracticeDraft(
       updatedAtMs: nowMs,
     };
     await writePracticeSessionSnapshot(tx, next, nowMs);
+    // M3.5-D / C-B01：同步维护持久草稿表（带当前题行内容签名）。
+    const persistedRaw = await readAppMeta(tx, APP_META_KEYS.practiceQuestionDrafts);
+    const persisted = parsePersistedQuestionDrafts(persistedRaw);
+    if (trimmed.length === 0) {
+      if (persisted[answerKey] !== undefined) {
+        delete persisted[answerKey];
+        await writePersistedQuestionDrafts(tx, persisted, nowMs);
+      }
+    } else {
+      // 读当前题行计算签名；若题已被归档 / 移除，至少保留快照草稿、不写坏持久表。
+      const row = await tx.getFirst<QuestionRow>(
+        `SELECT q.book_id, b.title AS book_title, q.id, q.sort_order, q.type, q.prompt,
+                q.options_json, q.correct_option_index, q.correct_boolean, q.rubric_json,
+                q.reference_answer, q.explanation,
+                q.evidence_quote, q.chapter_index, q.evidence_chapter_index,
+                q.evidence_paragraph_index, q.aligned_chapter_index, q.aligned_paragraph_index,
+                q.stale, b.kind AS book_kind, b.updated_at_ms AS book_updated_at_ms,
+                q.alignment_status, q.content_hash
+           FROM questions q
+           JOIN books b ON b.id = q.book_id AND b.archived = 0
+          WHERE q.book_id = ? AND q.id = ? AND q.archived = 0
+            AND q.type IN ('single_choice', 'true_false', 'subjective')
+            AND q.alignment_status != 'unmatched'`,
+        [input.bookId, input.questionId],
+      );
+      if (row !== null) {
+        const signature = questionContentSignature(row);
+        const existingDraft = persisted[answerKey];
+        if (
+          existingDraft === undefined ||
+          existingDraft.signature !== signature ||
+          existingDraft.text !== trimmed
+        ) {
+          persisted[answerKey] = { text: trimmed, signature, updatedAtMs: nowMs };
+          await writePersistedQuestionDrafts(tx, persisted, nowMs);
+        }
+      }
+    }
     return next;
   });
 }
@@ -2274,6 +2551,8 @@ export async function submitSubjectiveAttempt(
         updatedAtMs: nowMs,
       };
       await writePracticeSessionSnapshot(tx, next, nowMs);
+      // M3.5-D / C-B01：判分落盘即从持久草稿表删除该题草稿。
+      await deletePersistedQuestionDraft(tx, answerKey, nowMs);
       return { answer, alreadyAnswered: false, snapshot: next, question };
     },
     input.nowMs === undefined ? {} : { nowMs: input.nowMs },

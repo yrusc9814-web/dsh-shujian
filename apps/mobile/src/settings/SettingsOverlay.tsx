@@ -129,6 +129,13 @@ export function SettingsOverlay({
 
   const [driver, setDriver] = useState<SqliteDriver | null>(null);
   const [driverReady, setDriverReady] = useState(false);
+  /**
+   * 首屏 AI 配置是否已读完（M3.5-D / C-M06）。
+   *
+   * 读完前禁止「保存配置」提前提交：否则未回填的 provider / baseUrl / model 草稿
+   * 会被当成用户刚编辑的空白值覆盖真实配置。
+   */
+  const [aiHydrated, setAiHydrated] = useState(false);
 
   const [hasApiKey, setHasApiKey] = useState(false);
   const [provider, setProvider] = useState<AiProvider>(DEFAULT_AI_PROVIDER);
@@ -213,6 +220,9 @@ export function SettingsOverlay({
       setDriver(resolved);
       setDriverReady(true);
       if (resolved === null) {
+        if (mountedRef.current) {
+          setAiHydrated(true);
+        }
         return;
       }
 
@@ -235,6 +245,11 @@ export function SettingsOverlay({
         }
       } catch {
         // AI 配置读失败不影响其余两段：保持默认「未配置」展示。
+      } finally {
+        // M3.5-D / C-M06：无论成功 / 失败，读完才解锁保存键，绝不提前覆盖未编辑字段。
+        if (mountedRef.current) {
+          setAiHydrated(true);
+        }
       }
 
       // 首次挂载查一次权限（不自动改库），仅当「已开启但权限已被收回」时展示引导块。
@@ -499,7 +514,7 @@ export function SettingsOverlay({
     }
   }, [port]);
 
-  const aiReady = driverReady && driver !== null;
+  const aiReady = driverReady && driver !== null && aiHydrated;
   const reminderReady = driverReady && driver !== null;
   const syncSummary = summarizeSyncStatus({
     pendingOutboxCount: syncStatus?.pendingOutboxCount ?? 0,

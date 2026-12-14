@@ -28,6 +28,10 @@ export const APP_META_KEYS = {
   // 只存当前未完成微练会话快照（JSON），与 quiz_attempts 同事务落盘，
   // 强杀重启后凭它恢复题序、游标与已答记录，绝不重复判分。
   practiceActiveSession: 'practice_active_session',
+  // ---- 主观题草稿持久表（M3.5-D / C-B01）----
+  // 按 answerKey 存 `{ text, signature, updatedAtMs }`：题包热升级重抽或切换会话时，
+  // 未变题的主观草稿绝不丢失；判分内容变更（signature 不匹配）时自动忽略/清理，绝不串题。
+  practiceQuestionDrafts: 'practice_question_drafts',
   // ---- 今日书见轮换游标（VAN-247）----
   // 只存「换一条」递增到的轮换序号（非负整数），与日期取模后确定性选出当前灵感；
   // 清空 / 非法值一律回落 0，绝不因为一条坏数据让今日页整页读不出来。

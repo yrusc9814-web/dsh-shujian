@@ -67,6 +67,7 @@ export interface BookPackUpsertResult {
 /** 数据库里 books 行的最小快照。 */
 interface ExistingBookRow {
   readonly id: string;
+  readonly pack_id: string | null;
   readonly pack_version: number | null;
 }
 
@@ -961,6 +962,8 @@ async function syncUnchangedChapterHighlights(
     readonly plan: BookPackUpgradePlan;
     readonly existingChapters: readonly ExistingChapterRow[];
     readonly incomingChapters: ReadonlyMap<string, BookPackChapter>;
+    readonly previousPackId: string | null;
+    readonly previousPackVersion: number | null;
     readonly packId: string;
     readonly packVersion: number;
     readonly nowMs: number;
@@ -971,7 +974,20 @@ async function syncUnchangedChapterHighlights(
    *
    * 必须在任何 UPDATE 之前完成所有查询：若边查边改，后面章节的查询会把前面已
    * 迁到同章号的行再次认领（两章正文完全相同时尤其致命），划线就会来回串章。
+   *
+   * M3.5-D / C-B03 版本归属过滤：旧版本（`previousPackVersion`）升级后，若归档章
+   * 与新章复用同一章号且正文同哈希，归档章留下的历史划线 `pack_version` 仍是更早版本。
+   * 只认领「未绑定版本（NULL）」或「明确属于上一活跃版本」的划线，绝不把旧归档章的
+   * 同坐标历史划线错误认领复活。
    */
+  const versionFilter =
+    input.previousPackVersion !== null
+      ? ` AND (pack_version IS NULL OR (COALESCE(pack_id, '') = COALESCE(?, '') AND pack_version = ?))`
+      : '';
+  const versionParams =
+    input.previousPackVersion !== null
+      ? [input.previousPackId ?? '', input.previousPackVersion]
+      : [];
   const assignments: { readonly chapterIndex: number; readonly ids: readonly string[] }[] = [];
   for (const entry of input.plan.chapters) {
     if (entry.status !== 'unchanged') {
@@ -992,8 +1008,8 @@ async function syncUnchangedChapterHighlights(
     const rows = await tx.getAll<{ readonly id: string }>(
       `SELECT id FROM highlights
         WHERE book_id = ? AND chapter_index = ? AND chapter_content_hash = ?
-          AND deleted_at_ms IS NULL AND detached_to_chapter_summary = 0`,
-      [input.bookId, chapterIndex, contentHash],
+          AND deleted_at_ms IS NULL AND detached_to_chapter_summary = 0${versionFilter}`,
+      [input.bookId, chapterIndex, contentHash, ...versionParams],
     );
     assignments.push({
       chapterIndex: chapter.index,
@@ -1035,7 +1051,7 @@ export async function upsertBookPack(
 
   return driver.withTransaction(async (tx) => {
     const existing = await tx.getFirst<ExistingBookRow>(
-      'SELECT id, pack_version FROM books WHERE pack_id = ?',
+      'SELECT id, pack_id, pack_version FROM books WHERE pack_id = ?',
       [pack.packId],
     );
     const counts = {
@@ -1307,6 +1323,8 @@ export async function upsertBookPack(
       plan,
       existingChapters: existingChapterRows,
       incomingChapters,
+      previousPackId: existing.pack_id,
+      previousPackVersion: existing.pack_version,
       packId: pack.packId,
       packVersion: pack.packVersion,
       nowMs,

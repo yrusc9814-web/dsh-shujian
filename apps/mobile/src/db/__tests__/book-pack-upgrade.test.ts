@@ -14,6 +14,7 @@ import { computeChapterHash } from '@glint/core';
 
 import type { SqliteDriver } from '../driver';
 import { readInstalledPackVersion, upsertBookPack } from '../book-pack-store';
+import { upsertParagraphHighlight } from '../highlight-store';
 import { runLocalMigrations } from '../migrations';
 import { openNodeSqliteTestDriver } from './node-sqlite-driver';
 
@@ -1435,6 +1436,141 @@ describe('packVersion 三态升级：不丢数据、标志位准确', () => {
         expect(active?.n).toBe(0);
         expect(total?.n).toBe(1);
       }
+    } finally {
+      await driver.close();
+    }
+  });
+});
+
+describe('M3.5-D / C-B03：归档章复用章号时的跨版本同哈希历史划线隔离', () => {
+  it('V1(A@0,B@1 同哈希) → V2(删 A,B→0) → V3(升 B@0)：只推进 HB，HA 保持旧版本不复活；同段写笔记不误复用 HA', async () => {
+    const driver = await openNodeSqliteTestDriver();
+    try {
+      await runLocalMigrations(driver);
+      const sharedBody = {
+        title: '同正文',
+        paragraphs: ['同一段正文。', '第二段。'],
+      };
+      const v1Chapters: readonly ChapterSpec[] = [
+        { id: 'ch-a', index: 0, ...sharedBody },
+        { id: 'ch-b', index: 1, ...sharedBody },
+      ];
+      const v2Chapters: readonly ChapterSpec[] = [
+        { id: 'ch-b', index: 0, ...sharedBody },
+      ];
+      const v3Chapters: readonly ChapterSpec[] = [
+        { id: 'ch-b', index: 0, ...sharedBody },
+      ];
+      const question = { id: 'q-1', prompt: '题干' };
+      const sharedHash = computeChapterHash(sharedBody.title, sharedBody.paragraphs);
+
+      // V1：A@0、B@1 内容完全相同（同哈希 H），各自有划线 HA / HB（pack_version = 1）。
+      await upsertBookPack(
+        driver,
+        buildPack({ packVersion: 1, chapters: v1Chapters, questions: [question] }),
+        { nowMs: 1_000 },
+      );
+      const insertHighlight = async (
+        id: string,
+        chapterIndex: number,
+        updatedAtMs: number,
+      ): Promise<void> => {
+        await driver.run(
+          `INSERT INTO highlights (
+             id, book_id, chapter_index, paragraph_index, quote, pack_id, pack_version,
+             chapter_content_hash, detached_to_chapter_summary, is_favorite, shared_to_club,
+             client_event_id, created_at_ms, updated_at_ms
+           ) VALUES (?, ?, ?, 0, ?, ?, 1, ?, 0, 1, 0, ?, ?, ?)`,
+          [
+            id,
+            PACK_ID,
+            chapterIndex,
+            sharedBody.paragraphs[0] ?? '',
+            PACK_ID,
+            sharedHash,
+            `evt-${id}`,
+            updatedAtMs,
+            updatedAtMs,
+          ],
+        );
+      };
+      // 让 HA 的 updated_at 更晚，旧的无版本过滤 LIMIT 1 实现会优先误选 HA。
+      await insertHighlight('hl-a', 0, 1_600);
+      await insertHighlight('hl-b', 1, 1_500);
+
+      // V2：移除 A，B 从 1 移到 0（B 正文不变）。HB 推进到 pack_version = 2，HA 留在 1。
+      const v2Result = await upsertBookPack(
+        driver,
+        buildPack({ packVersion: 2, chapters: v2Chapters, questions: [question] }),
+        { nowMs: 2_000 },
+      );
+      expect(v2Result.action).toBe('upgraded');
+      const afterV2 = await driver.getAll<{
+        readonly id: string;
+        readonly chapter_index: number;
+        readonly pack_version: number;
+      }>('SELECT id, chapter_index, pack_version FROM highlights WHERE book_id = ? ORDER BY id', [
+        PACK_ID,
+      ]);
+      expect(afterV2).toEqual([
+        { id: 'hl-a', chapter_index: 0, pack_version: 1 },
+        { id: 'hl-b', chapter_index: 0, pack_version: 2 },
+      ]);
+
+      // 在 V2 的 B@0 同段写新笔记：绝不误复用旧归档章残留的 HA（pack_version = 1）。
+      const upserted = await upsertParagraphHighlight(driver, {
+        bookId: PACK_ID,
+        chapterIndex: 0,
+        paragraphIndex: 0,
+        quote: sharedBody.paragraphs[0] ?? '',
+        note: '第二章新想法',
+        localDate: '2026-12-13',
+        nowMs: 2_500,
+      });
+      expect(upserted.created).toBe(false);
+      expect(upserted.highlightId).toBe('hl-b');
+      const notesOnA = await driver.getAll<{ readonly id: string }>(
+        'SELECT id FROM highlight_notes WHERE highlight_id = ?',
+        ['hl-a'],
+      );
+      expect(notesOnA).toEqual([]);
+      const notesOnB = await driver.getAll<{ readonly body: string }>(
+        'SELECT body FROM highlight_notes WHERE highlight_id = ?',
+        ['hl-b'],
+      );
+      expect(notesOnB.map((row) => row.body)).toEqual(['第二章新想法']);
+
+      // V3：B@0 正文不变、仅升级题目（pack_version = 3）。
+      // 只认领属于上一活跃版本（pack_version = 2）的 HB；HA 保持 pack_version = 1 不复活。
+      const v3Result = await upsertBookPack(
+        driver,
+        buildPack({
+          packVersion: 3,
+          chapters: v3Chapters,
+          questions: [{ id: 'q-1', prompt: '升级后的题干' }],
+        }),
+        { nowMs: 3_000 },
+      );
+      expect(v3Result.action).toBe('upgraded');
+      const afterV3 = await driver.getAll<{
+        readonly id: string;
+        readonly chapter_index: number;
+        readonly pack_id: string | null;
+        readonly pack_version: number | null;
+      }>(
+        'SELECT id, chapter_index, pack_id, pack_version FROM highlights WHERE book_id = ? ORDER BY id',
+        [PACK_ID],
+      );
+      expect(afterV3).toEqual([
+        { id: 'hl-a', chapter_index: 0, pack_id: PACK_ID, pack_version: 1 },
+        { id: 'hl-b', chapter_index: 0, pack_id: PACK_ID, pack_version: 3 },
+      ]);
+      // HB 上的批注完好保留。
+      const finalNotesOnB = await driver.getAll<{ readonly body: string }>(
+        'SELECT body FROM highlight_notes WHERE highlight_id = ?',
+        ['hl-b'],
+      );
+      expect(finalNotesOnB.map((row) => row.body)).toEqual(['第二章新想法']);
     } finally {
       await driver.close();
     }

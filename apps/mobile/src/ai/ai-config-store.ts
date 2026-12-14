@@ -184,8 +184,11 @@ export async function readPublicAiSettings(
  * 2. 安全存储成功后再写 `app_meta`（单笔事务）；若 `app_meta` 写入失败（极罕见），
  *    且本次确实改写过安全存储，才尝试把密钥回滚为写入前的旧值（回滚本身失败也吞掉），
  *    最后抛出原始错误；
- * 3. 无密钥补丁（`patch.apiKey === undefined`）时只写 `app_meta`，完全不触碰安全存储
- *    （读写删均 0 次）——只改模型名 / BaseURL 失败绝不能误删用户原有密钥。
+ * 3. 无密钥补丁（`patch.apiKey === undefined`）时只写 `app_meta`，不写、不删安全存储
+ *    （仅在返回公开配置快照时只读探测 `hasApiKey`）——只改模型名 / BaseURL 失败
+ *    绝不能误删用户原有密钥。
+ * 4. 带密钥补丁（`patch.apiKey !== undefined`）时 `hasApiKey` 已由补丁本身确定，
+ *    直接从 `app_meta` 组装 `PublicAiSettings` 返回，省去一次冗余的安全存储读取。
  *
  * 返回值是脱敏的 `PublicAiSettings`，绝不向 UI 回传明文 apiKey。
  *
@@ -258,7 +261,35 @@ export async function saveAiSettings(
     }
   }
 
-  return readPublicAiSettings(driver, secretStore);
+  // M3.5-D / C-N01：带密钥补丁时 hasApiKey 已知（由 patch.apiKey 判定），
+  // 直接从 app_meta 组装公开快照，省去一次冗余的安全存储读取；
+  // 无密钥补丁仍需只读探测安全存储以返回准确的 hasApiKey。
+  if (patch.apiKey === undefined) {
+    return readPublicAiSettings(driver, secretStore);
+  }
+  const rows = await driver.getAll<{ key: string; value: string }>(
+    'SELECT key, value FROM app_meta WHERE key IN (?, ?, ?)',
+    [AI_META_KEYS.provider, AI_META_KEYS.baseUrl, AI_META_KEYS.model],
+  );
+  let provider: AiProvider = DEFAULT_AI_PROVIDER;
+  let baseUrl = '';
+  let model = '';
+  for (const row of rows) {
+    if (row.key === AI_META_KEYS.provider) {
+      const stored = normalizeMeta(row.value, DEFAULT_AI_PROVIDER);
+      provider = isAiProvider(stored) ? stored : DEFAULT_AI_PROVIDER;
+    } else if (row.key === AI_META_KEYS.baseUrl) {
+      baseUrl = normalizeMeta(row.value, '');
+    } else if (row.key === AI_META_KEYS.model) {
+      model = normalizeMeta(row.value, '');
+    }
+  }
+  return {
+    provider,
+    baseUrl,
+    model,
+    hasApiKey: patch.apiKey.trim().length > 0,
+  };
 }
 
 /**
