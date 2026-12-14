@@ -8,7 +8,9 @@ import { describe, expect, it } from 'vitest';
 import {
   REWARD_THRESHOLD_SECONDS,
   SECONDS_FLUSH_EVERY,
+  listPendingSecondsBuckets,
   shouldFlushReadingSeconds,
+  shouldRolloverReadingDate,
 } from '../reader-timer';
 
 describe('前台计时刷库节奏', () => {
@@ -47,5 +49,44 @@ describe('前台计时刷库节奏', () => {
     expect(shouldFlushReadingSeconds({ pending: 1, known: Number.NaN, rewarded: false })).toBe(
       false,
     );
+  });
+});
+
+describe('M-11 跨零点自然日分桶（纯函数）', () => {
+  it('日期相同不切换，跨日即切换', () => {
+    expect(shouldRolloverReadingDate('2026-12-13', '2026-12-13')).toBe(false);
+    expect(shouldRolloverReadingDate('2026-12-13', '2026-12-14')).toBe(true);
+    expect(shouldRolloverReadingDate('2026-12-31', '2027-01-01')).toBe(true);
+  });
+
+  it('桶按日期升序排空，昨天的账先落、今天的后落', () => {
+    const pending = new Map<string, number>([
+      ['2026-12-14', 3],
+      ['2026-12-13', 2],
+      ['2026-12-15', 1],
+    ]);
+    expect(listPendingSecondsBuckets(pending)).toEqual([
+      { date: '2026-12-13', seconds: 2 },
+      { date: '2026-12-14', seconds: 3 },
+      { date: '2026-12-15', seconds: 1 },
+    ]);
+  });
+
+  it('零 / 负 / 非有限秒数不进桶；小数四舍五入', () => {
+    const pending = new Map<string, number>([
+      ['2026-12-13', 0],
+      ['2026-12-14', -5],
+      ['2026-12-15', Number.NaN],
+      ['2026-12-16', 1.6],
+    ]);
+    expect(listPendingSecondsBuckets(pending)).toEqual([
+      { date: '2026-12-16', seconds: 2 },
+    ]);
+  });
+
+  it('不修改输入 Map（纯函数）', () => {
+    const pending = new Map<string, number>([['2026-12-13', 4]]);
+    listPendingSecondsBuckets(pending);
+    expect([...pending.entries()]).toEqual([['2026-12-13', 4]]);
   });
 });

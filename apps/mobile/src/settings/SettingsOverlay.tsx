@@ -13,7 +13,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactElement } from 'react';
-import { Keyboard, ScrollView, StyleSheet, TextInput, View } from 'react-native';
+import { AppState, Keyboard, ScrollView, StyleSheet, TextInput, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ArrowLeft } from 'lucide-react-native';
 
@@ -148,6 +148,25 @@ export function SettingsOverlay({
   const [syncStatus, setSyncStatus] = useState<LocalSyncStatus | null>(null);
   const [keyboardHeight, setKeyboardHeight] = useState(0);
   const mountedRef = useRef(true);
+  /**
+   * N-06c：首屏异步回填的「脏输入」保护。
+   *
+   * 数据库 / 安全存储读得慢时，用户可能已经开始在输入框里敲字；此时再把
+   * 异步回填值写进受控输入框，就会把刚敲的内容冲掉。用户在任一 AI 控件
+   * 交互后置 true，回填只覆盖尚未被用户触碰的字段。
+   */
+  const aiEditedRef = useRef(false);
+  /** 同上：用户动过提醒开关 / 时间控件后，回填不再覆盖时间草稿。 */
+  const reminderEditedRef = useRef(false);
+
+  /** 用户对 AI 字段的任意编辑：标记脏输入（之后不再被首屏回填覆盖）。 */
+  const markAiEdited = useCallback(() => {
+    aiEditedRef.current = true;
+  }, []);
+  /** 用户对提醒控件的任意操作：标记脏输入。 */
+  const markReminderEdited = useCallback(() => {
+    reminderEditedRef.current = true;
+  }, []);
 
   // 键盘高度：弹起时按实际高度抬高滚动内容底部，卸载时移除两个订阅。
   useEffect(() => {
@@ -165,7 +184,6 @@ export function SettingsOverlay({
 
   // 首屏加载：驱动 → AI 配置 → 提醒配置 → 同步状态。
   useEffect(() => {
-    mountedRef.current = true;
     void (async () => {
       let resolved: SqliteDriver | null = null;
       try {
@@ -188,9 +206,12 @@ export function SettingsOverlay({
           return;
         }
         setHasApiKey(settings.hasApiKey);
-        setProvider(settings.provider);
-        setBaseUrlDraft(settings.baseUrl);
-        setModelDraft(settings.model);
+        // N-06c：用户已经开始编辑的字段绝不被慢回填冲掉（hasApiKey 仍正常回填）。
+        if (!aiEditedRef.current) {
+          setProvider(settings.provider);
+          setBaseUrlDraft(settings.baseUrl);
+          setModelDraft(settings.model);
+        }
       } catch {
         // AI 配置读失败不影响其余两段：保持默认「未配置」展示。
       }
@@ -209,8 +230,11 @@ export function SettingsOverlay({
           return;
         }
         setReminderEnabled(config.enabled);
-        setReminderHour(config.hour);
-        setReminderMinute(config.minute);
+        // N-06c：用户动过时间控件后，回填不再覆盖他的时间草稿（开关状态仍回填）。
+        if (!reminderEditedRef.current) {
+          setReminderHour(config.hour);
+          setReminderMinute(config.minute);
+        }
         if (config.enabled && !permissionOk) {
           setPermissionDenied(true);
         }
@@ -229,6 +253,36 @@ export function SettingsOverlay({
     })();
     return () => {
       mountedRef.current = false;
+    };
+  }, [port]);
+
+  /**
+   * M-17：从系统通知设置页切回前台时重查权限。
+   *
+   * 用户在系统设置里允许通知后回到 App，页面上那条「去系统设置」引导必须
+   * 自动消失 —— 否则界面会一直暗示「权限还没有」，与实际状态不符。
+   */
+  useEffect(() => {
+    const subscription = AppState.addEventListener('change', (next) => {
+      if (next !== 'active' || !mountedRef.current) {
+        return;
+      }
+      void port
+        .getPermissionStatus()
+        .then((status) => {
+          if (!mountedRef.current) {
+            return;
+          }
+          if (status === 'granted') {
+            setPermissionDenied(false);
+          }
+        })
+        .catch(() => {
+          // 查询失败保持现状：不清除引导，也绝不误判为已授权。
+        });
+    });
+    return () => {
+      subscription.remove();
     };
   }, [port]);
 
@@ -300,6 +354,8 @@ export function SettingsOverlay({
     if (driver === null || reminderBusy) {
       return;
     }
+    // 用户主动操作提醒：之后不再接受首屏时间回填（N-06c）。
+    markReminderEdited();
     setReminderBusy(true);
     try {
       if (reminderEnabled) {
@@ -349,7 +405,15 @@ export function SettingsOverlay({
         setReminderBusy(false);
       }
     }
-  }, [driver, port, reminderBusy, reminderEnabled, reminderHour, reminderMinute]);
+  }, [
+    driver,
+    markReminderEdited,
+    port,
+    reminderBusy,
+    reminderEnabled,
+    reminderHour,
+    reminderMinute,
+  ]);
 
   /**
    * 时间微调：先更新内存草稿；已开启时立即重排（`enableDailyReminder` 内部先取消旧通知），
@@ -361,6 +425,8 @@ export function SettingsOverlay({
       if (reminderBusy) {
         return;
       }
+      // 用户主动改时间：之后不再接受首屏慢回填（N-06c）。
+      markReminderEdited();
       setReminderHour(next.hour);
       setReminderMinute(next.minute);
       if (!reminderEnabled || driver === null) {
@@ -396,7 +462,7 @@ export function SettingsOverlay({
         }
       }
     },
-    [driver, port, reminderBusy, reminderEnabled],
+    [driver, markReminderEdited, port, reminderBusy, reminderEnabled],
   );
 
   const handleOpenSystemSettings = useCallback(async () => {
@@ -457,6 +523,7 @@ export function SettingsOverlay({
                 label={chip.label}
                 selected={provider === chip.value}
                 onPress={() => {
+                  markAiEdited();
                   setProvider(chip.value);
                 }}
               />
@@ -468,7 +535,10 @@ export function SettingsOverlay({
                 label="Base URL"
                 hint="留空则使用该厂商默认地址。"
                 value={baseUrlDraft}
-                onChangeText={setBaseUrlDraft}
+                onChangeText={(text) => {
+                  markAiEdited();
+                  setBaseUrlDraft(text);
+                }}
                 placeholder={placeholderBaseUrl(provider)}
                 accessibilityLabel="AI Base URL"
                 editable={!savingAi && !clearingKey}
@@ -477,7 +547,10 @@ export function SettingsOverlay({
                 label="模型"
                 hint="留空则使用该厂商默认模型。"
                 value={modelDraft}
-                onChangeText={setModelDraft}
+                onChangeText={(text) => {
+                  markAiEdited();
+                  setModelDraft(text);
+                }}
                 placeholder={placeholderModel(provider)}
                 accessibilityLabel="AI 模型名"
                 editable={!savingAi && !clearingKey}
@@ -486,7 +559,10 @@ export function SettingsOverlay({
                 label="API Key"
                 hint="保存后只写入系统安全存储，可随时清除。"
                 value={apiKeyDraft}
-                onChangeText={setApiKeyDraft}
+                onChangeText={(text) => {
+                  markAiEdited();
+                  setApiKeyDraft(text);
+                }}
                 placeholder={hasApiKey ? '已保存密钥，留空保持不变' : '粘贴你的 API Key'}
                 accessibilityLabel="AI API Key"
                 secureTextEntry

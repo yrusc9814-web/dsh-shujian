@@ -231,6 +231,11 @@ export function TodayTab({
     [snapshot],
   );
   const doneCount = actionRows.filter((row) => row.done).length;
+  /**
+   * 本机待确认积分（M-13）：诚实区分「本周积分」与「其中还有多少条在等确认」。
+   * 没有待确认事件时不渲染任何提示，绝不用 0 占位制造噪音。
+   */
+  const unackedCount = snapshot?.unackedScoreEventCount ?? 0;
 
   /**
    * 展开灵感卡前准备草稿：只有草稿为空时才补上已存感悟，
@@ -244,15 +249,21 @@ export function TodayTab({
 
   // 只在「换了一条灵感」时把草稿对齐到它的已存感悟：
   // 打字 / 收藏 / 保存成功后的重取都不会打断当前输入。
-  const inspirationQuote = inspiration?.quote ?? null;
+  //
+  // M-16：锚点用 `bookId + inspirationId` 精确隔离 —— 同一本书里换到另一条灵感
+  // （甚至不同书恰好引用了同一句原文）都必须让草稿干净切换，绝不串味。
+  const inspirationAnchor =
+    inspiration === null
+      ? null
+      : `${inspiration.bookId}\u0000${inspiration.inspirationId}`;
   const draftQuoteRef = useRef<string | null>(null);
   useEffect(() => {
-    if (draftQuoteRef.current === inspirationQuote) {
+    if (draftQuoteRef.current === inspirationAnchor) {
       return;
     }
-    draftQuoteRef.current = inspirationQuote;
+    draftQuoteRef.current = inspirationAnchor;
     setNoteDraft(inspiration?.userNote ?? '');
-  }, [inspiration?.userNote, inspirationQuote]);
+  }, [inspiration?.userNote, inspirationAnchor]);
 
   const handleToggleFavorite = useCallback(() => {
     void controller.toggleFavorite();
@@ -396,6 +407,12 @@ export function TodayTab({
               style={{ marginTop: 10 }}
             />
           </View>
+        ) : null}
+
+        {status === 'ready' && unackedCount > 0 ? (
+          <SansText variant="caption" style={{ marginTop: 2, color: colors.ink3 }}>
+            {`本周还有 ${unackedCount} 条积分在本机等确认，联网后会自动补上`}
+          </SansText>
         ) : null}
 
         {/* a. 每日书见 */}

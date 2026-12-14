@@ -19,10 +19,15 @@ const MAX_IMPORT_BYTES = 25 * 1024 * 1024;
 /** 可选择的文件类别。 */
 export type ImportFileKind = 'epub' | 'txt' | 'pack';
 
-/** 选择结果：取消 / 超限 / 成功。 */
+/** 选择结果：取消 / 超限 / 读取失败 / 成功。 */
 export type PickedImportFile =
   | { readonly kind: 'cancelled' }
   | { readonly kind: 'too_large'; readonly fileName: string; readonly size: number }
+  /**
+   * 系统文件流读取失败（N-05）：文件可能已被外部删除、权限被收回或本身损坏。
+   * UI 据此弹 `getErrorCopy('import.corrupted_file')` 的温和提示。
+   */
+  | { readonly kind: 'read_failed'; readonly fileName: string }
   | {
       readonly kind: 'picked';
       readonly fileName: string;
@@ -69,13 +74,20 @@ export async function pickImportFile(kind: ImportFileKind): Promise<PickedImport
   } catch {
     return { kind: 'cancelled' };
   }
-  const size = typeof asset.size === 'number' ? asset.size : file.size;
-  if (typeof size === 'number' && size > MAX_IMPORT_BYTES) {
-    return { kind: 'too_large', fileName, size };
+  // N-05：`file.size` 与 `await file.bytes()` 都可能因系统文件流异常（文件被外部删除、
+  // 权限被收回、损坏的 EPUB 容器）而抛错。这里一律收敛为 `read_failed`，
+  // 让 UI 弹出温和的「文件读不出来」提示，而不是留下未捕获的 Promise 拒绝。
+  try {
+    const size = typeof asset.size === 'number' ? asset.size : file.size;
+    if (typeof size === 'number' && size > MAX_IMPORT_BYTES) {
+      return { kind: 'too_large', fileName, size };
+    }
+    const bytes = await file.bytes();
+    if (bytes.byteLength > MAX_IMPORT_BYTES) {
+      return { kind: 'too_large', fileName, size: bytes.byteLength };
+    }
+    return { kind: 'picked', fileName, uri: asset.uri, bytes };
+  } catch {
+    return { kind: 'read_failed', fileName };
   }
-  const bytes = await file.bytes();
-  if (bytes.byteLength > MAX_IMPORT_BYTES) {
-    return { kind: 'too_large', fileName, size: bytes.byteLength };
-  }
-  return { kind: 'picked', fileName, uri: asset.uri, bytes };
 }

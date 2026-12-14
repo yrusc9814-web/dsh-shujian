@@ -165,6 +165,28 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/**
+ * 模块级串行队列（M-17）。
+ *
+ * 为什么必须串行：快速连点开关 / 改完时间立刻退出再进设置页时，两次调度会
+ * 并发跑「取消旧通知 → 排新通知 → 落盘」，交错执行就会留下无法管理的孤儿
+ * 系统通知（旧 id 已从库里覆盖掉，但系统里仍然挂着）。所有 `enable*` /
+ * `disable*` 都走这一条链，前一笔落盘完成后下一笔才开始。
+ *
+ * 队列本身吞掉异常：某一笔失败也绝不能卡死后续操作（对外函数本就不抛）。
+ */
+let reminderOpQueue: Promise<unknown> = Promise.resolve();
+
+/** 把一次提醒操作串进行列，返回它自己的结果（异常同样向上保留给本笔调用）。 */
+export function enqueueReminderOp<T>(fn: () => Promise<T>): Promise<T> {
+  const next = reminderOpQueue.then(fn, fn);
+  reminderOpQueue = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
+}
+
 /** 授权判定：先查现状，非 granted 才请求；查询 / 请求异常都按「未授权」收敛。 */
 async function resolvePermission(port: NotificationSchedulerPort): Promise<ReminderPermissionStatus> {
   let status: ReminderPermissionStatus;
@@ -187,15 +209,29 @@ async function resolvePermission(port: NotificationSchedulerPort): Promise<Remin
  * 开启（或改时间重排）每日提醒。
  *
  * 顺序：建渠道 → 判权限 → 取消旧通知 → 排新通知 → 落盘。
- * 权限未授予时**绝不调度**，只持久化关闭态并返回 `permission_denied`；
+ * 权限未授予时**绝不调度**；而且若库里还留着旧的 `scheduledNotificationId`
+ * （用户在系统设置里收回了通知权限），必须先尽力取消那条孤儿通知，再持久化
+ * 关闭态 —— 否则用户会收到一条自己以为已经关掉的提醒。
  * 调度抛错时持久化关闭态并返回 `failed`。任何分支都不抛异常。
+ *
+ * M-17：整笔操作串进模块级队列，快速开关 / 重进设置页绝不会并发调度。
  */
 export async function enableDailyReminder(
   deps: ReminderServiceDeps,
   input: { readonly hour: number; readonly minute: number },
 ): Promise<EnableDailyReminderResult> {
+  return enqueueReminderOp(() => runEnableDailyReminder(deps, input));
+}
+
+async function runEnableDailyReminder(
+  deps: ReminderServiceDeps,
+  input: { readonly hour: number; readonly minute: number },
+): Promise<EnableDailyReminderResult> {
   const nowMs = deps.nowMs ?? Date.now();
   const { hour, minute } = normalizeClock(input.hour, input.minute);
+
+  // 先读既有配置：权限被收回时要用它去清掉旧通知。
+  const previous = await readDailyReminderConfig(deps.driver);
 
   // 渠道创建失败不阻断授权判定：权限状态始终以系统查询 / 请求为准。
   try {
@@ -206,6 +242,14 @@ export async function enableDailyReminder(
 
   const status = await resolvePermission(deps.port);
   if (status !== 'granted') {
+    // 权限被收回 / 从未授予：先取消旧通知（吞掉失效 id 异常），再落盘关闭态。
+    if (previous.scheduledNotificationId !== null) {
+      try {
+        await deps.port.cancelScheduledReminder(previous.scheduledNotificationId);
+      } catch {
+        // 已失效 / 已被系统清理：清不掉也不影响写入关闭态。
+      }
+    }
     const config: DailyReminderConfig = {
       enabled: false,
       hour,
@@ -220,7 +264,6 @@ export async function enableDailyReminder(
     return { kind: 'permission_denied', config };
   }
 
-  const previous = await readDailyReminderConfig(deps.driver);
   if (previous.scheduledNotificationId !== null) {
     try {
       await deps.port.cancelScheduledReminder(previous.scheduledNotificationId);
@@ -271,8 +314,16 @@ export async function enableDailyReminder(
   return { kind: 'scheduled', config };
 }
 
-/** 关闭每日提醒：取消已排定通知（吞掉失效 id 异常），持久化关闭态。 */
+/**
+ * 关闭每日提醒：取消已排定通知（吞掉失效 id 异常），持久化关闭态。
+ *
+ * M-17：与开启共用同一条串行队列，快速「关→开→关」绝不会交错留下孤儿通知。
+ */
 export async function disableDailyReminder(deps: ReminderServiceDeps): Promise<DailyReminderConfig> {
+  return enqueueReminderOp(() => runDisableDailyReminder(deps));
+}
+
+async function runDisableDailyReminder(deps: ReminderServiceDeps): Promise<DailyReminderConfig> {
   const nowMs = deps.nowMs ?? Date.now();
   const current = await readDailyReminderConfig(deps.driver);
   if (current.scheduledNotificationId !== null) {

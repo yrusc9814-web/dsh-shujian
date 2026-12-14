@@ -889,8 +889,198 @@ describe('VAN-247 / 主线推荐与本机同步状态', () => {
     }
   });
 
-  it('readLocalSyncStatus 反映 outbox / ack / 设备 id', async () => {
+  it('M-16：灵感视图带 inspirationId，且同书不同灵感可精确区分', async () => {
     const driver = await openDemoDriver();
+    try {
+      const snapshot = await readTodaySnapshot(driver, { asOfLocalDate: AS_OF, rotationIndex: 0 });
+      expect(snapshot.inspiration).not.toBeNull();
+      expect(typeof snapshot.inspiration?.inspirationId).toBe('string');
+      expect((snapshot.inspiration?.inspirationId ?? '').length).toBeGreaterThan(0);
+      // 逐条轮换一圈：每条灵感的 id 都非空，且同书不同灵感 id 不相同。
+      const total = snapshot.inspiration?.totalCount ?? 0;
+      expect(total).toBeGreaterThan(0);
+      const seen = new Map<string, string>();
+      for (let rotation = 0; rotation < total; rotation += 1) {
+        const view = await readTodaySnapshot(driver, {
+          asOfLocalDate: AS_OF,
+          rotationIndex: rotation,
+        });
+        const inspiration = view.inspiration;
+        expect(inspiration?.inspirationId.length ?? 0).toBeGreaterThan(0);
+        if (inspiration !== null && inspiration !== undefined) {
+          const key = `${inspiration.bookId}\u0000${inspiration.inspirationId}`;
+          expect(seen.has(key)).toBe(false);
+          seen.set(key, inspiration.quote);
+        }
+      }
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('M-13：unackedScoreEventCount 诚实反映本周待确认条数（ack 后归零）', async () => {
+    const driver = await openDemoDriver();
+    try {
+      await writeBookActionCheckin(driver, '待确认的那一笔', {
+        localDate: AS_OF,
+        nowMs: AS_OF_NOON_MS,
+      });
+      const pending = await readTodaySnapshot(driver, {
+        asOfLocalDate: AS_OF,
+        nowMs: AS_OF_NOON_MS + 1_000,
+      });
+      expect(pending.weeklyPoints).toBe(5);
+      expect(pending.unackedScoreEventCount).toBe(1);
+
+      const row = await driver.getFirst<{ readonly client_event_id: string }>(
+        'SELECT client_event_id FROM sync_outbox LIMIT 1',
+      );
+      await ackSyncOutboxEvents(driver, [
+        {
+          clientEventId: row?.client_event_id ?? '',
+          ackedSeq: 3,
+          scoringDate: AS_OF,
+          receivedAtMs: AS_OF_NOON_MS + 2_000,
+        },
+      ]);
+      const acked = await readTodaySnapshot(driver, {
+        asOfLocalDate: AS_OF,
+        nowMs: AS_OF_NOON_MS + 3_000,
+      });
+      // 分数不变（账本仍在），待确认数归零 —— 两个数字严格互补。
+      expect(acked.weeklyPoints).toBe(5);
+      expect(acked.unackedScoreEventCount).toBe(0);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('M-13：显式 nowMs 时按上海自然周统计（跨零点不会算错周）', async () => {
+    const driver = await openDemoDriver();
+    try {
+      // 上海 2026-12-20（周日）23:30 打卡：仍属 12-14 那一周。
+      const sundayLateMs = Date.parse('2026-12-20T23:30:00+08:00');
+      await writeBookActionCheckin(driver, '周日夜里', {
+        localDate: '2026-12-20',
+        nowMs: sundayLateMs,
+      });
+      // 上海 2026-12-21（周一）00:10：新的一周，上一周的分不计入。
+      const mondayEarlyMs = Date.parse('2026-12-21T00:10:00+08:00');
+      const nextWeek = await readTodaySnapshot(driver, {
+        asOfLocalDate: '2026-12-21',
+        nowMs: mondayEarlyMs,
+      });
+      expect(nextWeek.weeklyPoints).toBe(5 - 5 + 0);
+      // 同一批事件在周日视角里仍有 5 分（说明确实按上海周切分，而不是简单清零）。
+      const sameWeek = await readTodaySnapshot(driver, {
+        asOfLocalDate: '2026-12-20',
+        nowMs: sundayLateMs + 60_000,
+      });
+      expect(sameWeek.weeklyPoints).toBe(5);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('M-19：无正文纯题包不会被选为今日主线（全库只有纯题包时推荐为 null）', async () => {
+    const driver = await openNodeSqliteTestDriver(':memory:');
+    await runLocalMigrations(driver);
+    try {
+      // 只插一本没有章节的纯题包。
+      await driver.run(
+        `INSERT INTO books (
+           id, pack_id, pack_version, source_type, kind, title, author, subtitle, summary,
+           cover_hue, cover_motif, chapter_count, question_count, card_count,
+           archived, imported_at_ms, updated_at_ms
+         ) VALUES ('pack-only', 'pack-only', 1, 'book_pack', 'literary', '只有题包', '作者', NULL, NULL,
+           'leaf', 'stacked_bars', 0, 3, 0, 0, 100, 100)`,
+      );
+      const snapshot = await readTodaySnapshot(driver, { asOfLocalDate: AS_OF });
+      expect(snapshot.recommendation).toBeNull();
+      // 无正文章节的书也不该被当成「在读」。
+      expect(snapshot.readingBookCount).toBe(0);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('M-19：多本在读书按 reading_progress.updated_at_ms DESC 优先推荐最近读的一本', async () => {
+    const driver = await openDemoDriver();
+    try {
+      const books = await driver.getAll<{ readonly id: string; readonly title: string }>(
+        'SELECT id, title FROM books WHERE archived = 0 ORDER BY updated_at_ms DESC, imported_at_ms DESC',
+      );
+      expect(books.length).toBeGreaterThanOrEqual(2);
+      const older = books[0];
+      const newer = books[1];
+      if (older === undefined || newer === undefined) {
+        throw new Error('演示书不足两本');
+      }
+      // 两本都在读（进度 0 < p < 1），但 newer 的 updated_at_ms 更大。
+      const insertProgress = async (bookId: string, updatedAtMs: number): Promise<void> => {
+        await driver.run(
+          `INSERT INTO reading_progress (
+             book_id, reset_epoch, furthest_reset_epoch, furthest_chapter_index,
+             furthest_paragraph_index, resume_reset_epoch, resume_chapter_index,
+             resume_paragraph_index, local_scroll_offset, updated_at_ms
+           ) VALUES (?, 0, 0, 0, 1, 0, 0, 1, 0, ?)
+           ON CONFLICT(book_id) DO UPDATE SET
+             furthest_paragraph_index = excluded.furthest_paragraph_index,
+             resume_paragraph_index = excluded.resume_paragraph_index,
+             updated_at_ms = excluded.updated_at_ms`,
+          [bookId, updatedAtMs],
+        );
+      };
+      await insertProgress(older.id, 1_000);
+      await insertProgress(newer.id, 9_000);
+      const snapshot = await readTodaySnapshot(driver, { asOfLocalDate: AS_OF });
+      expect(snapshot.recommendation?.kind).toBe('continue_reading');
+      expect(snapshot.recommendation?.bookId).toBe(newer.id);
+      expect(snapshot.readingBookCount).toBe(2);
+
+      // 把 older 的更新时间推到最后：推荐顺位立即换回 older。
+      await insertProgress(older.id, 20_000);
+      const flipped = await readTodaySnapshot(driver, { asOfLocalDate: AS_OF });
+      expect(flipped.recommendation?.bookId).toBe(older.id);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('M-19：resume 章号未命中（旧章归档 / 稀疏章号）时回退到该书第一章活跃章节', async () => {
+    const driver = await openDemoDriver();
+    try {
+      const book = await driver.getFirst<{ readonly id: string }>(
+        'SELECT id FROM books WHERE archived = 0 AND chapter_count > 0 ORDER BY imported_at_ms DESC LIMIT 1',
+      );
+      const bookId = book?.id ?? '';
+      expect(bookId.length).toBeGreaterThan(0);
+      const firstChapter = await driver.getFirst<{ readonly chapter_index: number }>(
+        'SELECT chapter_index FROM chapters WHERE book_id = ? AND archived = 0 ORDER BY chapter_index ASC LIMIT 1',
+        [bookId],
+      );
+      // 进度指向一个不存在的章号（例如 999，旧章已归档）。
+      await driver.run(
+        `INSERT INTO reading_progress (
+           book_id, reset_epoch, furthest_reset_epoch, furthest_chapter_index,
+           furthest_paragraph_index, resume_reset_epoch, resume_chapter_index,
+           resume_paragraph_index, local_scroll_offset, updated_at_ms
+         ) VALUES (?, 0, 0, 0, 1, 0, 999, 1, 0, 9000)
+         ON CONFLICT(book_id) DO UPDATE SET
+           resume_chapter_index = excluded.resume_chapter_index,
+           updated_at_ms = excluded.updated_at_ms`,
+        [bookId],
+      );
+      const snapshot = await readTodaySnapshot(driver, { asOfLocalDate: AS_OF });
+      expect(snapshot.recommendation?.bookId).toBe(bookId);
+      expect(snapshot.recommendation?.chapterIndex).toBe(firstChapter?.chapter_index ?? 0);
+      expect((snapshot.recommendation?.chapterLabel ?? '').length).toBeGreaterThan(0);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('readLocalSyncStatus 反映 outbox / ack / 设备 id', async () => {    const driver = await openDemoDriver();
     try {
       await driver.run(
         `INSERT INTO app_meta (key, value, updated_at_ms) VALUES ('client_install_id', ?, ?)

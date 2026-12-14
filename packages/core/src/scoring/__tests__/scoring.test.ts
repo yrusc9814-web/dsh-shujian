@@ -641,6 +641,29 @@ describe('日常积分：周汇总', () => {
     expect(summary.days).toEqual([]);
     expect(summary.awards).toEqual([]);
   });
+
+  it('M-13：unackedCount 只统计本周有效且未确认的事件（未提供集合时为 0）', () => {
+    // 未提供集合：默认 0（向后兼容既有调用方）。
+    expect(computeWeeklyScoreSummary(weeklyEvents, '2026-03-09').unackedCount).toBe(0);
+
+    // 本周有效事件是 w2 / w3 / w4；上周冻结的 w1 与下周的 w5 不计入。
+    const unackedAll = computeWeeklyScoreSummary(weeklyEvents, '2026-03-09', {
+      unackedEventIds: new Set(['w1', 'w2', 'w3', 'w4', 'w5']),
+    });
+    expect(unackedAll.totalPoints).toBe(12);
+    expect(unackedAll.unackedCount).toBe(3);
+
+    const unackedOne = computeWeeklyScoreSummary(weeklyEvents, '2026-03-09', {
+      unackedEventIds: new Set(['w3']),
+    });
+    expect(unackedOne.unackedCount).toBe(1);
+
+    // 集合里全是本周之外的事件：待确认数为 0。
+    const noneInWeek = computeWeeklyScoreSummary(weeklyEvents, '2026-03-09', {
+      unackedEventIds: new Set(['w1', 'w5', 'nope']),
+    });
+    expect(noneInWeek.unackedCount).toBe(0);
+  });
 });
 
 describe('日常积分：非法入参', () => {

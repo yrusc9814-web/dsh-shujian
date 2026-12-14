@@ -10,9 +10,9 @@
  *    强杀重启后题序、游标、已答记录、未提交草稿 100% 原样恢复。
  * 3. 客观 / 判断题本地即时判分：单笔 `executeAtomicSyncWrite` 内完成
  *    「入队 quiz_attempt → 插入 quiz_attempts → 更新会话快照」三件事。
- * 4. 主观简答题双轨判分（`VAN-245`）：AI 判分（分数 0..10，>= 7 记正确）
- *    与自评（已掌握 / 需复习）共用同一落库路径；作答原文、AI 分数与点评、
- *    自评结果全部写进 `quiz_attempts` 与会话快照。
+ * 4. 主观简答题双轨判分（`VAN-245`）：AI 判分（分数 0..10，判对口径复用核心
+ *    `isAnswerCorrect`）与自评（已掌握 / 需复习）共用同一落库路径；作答原文、
+ *    AI 分数与点评、自评结果全部写进 `quiz_attempts` 与会话快照。
  * 5. 主观题草稿（`savePracticeDraft`）：只写快照、零同步事件。
  * 6. 确定性错题复习队列（`listReviewQueue`）+ 暂停 / 恢复（`setReviewControl`）：
  *    排序只依赖本地重放状态与 `localDate`，暂停 / 恢复一律追加事件，绝不改历史行。
@@ -29,6 +29,7 @@
  */
 import {
   getDueReviewItems,
+  isAnswerCorrect,
   mergeCardProgress,
   replayReviewItems,
   reviewIntervalForStage,
@@ -135,6 +136,8 @@ interface QuestionRow {
   readonly book_kind: string;
   readonly book_updated_at_ms: number;
   readonly alignment_status: string;
+  /** 题包内容哈希（M-10 会话内容签名用；旧库 / 兜底行为空串）。 */
+  readonly content_hash?: string;
 }
 
 interface AttemptReplayRow {
@@ -795,7 +798,7 @@ async function readPracticePool(
             q.evidence_quote, q.chapter_index, q.evidence_chapter_index,
             q.evidence_paragraph_index, q.aligned_chapter_index, q.aligned_paragraph_index,
             q.stale, b.kind AS book_kind, b.updated_at_ms AS book_updated_at_ms,
-            q.alignment_status
+            q.alignment_status, q.content_hash
        FROM questions q
        JOIN books b ON b.id = q.book_id AND b.archived = 0
       WHERE q.archived = 0
@@ -1237,6 +1240,31 @@ function parseSessionSnapshot(raw: string | null): PracticeSessionSnapshot | nul
       }
     }
   }
+  // M-09：快照版本号向后兼容 —— 缺失 / 非法（负数 / 非整数）按 undefined 处理，
+  // 合法非负整数原样保留。合并时 `?? 0` 视作最旧版本。
+  const rawRevision = parsed.revision;
+  const revision =
+    typeof rawRevision === 'number' && Number.isInteger(rawRevision) && rawRevision >= 0
+      ? rawRevision
+      : undefined;
+  // M-10：题目内容签名同样向后兼容 —— 缺失 / 形状非法时整体丢弃（旧快照不做签名校验），
+  // 键必须属于本会话题序、值必须是非空字符串，否则视为脏快照丢弃该表。
+  let itemSignatures: Record<string, string> | undefined;
+  const rawSignatures = parsed.itemSignatures;
+  if (isRecord(rawSignatures)) {
+    const parsedSignatures: Record<string, string> = {};
+    let signaturesValid = true;
+    for (const [key, value] of Object.entries(rawSignatures)) {
+      if (!seen.has(key) || typeof value !== 'string' || value.trim().length === 0) {
+        signaturesValid = false;
+        break;
+      }
+      parsedSignatures[key] = value;
+    }
+    if (signaturesValid) {
+      itemSignatures = parsedSignatures;
+    }
+  }
   return {
     sessionId,
     scopeBookId: scopeBookId as string | null,
@@ -1246,6 +1274,8 @@ function parseSessionSnapshot(raw: string | null): PracticeSessionSnapshot | nul
     answers: parsedAnswers,
     sources: parsedSources,
     draftTexts: parsedDrafts,
+    ...(revision === undefined ? {} : { revision }),
+    ...(itemSignatures === undefined ? {} : { itemSignatures }),
     updatedAtMs,
   };
 }
@@ -1270,6 +1300,16 @@ async function writePracticeSessionSnapshot(
     JSON.stringify(snapshot),
     nowMs,
   );
+}
+
+/**
+ * 题目内容签名：`` `${type}:${content_hash}` ``（M-10）。
+ *
+ * `content_hash` 缺失（旧库 / 兜底路径）时用空串占位：只要组卷与提交两侧都走同一
+ * 函数，签名就保持稳定，不会误判成「题包被改写」。
+ */
+function questionContentSignature(row: QuestionRow): string {
+  return `${row.type}:${row.content_hash ?? ''}`;
 }
 
 /** 把单条题目行映射成 UI 可直接渲染的题目视图。 */
@@ -1353,7 +1393,7 @@ async function readSessionQuestions(
               q.evidence_quote, q.chapter_index, q.evidence_chapter_index,
               q.evidence_paragraph_index, q.aligned_chapter_index, q.aligned_paragraph_index,
               q.stale, b.kind AS book_kind, b.updated_at_ms AS book_updated_at_ms,
-              q.alignment_status
+              q.alignment_status, q.content_hash
          FROM questions q
          JOIN books b ON b.id = q.book_id AND b.archived = 0
         WHERE q.book_id = ? AND q.id = ? AND q.archived = 0
@@ -1381,6 +1421,12 @@ function buildSessionQuestions(
     if (row === undefined) {
       return null;
     }
+    // M-10：题包在会话中途被热升级改写（题型 / 内容哈希变化）时，旧会话必须安全
+    // 失效 —— 返回 null 让调用方重抽新卷，绝不拿旧选项 / 旧题型硬判新题。
+    const expectedSignature = snapshot.itemSignatures?.[answerKey];
+    if (expectedSignature !== undefined && expectedSignature !== questionContentSignature(row)) {
+      return null;
+    }
     const source = snapshot.sources[answerKey] ?? 'new';
     const item = toPracticeQuestionItem(row, source, chapterWindows);
     if (item === null) {
@@ -1405,6 +1451,37 @@ export interface LoadOrStartPracticeOptions {
   readonly dueOnly?: boolean;
   readonly limit?: number;
   readonly nowMs?: number;
+}
+
+/**
+ * 严格「被动恢复」既有未完成会话（M-08）。
+ *
+ * 与 `loadOrStartPracticeSession` 的关键区别：**绝不新建快照、绝不覆盖既有快照**。
+ * 训练页从底栏被动挂载时若调用组卷入口，会把「单书未完成会话」覆盖成
+ * 「全部藏书新卷」；因此这条路径只读 `app_meta.practice_active_session`：
+ *
+ * - 无快照 / 快照已完成 → `null`；
+ * - 题目已失效或被题包改写（M-10 内容签名不一致）→ `null`；
+ * - 有效且未完成 → 原样恢复，并保留快照自身的 `scopeBookId`
+ *   （无视调用方当前默认作用域）。
+ */
+export async function restorePracticeSession(
+  driver: SqliteDriver,
+): Promise<PracticeSession | null> {
+  const existing = await loadPracticeSessionSnapshot(driver);
+  if (existing === null || existing.completed) {
+    return null;
+  }
+  const rows = await readSessionQuestions(driver, existing.items);
+  if (rows.size !== existing.items.length) {
+    return null;
+  }
+  const chapterWindows = await readChapterWindows(driver);
+  const questions = buildSessionQuestions(existing, rows, chapterWindows);
+  if (questions === null) {
+    return null;
+  }
+  return { snapshot: existing, questions, resumed: true };
 }
 
 /**
@@ -1466,8 +1543,12 @@ export async function loadOrStartPracticeSession(
   }
   const items = composed.picked.map((entry) => entry.item.key);
   const sources: Record<string, PracticeQuestionSource> = {};
+  const itemSignatures: Record<string, string> = {};
   for (const entry of composed.picked) {
-    sources[practiceAnswerKey(entry.item.key.bookId, entry.item.key.questionId)] = entry.source;
+    const answerKey = practiceAnswerKey(entry.item.key.bookId, entry.item.key.questionId);
+    sources[answerKey] = entry.source;
+    // M-10：把组卷那一刻的题型 + 内容哈希钉进快照，后续任何改写都能被识别。
+    itemSignatures[answerKey] = questionContentSignature(entry.item.row);
   }
   const snapshot: PracticeSessionSnapshot = {
     sessionId: generateUuidV4(),
@@ -1477,6 +1558,8 @@ export async function loadOrStartPracticeSession(
     completed: false,
     answers: {},
     sources,
+    revision: 1,
+    itemSignatures,
     updatedAtMs: nowMs,
   };
   await writePracticeSessionSnapshot(driver, snapshot, nowMs);
@@ -1533,6 +1616,8 @@ export async function advancePracticeSessionCursor(
       ...snapshot,
       currentIndex: nextIndex,
       completed,
+      // M-09：每次快照更新都推进单调版本号，异步回包据此拒绝陈旧覆盖。
+      revision: (snapshot.revision ?? 0) + 1,
       updatedAtMs: nowMs,
     };
     await writePracticeSessionSnapshot(tx, next, nowMs);
@@ -1649,6 +1734,12 @@ export async function submitObjectiveAttempt(
       if (row === undefined) {
         throw new Error('submitObjectiveAttempt：题目已失效，无法提交');
       }
+      // M-10：题包在会话中途被热升级改写（题型 / 内容哈希变化）时拒绝判分，
+      // 由 `usePractice` 捕获后温和提示并刷新当前会话。
+      const expectedSignature = snapshot.itemSignatures?.[answerKey];
+      if (expectedSignature !== undefined && expectedSignature !== questionContentSignature(row)) {
+        throw new Error('submitObjectiveAttempt：这道题在练习途中更新了，请重新开始这一组');
+      }
       const chapterWindows = await readChapterWindows(tx);
       const source = snapshot.sources[answerKey] ?? 'new';
       const question = toPracticeQuestionItem(row, source, chapterWindows);
@@ -1713,6 +1804,7 @@ export async function submitObjectiveAttempt(
       const next: PracticeSessionSnapshot = {
         ...snapshot,
         answers: { ...snapshot.answers, [answerKey]: answer },
+        revision: (snapshot.revision ?? 0) + 1,
         updatedAtMs: nowMs,
       };
       await writePracticeSessionSnapshot(tx, next, nowMs);
@@ -1786,6 +1878,7 @@ export async function savePracticeDraft(
       ...snapshot,
       // 显式覆盖为最新草稿表（可为空对象）：否则 `...snapshot` 里的旧草稿会残留。
       draftTexts: drafts,
+      revision: (snapshot.revision ?? 0) + 1,
       updatedAtMs: nowMs,
     };
     await writePracticeSessionSnapshot(tx, next, nowMs);
@@ -1888,14 +1981,29 @@ export async function submitSubjectiveAttempt(
     aiScore = grade.aiScore;
     const formatted = formatSubjectiveFeedback(grade.feedback, grade.strengths, grade.gaps);
     aiFeedback = formatted.length > 0 ? formatted : null;
-    // AI 判分口径：>= 7 记正确；selfRatedMastered 固定 false（未自评）。
-    isCorrect = grade.aiScore >= 7;
+    // 判对口径一律复用 `@glint/core` 的 `isAnswerCorrect`（与 SRS / 积分同一真源），
+    // 绝不在多处硬编码 `>= 7`。
+    isCorrect = isAnswerCorrect({
+      questionId: input.questionId,
+      questionType: 'subjective',
+      status: 'graded',
+      isCorrect: false,
+      aiScore,
+      selfRatedMastered: false,
+    });
     selfRatedMastered = false;
   } else {
     if (typeof grade.selfRatedMastered !== 'boolean') {
       throw new Error('submitSubjectiveAttempt：自评必须给出 selfRatedMastered 布尔值');
     }
-    isCorrect = grade.selfRatedMastered;
+    isCorrect = isAnswerCorrect({
+      questionId: input.questionId,
+      questionType: 'subjective',
+      status: 'graded',
+      isCorrect: false,
+      aiScore: null,
+      selfRatedMastered: grade.selfRatedMastered,
+    });
     selfRatedMastered = grade.selfRatedMastered;
   }
 
@@ -1922,6 +2030,11 @@ export async function submitSubjectiveAttempt(
       const row = rows.get(answerKey);
       if (row === undefined) {
         throw new Error('submitSubjectiveAttempt：题目已失效，无法提交');
+      }
+      // M-10：题包中途热升级改写了这道题（题型 / 内容哈希变化）时拒绝判分。
+      const expectedSignature = snapshot.itemSignatures?.[answerKey];
+      if (expectedSignature !== undefined && expectedSignature !== questionContentSignature(row)) {
+        throw new Error('submitSubjectiveAttempt：这道题在练习途中更新了，请重新开始这一组');
       }
       if (row.type !== 'subjective') {
         throw new Error(`submitSubjectiveAttempt：只接受主观题，收到题型 ${row.type}`);
@@ -1992,6 +2105,7 @@ export async function submitSubjectiveAttempt(
         answers: { ...snapshot.answers, [answerKey]: answer },
         // 显式覆盖（而非条件展开）：否则空草稿时旧 `draftTexts` 会残留。
         draftTexts: drafts,
+        revision: (snapshot.revision ?? 0) + 1,
         updatedAtMs: nowMs,
       };
       await writePracticeSessionSnapshot(tx, next, nowMs);

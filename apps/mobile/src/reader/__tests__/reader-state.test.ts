@@ -1,5 +1,11 @@
 /**
- * VAN-241：阅读器落点与进度语义单测（纯函数）。
+ * VAN-241 / M3.5-B：阅读器落点与进度语义单测（纯函数）。
+ *
+ * 覆盖：
+ * - 字号 / 章节 / 段落钳制；
+ * - `resolveChapterSlotIndex`：真实章号 → 数组槽位（含稀疏章号 `[0, 2, 5]`）；
+ * - `resolveReaderEntry`：继续 / 目录 / 原书依据三种落点，同时返回槽位与真实章号；
+ * - `resolvePersistParagraphIndex`：末章判定按数组槽位。
  */
 import { describe, expect, it } from 'vitest';
 
@@ -11,17 +17,25 @@ import {
   clampChapterIndex,
   clampParagraphIndex,
   clampReaderFontSize,
+  resolveChapterSlotIndex,
   resolvePersistParagraphIndex,
   resolveReaderEntry,
   resolveReaderMode,
   stepReaderFontSize,
 } from '../reader-state';
 
-/** 三章书：段数分别为 5 / 2 / 7。 */
+/** 三章书：章号连续，段数分别为 5 / 2 / 7。 */
 const CHAPTERS = [
   { chapterIndex: 0, paragraphCount: 5 },
   { chapterIndex: 1, paragraphCount: 2 },
   { chapterIndex: 2, paragraphCount: 7 },
+] as const;
+
+/** 稀疏章号书：真实章号为 0 / 2 / 5，段数分别为 5 / 2 / 7。 */
+const SPARSE_CHAPTERS = [
+  { chapterIndex: 0, paragraphCount: 5 },
+  { chapterIndex: 2, paragraphCount: 2 },
+  { chapterIndex: 5, paragraphCount: 7 },
 ] as const;
 
 /** 构造一份进度快照。 */
@@ -61,7 +75,8 @@ describe('字号口径（14~28、步进 1、默认 17）', () => {
   });
 });
 
-describe('clampChapterIndex / clampParagraphIndex', () => {  it('章节索引钳到 0..count-1，空书归 0', () => {
+describe('clampChapterIndex / clampParagraphIndex', () => {
+  it('章节索引钳到 0..count-1，空书归 0', () => {
     expect(clampChapterIndex(-3, 3)).toBe(0);
     expect(clampChapterIndex(99, 3)).toBe(2);
     expect(clampChapterIndex(1.7, 3)).toBe(1);
@@ -77,6 +92,36 @@ describe('clampChapterIndex / clampParagraphIndex', () => {  it('章节索引钳
   });
 });
 
+describe('resolveChapterSlotIndex：真实章号 → 数组槽位（M-06）', () => {
+  it('空书 / 非有限章号一律回槽位 0', () => {
+    expect(resolveChapterSlotIndex([], 3)).toBe(0);
+    expect(resolveChapterSlotIndex(CHAPTERS, Number.NaN)).toBe(0);
+    expect(resolveChapterSlotIndex(CHAPTERS, Number.POSITIVE_INFINITY)).toBe(0);
+  });
+
+  it('精确命中优先（连续章号与稀疏章号都成立）', () => {
+    expect(resolveChapterSlotIndex(CHAPTERS, 0)).toBe(0);
+    expect(resolveChapterSlotIndex(CHAPTERS, 1)).toBe(1);
+    expect(resolveChapterSlotIndex(CHAPTERS, 2)).toBe(2);
+    expect(resolveChapterSlotIndex(SPARSE_CHAPTERS, 0)).toBe(0);
+    expect(resolveChapterSlotIndex(SPARSE_CHAPTERS, 2)).toBe(1);
+    expect(resolveChapterSlotIndex(SPARSE_CHAPTERS, 5)).toBe(2);
+  });
+
+  it('未命中时取「最接近且合法」的槽位', () => {
+    // 小于首章 → 0；大于末章 → 末槽。
+    expect(resolveChapterSlotIndex(SPARSE_CHAPTERS, -7)).toBe(0);
+    expect(resolveChapterSlotIndex(SPARSE_CHAPTERS, 99)).toBe(2);
+    // 落在 0 与 2 之间 → 槽位 0（最后一个 <= target）。
+    expect(resolveChapterSlotIndex(SPARSE_CHAPTERS, 1)).toBe(0);
+    // 落在 2 与 5 之间（已归档的 3 / 4 章）→ 槽位 1。
+    expect(resolveChapterSlotIndex(SPARSE_CHAPTERS, 3)).toBe(1);
+    expect(resolveChapterSlotIndex(SPARSE_CHAPTERS, 4)).toBe(1);
+    // 小数章号先取整再匹配。
+    expect(resolveChapterSlotIndex(SPARSE_CHAPTERS, 4.9)).toBe(1);
+  });
+});
+
 describe('resolveReaderEntry：继续阅读', () => {
   it('落到 resume 并恢复本机像素偏移', () => {
     const target = resolveReaderEntry(
@@ -88,6 +133,7 @@ describe('resolveReaderEntry：继续阅读', () => {
       CHAPTERS,
     );
     expect(target).toEqual({
+      slotIndex: 1,
       chapterIndex: 1,
       paragraphIndex: 1,
       restoreScrollOffset: 486.5,
@@ -103,8 +149,10 @@ describe('resolveReaderEntry：继续阅读', () => {
       }),
       CHAPTERS,
     );
+    expect(target.slotIndex).toBe(1);
     expect(target.chapterIndex).toBe(1);
     expect(target.paragraphIndex).toBe(1);
+    expect(target.restoreScrollOffset).toBe(120);
   });
 
   it('resume 章节越界时钳到最后一章且不恢复跨章偏移', () => {
@@ -116,13 +164,48 @@ describe('resolveReaderEntry：继续阅读', () => {
       }),
       CHAPTERS,
     );
+    expect(target.slotIndex).toBe(2);
     expect(target.chapterIndex).toBe(2);
     expect(target.paragraphIndex).toBe(3);
     expect(target.restoreScrollOffset).toBe(0);
   });
 
+  it('稀疏章号：resume 指向真实章号 2 时落到槽位 1，且章号不被当成下标', () => {
+    const target = resolveReaderEntry(
+      { kind: 'continue' },
+      progress({
+        resume: { resetEpoch: 0, chapterIndex: 2, paragraphIndex: 1 },
+        localScrollOffset: 210,
+      }),
+      SPARSE_CHAPTERS,
+    );
+    expect(target).toEqual({
+      slotIndex: 1,
+      chapterIndex: 2,
+      paragraphIndex: 1,
+      restoreScrollOffset: 210,
+    });
+  });
+
+  it('稀疏章号：resume 指向已归档章号 3 时回退到槽位 1，且不恢复像素偏移', () => {
+    const target = resolveReaderEntry(
+      { kind: 'continue' },
+      progress({
+        resume: { resetEpoch: 0, chapterIndex: 3, paragraphIndex: 1 },
+        localScrollOffset: 320,
+      }),
+      SPARSE_CHAPTERS,
+    );
+    expect(target.slotIndex).toBe(1);
+    // 真实章号来自 chapters[slot].chapterIndex，而不是 resume 的旧章号。
+    expect(target.chapterIndex).toBe(2);
+    expect(target.paragraphIndex).toBe(1);
+    expect(target.restoreScrollOffset).toBe(0);
+  });
+
   it('空书返回全 0', () => {
     expect(resolveReaderEntry({ kind: 'continue' }, progress(), [])).toEqual({
+      slotIndex: 0,
       chapterIndex: 0,
       paragraphIndex: 0,
       restoreScrollOffset: 0,
@@ -135,19 +218,36 @@ describe('resolveReaderEntry：目录点击指定章', () => {
     expect(
       resolveReaderEntry(
         { kind: 'chapter', chapterIndex: 2 },
-        progress({ resume: { resetEpoch: 0, chapterIndex: 1, paragraphIndex: 1 }, localScrollOffset: 700 }),
+        progress({
+          resume: { resetEpoch: 0, chapterIndex: 1, paragraphIndex: 1 },
+          localScrollOffset: 700,
+        }),
         CHAPTERS,
       ),
-    ).toEqual({ chapterIndex: 2, paragraphIndex: 0, restoreScrollOffset: 0 });
+    ).toEqual({
+      slotIndex: 2,
+      chapterIndex: 2,
+      paragraphIndex: 0,
+      restoreScrollOffset: 0,
+    });
   });
 
-  it('越界章节钳到有效范围', () => {
+  it('越界章节映射到最接近的合法章', () => {
     expect(
-      resolveReaderEntry({ kind: 'chapter', chapterIndex: 17 }, progress(), CHAPTERS).chapterIndex,
-    ).toBe(2);
+      resolveReaderEntry({ kind: 'chapter', chapterIndex: 17 }, progress(), CHAPTERS),
+    ).toMatchObject({ slotIndex: 2, chapterIndex: 2 });
     expect(
-      resolveReaderEntry({ kind: 'chapter', chapterIndex: -4 }, progress(), CHAPTERS).chapterIndex,
-    ).toBe(0);
+      resolveReaderEntry({ kind: 'chapter', chapterIndex: -4 }, progress(), CHAPTERS),
+    ).toMatchObject({ slotIndex: 0, chapterIndex: 0 });
+  });
+
+  it('稀疏章号：目录点击真实章号 5 → 槽位 2；已归档章号 4 → 槽位 1', () => {
+    expect(
+      resolveReaderEntry({ kind: 'chapter', chapterIndex: 5 }, progress(), SPARSE_CHAPTERS),
+    ).toMatchObject({ slotIndex: 2, chapterIndex: 5 });
+    expect(
+      resolveReaderEntry({ kind: 'chapter', chapterIndex: 4 }, progress(), SPARSE_CHAPTERS),
+    ).toMatchObject({ slotIndex: 1, chapterIndex: 2 });
   });
 });
 
@@ -161,23 +261,61 @@ describe('resolveReaderEntry / resolveReaderMode：原书依据只读查阅', ()
       }),
       CHAPTERS,
     );
-    expect(target).toEqual({ chapterIndex: 2, paragraphIndex: 5, restoreScrollOffset: 0 });
+    expect(target).toEqual({
+      slotIndex: 2,
+      chapterIndex: 2,
+      paragraphIndex: 5,
+      restoreScrollOffset: 0,
+    });
   });
 
   it('省略段落时落章首；越界段落与章节都被钳制', () => {
     expect(
       resolveReaderEntry({ kind: 'evidence', chapterIndex: 1 }, progress(), CHAPTERS),
-    ).toEqual({ chapterIndex: 1, paragraphIndex: 0, restoreScrollOffset: 0 });
+    ).toEqual({
+      slotIndex: 1,
+      chapterIndex: 1,
+      paragraphIndex: 0,
+      restoreScrollOffset: 0,
+    });
     expect(
       resolveReaderEntry(
         { kind: 'evidence', chapterIndex: 99, paragraphIndex: 99 },
         progress(),
         CHAPTERS,
       ),
-    ).toEqual({ chapterIndex: 2, paragraphIndex: 6, restoreScrollOffset: 0 });
+    ).toEqual({
+      slotIndex: 2,
+      chapterIndex: 2,
+      paragraphIndex: 6,
+      restoreScrollOffset: 0,
+    });
     expect(
-      resolveReaderEntry({ kind: 'evidence', chapterIndex: -3, paragraphIndex: -1 }, progress(), CHAPTERS),
-    ).toEqual({ chapterIndex: 0, paragraphIndex: 0, restoreScrollOffset: 0 });
+      resolveReaderEntry(
+        { kind: 'evidence', chapterIndex: -3, paragraphIndex: -1 },
+        progress(),
+        CHAPTERS,
+      ),
+    ).toEqual({
+      slotIndex: 0,
+      chapterIndex: 0,
+      paragraphIndex: 0,
+      restoreScrollOffset: 0,
+    });
+  });
+
+  it('稀疏章号：evidence 目标是真实章号 5 时落到槽位 2', () => {
+    const target = resolveReaderEntry(
+      { kind: 'evidence', chapterIndex: 5, paragraphIndex: 6 },
+      progress(),
+      SPARSE_CHAPTERS,
+    );
+    expect(target).toEqual({
+      slotIndex: 2,
+      chapterIndex: 5,
+      paragraphIndex: 6,
+      restoreScrollOffset: 0,
+    });
   });
 
   it('evidence 请求与前序续读进度完全解耦：进度快照不变', () => {
@@ -190,7 +328,8 @@ describe('resolveReaderEntry / resolveReaderMode：原书依据只读查阅', ()
     resolveReaderEntry({ kind: 'evidence', chapterIndex: 3, paragraphIndex: 2 }, before, CHAPTERS);
     expect(JSON.stringify(before)).toBe(snapshot);
     // 退出查阅后再续读，仍 100% 回到原章节与原像素偏移。
-    expect(resolveReaderEntry({ kind: 'continue' }, before, CHAPTERS)).toEqual({
+    expect(resolveReaderEntry({ kind: 'continue' }, before, CHAPTERS)).toMatchObject({
+      slotIndex: 1,
       chapterIndex: 1,
       paragraphIndex: 1,
       restoreScrollOffset: 260,
@@ -260,6 +399,27 @@ describe('resolvePersistParagraphIndex：末段落库口径', () => {
         reachedBookEnd: true,
       }),
     ).toBe(4);
+  });
+
+  it('稀疏章号下按数组槽位判定末章：槽位 1 / 3 章不算末尾', () => {
+    expect(
+      resolvePersistParagraphIndex({
+        chapterIndex: 1,
+        chapterCount: 3,
+        paragraphIndex: 1,
+        paragraphCount: 2,
+        reachedBookEnd: true,
+      }),
+    ).toBe(1);
+    expect(
+      resolvePersistParagraphIndex({
+        chapterIndex: 2,
+        chapterCount: 3,
+        paragraphIndex: 1,
+        paragraphCount: 7,
+        reachedBookEnd: true,
+      }),
+    ).toBe(6);
   });
 
   it('1 章 1 段：未到底 0，到底 1（表达完读）', () => {

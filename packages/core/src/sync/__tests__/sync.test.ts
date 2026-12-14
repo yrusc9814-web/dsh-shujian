@@ -1033,6 +1033,26 @@ describe('scopeBookEntityId：实体 id 书包作用域化', () => {
     expect(scopeBookEntityId('q-1')).toBe('q-1');
     expect(scopeBookEntityId('q-1', '   ')).toBe('q-1');
   });
+
+  it('含 :: 或以 # 开头的 bookId 使用长度前缀编码（M-20）', () => {
+    expect(scopeBookEntityId('a::b', 'c')).toBe('c::a::b');
+    expect(scopeBookEntityId('a', 'b::c')).toBe('#4:b::c::a');
+    expect(scopeBookEntityId('q-1', '#4:a')).toBe('#4:#4:a::q-1');
+    expect(scopeBookEntityId('q-1', '  b::c  ')).toBe('#4:b::c::q-1');
+  });
+
+  it('长度前缀编码从数学上消除潜在碰撞', () => {
+    // 朴素拼接会让这两种输入都得到 `c::a::b`。
+    expect(scopeBookEntityId('a::b', 'c')).not.toBe(scopeBookEntityId('a', 'b::c'));
+    expect(scopeBookEntityId('a::b', 'c')).toBe('c::a::b');
+    expect(scopeBookEntityId('a', 'b::c')).toBe('#4:b::c::a');
+    // 伪造 `#4:a` 前缀的 bookId 同样被再次转义，无法与正常输出相等。
+    expect(scopeBookEntityId('q-1', '#4:a')).not.toBe(scopeBookEntityId('q-1', '4:a'));
+    expect(scopeBookEntityId('q-1', '4:a')).toBe('4:a::q-1');
+    // 正常业务 id 的输出形状与历史完全一致（100% 向下兼容）。
+    expect(scopeBookEntityId('q-1', 'book-1')).toBe('book-1::q-1');
+    expect(scopeBookEntityId('card-1', 'book-1')).toBe('book-1::card-1');
+  });
 });
 
 describe('sortSyncRecords：确定性排序 + 幂等去重', () => {

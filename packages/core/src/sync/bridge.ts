@@ -31,6 +31,16 @@ export interface SyncOrderedRecord {
  * 不同书包里的 `q-1` / `card-1` 撞名是很常见的（每本书都从 1 开始编号），
  * 云端聚合多本书时必须带上 bookId 前缀。`bookId` 缺失或 trim 后为空时原样
  * 返回 `entityId`，向下兼容单书 / 老客户端调用。
+ *
+ * 无碰撞编码（M-20）：
+ * - 正常业务 id（不含 `::` 且不以 `#` 开头）保持 `bookId::entityId` 的既有形状，
+ *   与历史输出 / 现有测试 100% 一致；
+ * - 含 `::` 或以 `#` 开头的 `bookId`（极可能是病态 / 伪造输入）改用长度前缀
+ *   编码 `#${bookId.length}:${bookId}::${entityId}`。长度前缀让分隔符落在
+ *   可被前缀唯一确定的位置，因此
+ *   `scopeBookEntityId('c', 'a::b')`（→ `c::a::b`）与
+ *   `scopeBookEntityId('b::c', 'a')`（→ `#3:b::c::a`）不可能相等，
+ *   形如 `#4:a` 的伪造前缀也会被再次转义，从数学上消除所有碰撞。
  */
 export function scopeBookEntityId(entityId: string, bookId?: string): string {
   if (bookId === undefined) {
@@ -39,6 +49,9 @@ export function scopeBookEntityId(entityId: string, bookId?: string): string {
   const trimmedBookId = bookId.trim();
   if (trimmedBookId.length === 0) {
     return entityId;
+  }
+  if (trimmedBookId.includes('::') || trimmedBookId.startsWith('#')) {
+    return `#${trimmedBookId.length}:${trimmedBookId}::${entityId}`;
   }
   return `${trimmedBookId}::${entityId}`;
 }

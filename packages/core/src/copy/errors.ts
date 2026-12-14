@@ -15,6 +15,7 @@ export const ERROR_CODES = [
   'import.file_too_large',
   'import.entry_limit',
   'import.archive_guard',
+  'import.corrupted_file',
   'import.txt_encoding',
   'import.unsupported_format',
   'import.glint_json_invalid',
@@ -90,6 +91,14 @@ export const ERROR_COPY_MAP: Record<ErrorCode, ErrorCopyEntry> = {
     message: '这个文件解压后大得出奇，为保护设备被拦下了。换一份正常的文件再试。',
     actionLabel: '重新选择',
     recoverable: false,
+  },
+  'import.corrupted_file': {
+    code: 'import.corrupted_file',
+    category: 'import',
+    title: '这个文件读不出来',
+    message: '文件似乎被移走或损坏了，先没能读出来。重新选一份文件就好。',
+    actionLabel: '重新选择',
+    recoverable: true,
   },
   'import.txt_encoding': {
     code: 'import.txt_encoding',

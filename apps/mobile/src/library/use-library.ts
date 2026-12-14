@@ -54,6 +54,17 @@ export interface PendingPackBinding {
   readonly fileName: string;
 }
 
+/** `useLibrary` 选项。 */
+export interface UseLibraryOptions {
+  /**
+   * 书库内容变更（导入 / 升级 / 绑定题包 / 粘贴长文成功）后回调。
+   *
+   * 宿主用它让今日页与训练页立即重读（M-15 跨页实时联动）：
+   * 新书 / 新题包不该等到下次手动下拉才出现。
+   */
+  readonly onCatalogChanged?: () => void;
+}
+
 /** 数据库就绪状态。 */
 export type LibraryStatus = 'loading' | 'ready' | 'error';
 
@@ -128,14 +139,18 @@ function baseName(fileName: string): string {
  * 书房控制器：数据库加载 + 四源导入 + 取消 + 绑定选择 + 打卡。
  *
  * 所有异步任务都做「组件卸载后不再 setState」保护（`mountedRef`）。
+ *
+ * M-15：`options.onCatalogChanged` 在导入 / 升级 / 绑定题包 / 粘贴长文成功后
+ * 回调一次，宿主据此立即刷新今日页与训练页目录（跨页实时联动）。
  */
-export function useLibrary(): LibraryController {
+export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
   const mountedRef = useRef(true);
   const driverRef = useRef<SqliteDriver | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   /** 被新任务接管的旧任务 id：接管导致的 abort 不该弹「已取消」误导用户。 */
   const supersededJobIdsRef = useRef<Set<number>>(new Set());
   const jobIdRef = useRef(0);
+  const onCatalogChangedRef = useRef(options.onCatalogChanged);
   const [status, setStatus] = useState<LibraryStatus>('loading');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [books, setBooks] = useState<readonly LibraryBookSummary[]>([]);
@@ -143,11 +158,20 @@ export function useLibrary(): LibraryController {
   const [pendingBinding, setPendingBinding] = useState<PendingPackBinding | null>(null);
 
   useEffect(() => {
+    onCatalogChangedRef.current = options.onCatalogChanged;
+  }, [options.onCatalogChanged]);
+
+  useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       abortRef.current?.abort();
     };
+  }, []);
+
+  /** 书库内容真的变了：通知宿主立即刷新今日页 / 训练页目录。 */
+  const notifyCatalogChanged = useCallback((): void => {
+    onCatalogChangedRef.current?.();
   }, []);
 
   /** 拉取真实藏书；数据库尚未就绪时先等初始化（绝不阻塞首帧）。 */
@@ -370,11 +394,21 @@ export function useLibrary(): LibraryController {
           points: '+1 册',
         });
         await refresh();
+        notifyCatalogChanged();
       } catch (error) {
         handleImportError(error, id);
       }
     },
-    [beginJob, finishJob, handleImportError, makeProgressHandler, refresh, resolveDriver, updateJob],
+    [
+      beginJob,
+      finishJob,
+      handleImportError,
+      makeProgressHandler,
+      notifyCatalogChanged,
+      refresh,
+      resolveDriver,
+      updateJob,
+    ],
   );
 
   const importEpubBytes = useCallback(
@@ -432,11 +466,23 @@ export function useLibrary(): LibraryController {
           });
         }
         await refresh();
+        // M-15：题包导入成功（含 unchanged 的无内容变更场景）都让宿主重读，
+        // 升级 / 新增题目会立即出现在训练页与今日页。
+        notifyCatalogChanged();
       } catch (error) {
         handleImportError(error, id);
       }
     },
-    [beginJob, finishJob, handleImportError, makeProgressHandler, refresh, resolveDriver, updateJob],
+    [
+      beginJob,
+      finishJob,
+      handleImportError,
+      makeProgressHandler,
+      notifyCatalogChanged,
+      refresh,
+      resolveDriver,
+      updateJob,
+    ],
   );
 
   /** 单书详情页：把题包直接绑定到指定本地书（跳过书名匹配）。 */
@@ -458,11 +504,21 @@ export function useLibrary(): LibraryController {
           kind: 'checkin',
         });
         await refresh();
+        notifyCatalogChanged();
       } catch (error) {
         handleImportError(error, id);
       }
     },
-    [beginJob, finishJob, handleImportError, makeProgressHandler, refresh, resolveDriver, updateJob],
+    [
+      beginJob,
+      finishJob,
+      handleImportError,
+      makeProgressHandler,
+      notifyCatalogChanged,
+      refresh,
+      resolveDriver,
+      updateJob,
+    ],
   );
 
   /** 读取单书完整详情；数据库未就绪时返回 null（界面保留汇总数据）。 */
@@ -499,13 +555,23 @@ export function useLibrary(): LibraryController {
           points: '+1 册',
         });
         await refresh();
+        notifyCatalogChanged();
         return true;
       } catch (error) {
         handleImportError(error, id);
         return false;
       }
     },
-    [beginJob, finishJob, handleImportError, makeProgressHandler, refresh, resolveDriver, updateJob],
+    [
+      beginJob,
+      finishJob,
+      handleImportError,
+      makeProgressHandler,
+      notifyCatalogChanged,
+      refresh,
+      resolveDriver,
+      updateJob,
+    ],
   );
 
   /** 取消当前导入：只负责 abort；提示由导入流程的取消分支统一给出（避免重复弹两条）。 */
@@ -537,18 +603,34 @@ export function useLibrary(): LibraryController {
           kind: 'checkin',
         });
         await refresh();
+        notifyCatalogChanged();
       } catch (error) {
         handleImportError(error, id);
       }
     },
-    [beginJob, finishJob, handleImportError, makeProgressHandler, pendingBinding, refresh, resolveDriver],
+    [
+      beginJob,
+      finishJob,
+      handleImportError,
+      makeProgressHandler,
+      notifyCatalogChanged,
+      pendingBinding,
+      refresh,
+      resolveDriver,
+    ],
   );
 
   const dismissPendingBinding = useCallback((): void => {
     setPendingBinding(null);
   }, []);
 
-  /** 「书见于行」打卡：原子写业务行 + outbox。 */
+  /**
+   * 「书见于行」打卡：原子写业务行 + outbox。
+   *
+   * M-14：积分是否到账由服务层按 `DAILY_SCORE_CAPS.action_checkin` 判定。
+   * 只有真的拿到分才带 `points: '+5'`；今日封顶时如实说明「积分已满」，
+   * 绝不显示一个根本没到账的 +5。
+   */
   const saveCheckin = useCallback(
     async (note: string): Promise<void> => {
       let driver: SqliteDriver | null = driverRef.current ?? getMobileDatabase();
@@ -562,15 +644,25 @@ export function useLibrary(): LibraryController {
       }
       const trimmed = note.trim();
       try {
-        await writeBookActionCheckin(driver, trimmed);
-        showPillToast({
-          message:
-            trimmed.length === 0
-              ? '已记下今日书见于行 · 空白的也算数'
-              : `已记下今日书见于行：${trimmed}`,
-          kind: 'checkin',
-          points: '+5',
-        });
+        const result = await writeBookActionCheckin(driver, trimmed);
+        if (result.awardedPoints > 0) {
+          showPillToast({
+            message:
+              trimmed.length === 0
+                ? '已记下今日书见于行 · 空白的也算数'
+                : `已记下今日书见于行：${trimmed}`,
+            kind: 'checkin',
+            points: '+5',
+          });
+        } else {
+          showPillToast({
+            message:
+              trimmed.length === 0
+                ? '已记下今日书见于行（今日打卡积分已满）'
+                : `已记下今日书见于行：${trimmed}（今日打卡积分已满）`,
+            kind: 'checkin',
+          });
+        }
         await refresh();
       } catch {
         showPillToast({ message: '这次打卡没写进去，再点一次就好', kind: 'poke' });

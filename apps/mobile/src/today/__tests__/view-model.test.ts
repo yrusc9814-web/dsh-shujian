@@ -70,6 +70,7 @@ const INSPIRATION: TodayInspirationView = {
   bookTitle: '山月记',
   hue: 'orange',
   motif: 'overlapping_discs',
+  inspirationId: 'insp-1',
   quote: '我生怕自己并非明珠，故不敢刻苦琢磨。',
   note: '书里的导读',
   chapterIndex: 2,

@@ -82,8 +82,6 @@ export interface SaveReaderProgressInput {
    * 整笔跳过（不得把 reset 之后的进度写回旧位置）。缺省表示按当前轮次写入。
    */
   readonly resetEpoch?: number;
-  /** false 时只写本地，不向 `sync_outbox` 入队（用于卸载等收尾兜底）。 */
-  readonly emitSyncEvents?: boolean;
   readonly nowMs?: number;
 }
 
@@ -400,8 +398,10 @@ export async function saveReaderPreferences(
  * - `mode === 'evidence_preview'` 直接跳过：不改 `reading_progress`、不推高
  *   `furthest`、不改 `resume`、不入队任何同步事件；
  * - 同一轮次内 `resume` 采纳最新位置（可回翻），`furthest` 取字典序最大（只进不退）；
- * - 只有 `(resetEpoch, chapterIndex, paragraphIndex)` 真实变化才入队对应事件，
- *   纯像素滚动只更新 `local_scroll_offset` 与 `updated_at_ms`；
+ * - 只要 `(resetEpoch, chapterIndex, paragraphIndex)` 真实变化，就**无条件**在
+ *   同一事务内入队对应事件（M-01：已移除调用方可关闭事件入队的旁路开关，避免
+ *   「本地进度已变、云端永远学不到」的静默数据割裂）；
+ * - 纯像素滚动只更新 `local_scroll_offset` 与 `updated_at_ms`，不发任何事件；
  * - 所有写入与事件入队在同一笔事务内完成。
  */
 export async function saveReaderProgress(
@@ -432,7 +432,6 @@ export async function saveReaderProgress(
       queuedFurthest: false,
     };
   }
-  const emitSyncEvents = input.emitSyncEvents !== false;
 
   return executeAtomicSyncWrite(
     driver,
@@ -482,33 +481,31 @@ export async function saveReaderProgress(
 
       let queuedResume = false;
       let queuedFurthest = false;
-      if (emitSyncEvents) {
-        if (resumeChanged) {
-          await enqueueSyncEvent({
-            type: 'reading_progress_resume',
-            localDate: input.localDate,
-            payload: {
-              bookId: input.bookId,
-              chapterIndex: resume.chapterIndex,
-              paragraphIndex: resume.paragraphIndex,
-              resetEpoch: resume.resetEpoch,
-            },
-          });
-          queuedResume = true;
-        }
-        if (furthestAdvanced) {
-          await enqueueSyncEvent({
-            type: 'reading_progress_furthest',
-            localDate: input.localDate,
-            payload: {
-              bookId: input.bookId,
-              chapterIndex: furthest.chapterIndex,
-              paragraphIndex: furthest.paragraphIndex,
-              resetEpoch: furthest.resetEpoch,
-            },
-          });
-          queuedFurthest = true;
-        }
+      if (resumeChanged) {
+        await enqueueSyncEvent({
+          type: 'reading_progress_resume',
+          localDate: input.localDate,
+          payload: {
+            bookId: input.bookId,
+            chapterIndex: resume.chapterIndex,
+            paragraphIndex: resume.paragraphIndex,
+            resetEpoch: resume.resetEpoch,
+          },
+        });
+        queuedResume = true;
+      }
+      if (furthestAdvanced) {
+        await enqueueSyncEvent({
+          type: 'reading_progress_furthest',
+          localDate: input.localDate,
+          payload: {
+            bookId: input.bookId,
+            chapterIndex: furthest.chapterIndex,
+            paragraphIndex: furthest.paragraphIndex,
+            resetEpoch: furthest.resetEpoch,
+          },
+        });
+        queuedFurthest = true;
       }
 
       return {

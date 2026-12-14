@@ -166,7 +166,6 @@ export function PracticeScreen({
   const [keyboardHeight, setKeyboardHeight] = useState(0);
   const deckRef = useRef<ArcCardDeckFanPickerHandle>(null);
   const lastRequestTokenRef = useRef<number | null>(null);
-  const wantQuizRef = useRef(false);
   /**
    * 草稿防抖句柄：答案键 → timer。
    *
@@ -280,7 +279,9 @@ export function PracticeScreen({
       if (session !== null && session.snapshot.sessionId !== pending.sessionId) {
         return;
       }
+      // M-09：显式带上捕获到的会话 id，控制器再做一次一致性校验。
       void saveDraft({
+        sessionId: pending.sessionId,
         bookId: question.bookId,
         questionId: question.questionId,
         text: liveDraftRef.current,
@@ -307,8 +308,13 @@ export function PracticeScreen({
         sessionId,
         timer: setTimeout(() => {
           timers.delete(key);
-          // 计时器触发时再核对一次会话：换轮后旧草稿自动作废。
-          void saveDraft({ bookId: question.bookId, questionId: question.questionId, text });
+          // M-09：把「写入时那一轮的会话 id」传下去，换轮后旧草稿自动作废。
+          void saveDraft({
+            sessionId,
+            bookId: question.bookId,
+            questionId: question.questionId,
+            text,
+          });
         }, DRAFT_DEBOUNCE_MS),
       });
     },
@@ -399,12 +405,13 @@ export function PracticeScreen({
   // 用户切回知识卡再切回来，仍停在原题（会话由 SQLite 恢复兜底）。
 
   // 单书详情页「直接刷题」：切到该书 + 问答模式，并立即组卷 / 恢复。
+  // M-09：这里已经直接 `bootQuiz`，绝不再置「待组卷」标记去触发第二个 effect，
+  // 否则同一请求会组两次卷（双组卷竞态：后到的结果可能覆盖先到的会话）。
   useEffect(() => {
     if (request === null || request.token === lastRequestTokenRef.current) {
       return;
     }
     lastRequestTokenRef.current = request.token;
-    wantQuizRef.current = true;
     setScopeBookId(request.bookId);
     // 从对练切走：立即放弃当前局（零落库），再进问答组卷。
     if (roleplaySession !== null) {
@@ -414,14 +421,6 @@ export function PracticeScreen({
     setSummaryVisible(false);
     bootQuiz(request.bookId, false);
   }, [bootQuiz, cancelRoleplay, request, roleplaySession, setScopeBookId]);
-
-  // 从知识卡「练关联题」进入的问答也走同一套启动路径。
-  useEffect(() => {
-    if (wantQuizRef.current && mode === 'quiz' && session === null) {
-      wantQuizRef.current = false;
-      bootQuiz(scopeBookId, false);
-    }
-  }, [bootQuiz, mode, scopeBookId, session]);
 
   const handleFlipChange = useCallback(
     (next: boolean) => {
@@ -726,6 +725,9 @@ export function PracticeScreen({
    * 若 `TextInput` 直接绑快照值，受控输入框会把用户刚敲的字回滚掉。
    * 因此输入以本地为真，防抖只负责持久化；**仅在该题切换时**用快照值初始化，
    * 落库回包不会覆盖用户继续输入的文本。
+   *
+   * M-09：比较键带上会话 id —— 新开一轮恰好抽到同一道主观题时，
+   * 输入框草稿也必须干净重置，绝不能沿用上一轮残留文字。
    */
   const [liveDraft, setLiveDraft] = useState('');
   const liveDraftKeyRef = useRef<string | null>(null);
@@ -739,14 +741,16 @@ export function PracticeScreen({
       setLiveDraft('');
       return;
     }
-    if (liveDraftKeyRef.current === answerKey) {
+    const draftKey = `${session?.snapshot.sessionId ?? ''}::${answerKey}`;
+    if (liveDraftKeyRef.current === draftKey) {
       return;
     }
-    liveDraftKeyRef.current = answerKey;
+    liveDraftKeyRef.current = draftKey;
+    // 新会话的首帧快照里可能还没有该题草稿：此时就该从空串开始。
     const restored = draftTexts[answerKey] ?? '';
     liveDraftRef.current = restored;
     setLiveDraft(restored);
-  }, [answerKey, draftTexts]);
+  }, [answerKey, draftTexts, session?.snapshot.sessionId]);
 
   const bottomPanel = isDeck ? (
     cards.length === 0 ? null : (

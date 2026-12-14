@@ -44,6 +44,13 @@ export function useReader(options: UseReaderOptions = {}): ReaderController {
   const [opening, setOpening] = useState(false);
   const onClosedRef = useRef(options.onClosed);
   const sessionRef = useRef<ReaderSession | null>(null);
+  /**
+   * 打开请求代数（N-06a）。
+   *
+   * 连续点两本书 / 打开途中立刻关闭时，先发请求的回包可能晚到：只有代数
+   * 仍等于自己那一次时才允许写 `session` / `opening`，避免旧书覆盖新书。
+   */
+  const openSeqRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -57,6 +64,8 @@ export function useReader(options: UseReaderOptions = {}): ReaderController {
   }, [options.onClosed]);
 
   const close = useCallback(() => {
+    // 关闭同样递增代数：任何在飞 open 的回包都会因代数不符被丢弃。
+    openSeqRef.current += 1;
     const current = sessionRef.current;
     sessionRef.current = null;
     setSession(null);
@@ -68,19 +77,26 @@ export function useReader(options: UseReaderOptions = {}): ReaderController {
   }, []);
 
   const open = useCallback(async (bookId: string, nextRequest: ReaderOpenRequest) => {
+    const seq = ++openSeqRef.current;
     setOpening(true);
     try {
       let driver = getMobileDatabase();
       if (driver === null) {
         const init = await initMobileLocalDatabase();
+        if (!mountedRef.current || seq !== openSeqRef.current) {
+          return;
+        }
         driver = init.ok ? init.driver : null;
+      }
+      if (!mountedRef.current || seq !== openSeqRef.current) {
+        return;
       }
       if (driver === null) {
         showPillToast({ message: '本地书房还没准备好，稍后再试一次', kind: 'poke' });
         return;
       }
       const loaded = await loadReaderSession(driver, bookId);
-      if (!mountedRef.current) {
+      if (!mountedRef.current || seq !== openSeqRef.current) {
         return;
       }
       if (loaded === null) {
@@ -98,9 +114,11 @@ export function useReader(options: UseReaderOptions = {}): ReaderController {
       setSession(loaded);
       setRequest(nextRequest);
     } catch {
-      showPillToast({ message: '这本书暂时打不开，回到书房再试一次', kind: 'poke' });
+      if (mountedRef.current && seq === openSeqRef.current) {
+        showPillToast({ message: '这本书暂时打不开，回到书房再试一次', kind: 'poke' });
+      }
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && seq === openSeqRef.current) {
         setOpening(false);
       }
     }

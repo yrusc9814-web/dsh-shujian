@@ -113,4 +113,73 @@ describe('VAN-240：书见于行打卡原子落库', () => {
     const date = new Date(2026, 0, 5, 9, 30, 0);
     expect(localDateOf(date)).toBe('2026-01-05');
   });
+
+  it('M-14：同日第 1 / 2 次各得 5 分，第 3 次起 0 分（记录与事件照常落库）', async () => {
+    const driver = await openMigratedDriver();
+    try {
+      const localDate = '2026-12-14';
+      const first = await writeBookActionCheckin(driver, '第一次', { localDate, nowMs: 1_000 });
+      expect(first.awardedPoints).toBe(5);
+      const second = await writeBookActionCheckin(driver, '', { localDate, nowMs: 2_000 });
+      expect(second.awardedPoints).toBe(5);
+      const third = await writeBookActionCheckin(driver, '第三次', { localDate, nowMs: 3_000 });
+      expect(third.awardedPoints).toBe(0);
+      const fourth = await writeBookActionCheckin(driver, '第四次', { localDate, nowMs: 4_000 });
+      expect(fourth.awardedPoints).toBe(0);
+
+      // 记录与同步事件一律照常落库：封顶只是「不发分」，不是「不记账」。
+      const rows = await driver.getAll<{ readonly note: string | null }>(
+        'SELECT note FROM action_checkins WHERE local_date = ? ORDER BY created_at_ms ASC',
+        [localDate],
+      );
+      expect(rows).toHaveLength(4);
+      expect(rows.map((row) => row.note)).toEqual(['第一次', null, '第三次', '第四次']);
+      const events = await driver.getAll<{ readonly event_type: string }>(
+        "SELECT event_type FROM sync_outbox WHERE event_type = 'action_checkin'",
+      );
+      expect(events).toHaveLength(4);
+
+      // 换一天重新计数：前两次仍各得 5 分。
+      const nextDay = await writeBookActionCheckin(driver, '隔天', {
+        localDate: '2026-12-15',
+        nowMs: 5_000,
+      });
+      expect(nextDay.awardedPoints).toBe(5);
+
+      // historical = 1 的历史行不占当日名额（本日已有 4 条，仍应为 0）。
+      await driver.run(
+        `INSERT INTO action_checkins (
+           client_event_id, local_seq, action_id, title, note,
+           shared_to_club, local_date, historical, created_at_ms
+         ) VALUES ('hist-1', 999, 'book_action', '书见于行', NULL, 0, ?, 1, 10)`,
+        [localDate],
+      );
+      const afterHistorical = await writeBookActionCheckin(driver, '同日后补', {
+        localDate,
+        nowMs: 6_000,
+      });
+      expect(afterHistorical.awardedPoints).toBe(0);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('M-14：历史行不占当日名额（当日只有 historical 时仍可拿满前两次）', async () => {
+    const driver = await openMigratedDriver();
+    try {
+      const localDate = '2026-12-16';
+      await driver.run(
+        `INSERT INTO action_checkins (
+           client_event_id, local_seq, action_id, title, note,
+           shared_to_club, local_date, historical, created_at_ms
+         ) VALUES ('hist-2', 998, 'book_action', '书见于行', NULL, 0, ?, 1, 10)`,
+        [localDate],
+      );
+      const first = await writeBookActionCheckin(driver, '第一条', { localDate, nowMs: 1_000 });
+      const second = await writeBookActionCheckin(driver, '第二条', { localDate, nowMs: 2_000 });
+      expect([first.awardedPoints, second.awardedPoints]).toEqual([5, 5]);
+    } finally {
+      await driver.close();
+    }
+  });
 });

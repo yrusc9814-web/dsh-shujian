@@ -25,6 +25,7 @@ import {
   resolvePosterMotif,
   syncEventSchema,
   syncRecordsToDailyScoreEvents,
+  toShanghaiDate,
   toShanghaiWeekStart,
 } from '@glint/core';
 import type { DailyScoreEvent, PosterHue, PosterMotif, SyncOrderedRecord } from '@glint/core';
@@ -72,6 +73,8 @@ export interface TodayInspirationView {
   readonly bookTitle: string;
   readonly hue: PosterHue;
   readonly motif: PosterMotif;
+  /** 灵感行自身 id（M-16：草稿按 `bookId + inspirationId` 精确隔离）。 */
+  readonly inspirationId: string;
   readonly quote: string;
   /** 书里自带的导读 / 批注（若书包提供）。 */
   readonly note: string | null;
@@ -146,6 +149,13 @@ export interface TodaySnapshot {
   readonly streakDays: number;
   /** 本自然周（上海时间周一 00:00 起）累计得分。 */
   readonly weeklyPoints: number;
+  /**
+   * 本机待确认（尚未被云端 ack）的积分事件数（M-13）。
+   *
+   * 与 `weeklyPoints` 互补：前者是已计入本周分的真实得分，后者诚实地告诉用户
+   * 「还有多少条积分在等确认」，绝不把两者混成一个数字。
+   */
+  readonly unackedScoreEventCount: number;
   /** 今日得分。 */
   readonly todayPoints: number;
   readonly dueReviewCount: number;
@@ -638,6 +648,7 @@ async function buildInspiration(
       bookTitle: row.book_title,
       hue,
       motif,
+      inspirationId: row.id,
       quote: row.quote,
       note: trimmedOrNull(row.note),
       chapterIndex: null,
@@ -666,6 +677,7 @@ async function buildInspiration(
     bookTitle: row.book_title,
     hue,
     motif,
+    inspirationId: row.id,
     quote: row.quote,
     note: trimmedOrNull(row.note),
     chapterIndex: landing.chapter.chapter_index,
@@ -688,36 +700,74 @@ async function buildInspiration(
 /* ------------------------------------------------------------------ */
 
 interface ResumeRow {
+  readonly book_id: string;
   readonly resume_chapter_index: number;
+  readonly updated_at_ms: number;
 }
 
 /**
- * 今日主线：优先「最近有进度且未读完」，否则「最近首本藏书开始读」。
+ * 今日主线：优先「最近真正在读且未读完」，否则「最近首本藏书开始读」。
  *
- * 进度与书名一律复用 `listLibraryBooks` 的真实聚合（不重写一套进度公式）；
- * 续读章节取自 `reading_progress.resume_chapter_index`，章节标题取活跃章节行。
+ * 进度与书名一律复用 `listLibraryBooks` 的真实聚合（不重写一套进度公式）。
+ *
+ * M-19 三条硬规则：
+ * 1. 只有 `chapterCount > 0` 的书才可推荐 —— 全库只有无正文纯题包时返回 `null`，
+ *    绝不把用户推进空阅读器；
+ * 2. 在读书按 `reading_progress.updated_at_ms DESC` 优先（同一毫秒时保持
+ *    `readableBooks` 原顺序），确保「刚刚真正在读的那本」排第一顺位；
+ * 3. 章节标题按 `resume_chapter_index` 精确命中；稀疏章号 / 旧章归档时优雅
+ *    回退到该书第一章活跃章节。
  */
 async function buildRecommendation(driver: SqliteDriver): Promise<TodayRecommendation | null> {
   const books = await listLibraryBooks(driver);
-  if (books.length === 0) {
+  const readableBooks = books.filter((book) => book.chapterCount > 0);
+  if (readableBooks.length === 0) {
     return null;
   }
-  const inProgress = books.find((book) => book.progress > 0 && book.progress < 1);
-  const target = inProgress ?? books[0];
+  const progressRows = await driver.getAll<ResumeRow>(
+    'SELECT book_id, resume_chapter_index, updated_at_ms FROM reading_progress',
+  );
+  const progressByBook = new Map<string, ResumeRow>();
+  for (const row of progressRows) {
+    progressByBook.set(row.book_id, row);
+  }
+  const inProgressCandidates = readableBooks.filter(
+    (book) => book.progress > 0 && book.progress < 1,
+  );
+  // 最近真实阅读时间：缺进度行按 0（排最后）；`sort` 稳定，同毫秒保持原顺序。
+  const sortedInProgress = [...inProgressCandidates].sort((a, b) => {
+    const aMs = progressByBook.get(a.id)?.updated_at_ms;
+    const bMs = progressByBook.get(b.id)?.updated_at_ms;
+    return (Number.isFinite(bMs) ? (bMs as number) : 0) -
+      (Number.isFinite(aMs) ? (aMs as number) : 0);
+  });
+  const inProgress = sortedInProgress[0];
+  const target = inProgress ?? readableBooks[0];
   if (target === undefined) {
     return null;
   }
-  const resume = await driver.getFirst<ResumeRow>(
-    'SELECT resume_chapter_index FROM reading_progress WHERE book_id = ?',
-    [target.id],
-  );
-  const chapterIndex = inProgress === undefined ? 0 : toNonNegativeInt(resume?.resume_chapter_index);
-  const chapter = await driver.getFirst<ChapterAnchorRow>(
-    `SELECT chapter_index, title, paragraph_count FROM chapters
-      WHERE book_id = ? AND chapter_index = ? AND archived = 0`,
-    [target.id, chapterIndex],
-  );
-  const chapterTitle = chapter?.title.trim() ?? '';
+  const resumeChapterIndex = progressByBook.get(target.id)?.resume_chapter_index;
+  const resume = toNonNegativeInt(resumeChapterIndex);
+  const resumeChapter =
+    inProgress === undefined
+      ? null
+      : await driver.getFirst<ChapterAnchorRow>(
+          `SELECT chapter_index, title, paragraph_count FROM chapters
+            WHERE book_id = ? AND chapter_index = ? AND archived = 0`,
+          [target.id, resume],
+        );
+  // 稀疏章号 / 旧章归档：精确未命中时回退到该书第一章活跃章节。
+  const fallbackChapter =
+    resumeChapter ??
+    (await driver.getFirst<ChapterAnchorRow>(
+      `SELECT chapter_index, title, paragraph_count FROM chapters
+        WHERE book_id = ? AND archived = 0
+        ORDER BY chapter_index ASC
+        LIMIT 1`,
+      [target.id],
+    ));
+  const chapterIndex = fallbackChapter?.chapter_index ?? 0;
+  const chapterTitle = fallbackChapter?.title.trim() ?? '';
   const progressPercent = Math.round(Math.min(1, Math.max(0, target.progress)) * 100);
   return {
     kind: inProgress === undefined ? 'start_reading' : 'continue_reading',
@@ -739,7 +789,7 @@ async function buildRecommendation(driver: SqliteDriver): Promise<TodayRecommend
 
 /** `readTodaySnapshot` 选项。 */
 export interface ReadTodaySnapshotOptions {
-  /** 设备本地自然日（`YYYY-MM-DD`），决定「今日」「本周」与书见轮换。 */
+  /** 设备本地自然日（`YYYY-MM-DD`），决定「今日」「书见轮换」与连击口径。 */
   readonly asOfLocalDate: string;
   /** 「换一条」递增后的轮换序号；非法值回落 0。 */
   readonly rotationIndex?: number;
@@ -752,6 +802,11 @@ export interface ReadTodaySnapshotOptions {
  * 一次调用内完成：计分事件重放 → 今日 / 本周得分 → 连击 → 到期复习 →
  * 累计沉淀 → 今日书见 → 主线推荐 → 三项轻行动。任一步失败都会向上抛出，
  * 由 hook 层兜底为温和占位（绝不静默伪造数据）。
+ *
+ * M-13：`week` 一律按**上海时区**的自然周统计：
+ * - 显式传入 `options.nowMs` 时用 `toShanghaiWeekStart(toShanghaiDate(nowMs))`，
+ *   跨零点 / 跨时区都不会把「昨天（上海）的分」算进新一周；
+ * - 未传（确定性单测只给 `asOfLocalDate`）时回落 `toShanghaiWeekStart(asOfLocalDate)`。
  */
 export async function readTodaySnapshot(
   driver: SqliteDriver,
@@ -760,11 +815,23 @@ export async function readTodaySnapshot(
   const asOfLocalDate = localDateSchema.parse(options.asOfLocalDate);
   const rotationIndex = toNonNegativeInt(options.rotationIndex);
   const nowMs = options.nowMs ?? Date.now();
+  const weekStart =
+    options.nowMs === undefined
+      ? toShanghaiWeekStart(asOfLocalDate)
+      : toShanghaiWeekStart(toShanghaiDate(options.nowMs));
 
   const records = await readOrderedRecords(driver);
   const scoreEvents = syncRecordsToDailyScoreEvents(records);
   const daily = computeDailyScore(scoreEvents);
-  const week = computeWeeklyScoreSummary(scoreEvents, toShanghaiWeekStart(asOfLocalDate));
+  // M-13：诚实区分「已计入本周分」与「本机待确认」。本周有效计分事件里
+  // 尚未被云端 ack（serverSeq === null）的条数单独暴露给 UI。
+  const unackedEventIds = new Set<string>();
+  for (const record of records) {
+    if (record.serverSeq === null) {
+      unackedEventIds.add(record.event.clientEventId);
+    }
+  }
+  const week = computeWeeklyScoreSummary(scoreEvents, weekStart, { unackedEventIds });
   const todayPoints = daily.days.find((day) => day.scoringDate === asOfLocalDate)?.points ?? 0;
 
   const activeDays = await readActiveStudyDays(driver, scoreEvents);
@@ -802,6 +869,7 @@ export async function readTodaySnapshot(
     generatedAtMs: nowMs,
     streakDays,
     weeklyPoints: week.totalPoints,
+    unackedScoreEventCount: week.unackedCount,
     todayPoints,
     dueReviewCount: reviewQueue.summary.dueCount,
     activeBookCount: books.length,

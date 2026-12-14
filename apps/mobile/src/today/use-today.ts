@@ -15,6 +15,7 @@
  * - `mountedRef` 防卸载后 setState。
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { AppState } from 'react-native';
 
 import { showPillToast } from '../components';
 import { localDateOf, writeBookActionCheckin } from '../db/checkin-store';
@@ -70,6 +71,8 @@ export function useToday(options: UseTodayOptions = {}): TodayController {
   const rotationRef = useRef(0);
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [snapshot, setSnapshot] = useState<TodaySnapshot | null>(null);
+  /** 快照镜像：AppState 回调里要读最新快照，不能依赖闭包陈旧值。 */
+  const snapshotRef = useRef<TodaySnapshot | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -110,14 +113,19 @@ export function useToday(options: UseTodayOptions = {}): TodayController {
     async (driver: SqliteDriver, rotationIndex: number): Promise<void> => {
       const token = tokenRef.current + 1;
       tokenRef.current = token;
+      // M-13：同一次 `now` 同时给出设备本地日与上海自然周的锚点，
+      // 跨零点 / 跨时区都不会把两套口径算歪。
+      const now = new Date();
       try {
         const next = await readTodaySnapshot(driver, {
-          asOfLocalDate: localDateOf(),
+          asOfLocalDate: localDateOf(now),
           rotationIndex,
+          nowMs: now.getTime(),
         });
         if (!mountedRef.current || token !== tokenRef.current) {
           return;
         }
+        snapshotRef.current = next;
         setSnapshot(next);
         setStatus('ready');
         setErrorMessage(null);
@@ -196,6 +204,28 @@ export function useToday(options: UseTodayOptions = {}): TodayController {
     hostTokenRef.current = refreshToken;
     void refresh();
   }, [refresh, refreshToken]);
+
+  /**
+   * 跨夜即时联动（M-15）：App 从后台回到前台时，若设备本地自然日已经变化，
+   * 立刻重读快照 —— 「今日三项轻行动 / 连击 / 到期复习」绝不隔夜还停在昨天。
+   */
+  useEffect(() => {
+    const subscription = AppState.addEventListener('change', (next) => {
+      if (next !== 'active') {
+        return;
+      }
+      const latest = snapshotRef.current;
+      if (latest === null) {
+        return;
+      }
+      if (localDateOf() !== latest.asOfLocalDate) {
+        void refresh();
+      }
+    });
+    return () => {
+      subscription.remove();
+    };
+  }, [refresh]);
 
   /** 写动作统一串行化：占锁 → 执行 → 释放，返回是否真的执行了。 */
   const runBusy = useCallback(async (task: () => Promise<void>): Promise<void> => {
@@ -325,7 +355,12 @@ export function useToday(options: UseTodayOptions = {}): TodayController {
     [refresh, resolveDriver, runBusy, snapshot],
   );
 
-  /** 落一条「书见于行」：成功后重取今日快照并通知宿主。 */
+  /**
+   * 落一条「书见于行」：成功后重取今日快照并通知宿主。
+   *
+   * M-14：积分到账与否由服务层按每日上限判定 —— 只有真拿到分才显示 `+5`，
+   * 封顶时如实说明「今日打卡积分已满」（记录照常落库）。
+   */
   const writeCheckin = useCallback(
     async (note: string): Promise<boolean> => {
       let saved = false;
@@ -335,15 +370,26 @@ export function useToday(options: UseTodayOptions = {}): TodayController {
           return;
         }
         try {
-          await writeBookActionCheckin(driver, note, { localDate: localDateOf() });
+          const result = await writeBookActionCheckin(driver, note, { localDate: localDateOf() });
           if (!mountedRef.current) {
             return;
           }
           saved = true;
-          showPillToast({
-            message: note.trim().length > 0 ? '已记进书见于行' : '今天也算落下了一笔',
-            kind: 'checkin',
-          });
+          if (result.awardedPoints > 0) {
+            showPillToast({
+              message: note.trim().length > 0 ? '已记进书见于行' : '今天也算落下了一笔',
+              kind: 'checkin',
+              points: '+5',
+            });
+          } else {
+            showPillToast({
+              message:
+                note.trim().length > 0
+                  ? '已记进书见于行（今日打卡积分已满）'
+                  : '今天也算落下了一笔（今日打卡积分已满）',
+              kind: 'checkin',
+            });
+          }
           await refresh();
           onChangedRef.current?.();
         } catch {

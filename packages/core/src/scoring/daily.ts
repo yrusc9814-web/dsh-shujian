@@ -253,10 +253,25 @@ export interface WeeklyScoreSummary {
   readonly weekEnd: string;
   readonly totalPoints: number;
   readonly studyDayCount: number;
+  /**
+   * 本周有效计分事件中「尚未被云端确认」的条数（M-13）。
+   *
+   * 需要调用方通过 `options.unackedEventIds` 提供未确认事件 id 集合
+   * （客户端从 `sync_outbox` / `server_seq IS NULL` 读出）；未提供时为 0。
+   * 这个数字与 `totalPoints` 严格互补：前者是「已计入的得分」，
+   * 后者诚实告诉用户「其中还有多少条在等确认」。
+   */
+  readonly unackedCount: number;
   /** 本周有效日汇总（日期升序）。 */
   readonly days: readonly DailyScoreDay[];
   /** 本周有效计分事件（保持 computeDailyScore 的原顺序）。 */
   readonly awards: readonly DailyScoreAward[];
+}
+
+/** `computeWeeklyScoreSummary` 选项。 */
+export interface WeeklyScoreSummaryOptions {
+  /** 尚未被云端确认的事件 id 集合（用于统计 `unackedCount`）。 */
+  readonly unackedEventIds?: ReadonlySet<string>;
 }
 
 /**
@@ -270,6 +285,7 @@ export interface WeeklyScoreSummary {
 export function computeWeeklyScoreSummary(
   events: readonly DailyScoreEvent[],
   weekStartLocalDate: string,
+  options: WeeklyScoreSummaryOptions = {},
 ): WeeklyScoreSummary {
   const normalizedWeekStart = toShanghaiWeekStart(weekStartLocalDate);
   if (normalizedWeekStart !== weekStartLocalDate) {
@@ -297,12 +313,22 @@ export function computeWeeklyScoreSummary(
     });
   }
 
+  const unackedEventIds = options.unackedEventIds;
+  const unackedCount =
+    unackedEventIds === undefined
+      ? 0
+      : awards.reduce(
+          (count, award) => (unackedEventIds.has(award.eventId) ? count + 1 : count),
+          0,
+        );
+
   const days = toSortedDays(dayTotals);
   return {
     weekStart: weekStartLocalDate,
     weekEnd,
     totalPoints,
     studyDayCount: days.length,
+    unackedCount,
     days,
     awards,
   };

@@ -825,8 +825,20 @@ export default function ShowcaseScreen(): React.JSX.Element {
   const [boot, setBoot] = useState<BootTiming | null>(null);
   const [sqlite, setSqlite] = useState<SqliteProbeResult | null>(null);
   const [sqliteRunning, setSqliteRunning] = useState(true);
+  /** 训练场命令式句柄：设置页保存/清除 AI Key 后立即刷新 key 状态（无需重启）。 */
+  const practiceRef = useRef<PracticeTabHandle>(null);
+  /** 今日页刷新令牌：收藏 / 打卡 / 阅读进度变化后递增，驱动 TodayTab 重读本机快照。 */
+  const [todayRefreshToken, setTodayRefreshToken] = useState(0);
+  /**
+   * M-15：书库内容真的变更（导入 / 升级 / 绑定题包 / 粘贴长文成功）后，立即让
+   * 今日页重读快照、训练页重读目录 —— 新内容绝不等下次手动下拉才出现。
+   */
+  const handleCatalogChanged = useCallback(() => {
+    setTodayRefreshToken((previous) => previous + 1);
+    void practiceRef.current?.refreshCatalog();
+  }, []);
   // 真实 SQLite 藏书 + 统一导入编排（非阻塞、可取消）。
-  const library = useLibrary();
+  const library = useLibrary({ onCatalogChanged: handleCatalogChanged });
   /** 详情页题包绑定进行中（用于防止重复点按与展示胶囊）。 */
   const [packBinding, setPackBinding] = useState(false);
   /**
@@ -834,10 +846,6 @@ export default function ShowcaseScreen(): React.JSX.Element {
    * token 每次递增，保证同一本书重复进入也会重新对齐。
    */
   const [practiceLaunch, setPracticeLaunch] = useState<PracticeLaunchRequest | null>(null);
-  /** 训练场命令式句柄：设置页保存/清除 AI Key 后立即刷新 key 状态（无需重启）。 */
-  const practiceRef = useRef<PracticeTabHandle>(null);
-  /** 今日页刷新令牌：收藏 / 打卡 / 阅读进度变化后递增，驱动 TodayTab 重读本机快照。 */
-  const [todayRefreshToken, setTodayRefreshToken] = useState(0);
   /** 设置页覆盖层（层级高于阅读器与单书详情，返回键只关它）。 */
   const [settingsOpen, setSettingsOpen] = useState(false);
   /** 收藏金句本覆盖层（层级同上）。 */
@@ -1013,6 +1021,11 @@ export default function ShowcaseScreen(): React.JSX.Element {
           showPillToast({ message: getErrorCopy('import.file_too_large').message, kind: 'poke' });
           return;
         }
+        // N-05：文件流读取失败同样温和提示，绝不留下未捕获拒绝。
+        if (picked.kind === 'read_failed') {
+          showPillToast({ message: getErrorCopy('import.corrupted_file').message, kind: 'poke' });
+          return;
+        }
         setPackBinding(true);
         await library.importPackBytesForBook(book.bookId, {
           fileName: picked.fileName,
@@ -1176,10 +1189,15 @@ export default function ShowcaseScreen(): React.JSX.Element {
     });
   }, []);
 
-  /** 抽屉保存打卡：真落库（action_checkins + sync_outbox 原子写），并让今日页立即重算连击与轻行动。 */
+  /**
+   * 抽屉保存打卡：真落库（`action_checkins` + `sync_outbox` 原子写）。
+   *
+   * M-15：必须 **await 落库完成** 后再递增刷新令牌 —— 否则今日页会在打卡写入前
+   * 就读库，读到旧的打卡数与旧得分，界面表现成「刚打完卡数字没变」。
+   */
   const handleCheckinNote = useCallback(
-    (note: string) => {
-      void library.saveCheckin(note);
+    async (note: string) => {
+      await library.saveCheckin(note);
       setTodayRefreshToken((previous) => previous + 1);
     },
     [library],
@@ -1199,6 +1217,11 @@ export default function ShowcaseScreen(): React.JSX.Element {
         }
         if (picked.kind === 'too_large') {
           showPillToast({ message: getErrorCopy('import.file_too_large').message, kind: 'poke' });
+          return;
+        }
+        // N-05：系统文件流读取失败（损坏 / 权限被收回）时温和提示，绝不留下未捕获拒绝。
+        if (picked.kind === 'read_failed') {
+          showPillToast({ message: getErrorCopy('import.corrupted_file').message, kind: 'poke' });
           return;
         }
         if (kind === 'epub') {
@@ -1500,6 +1523,8 @@ export default function ShowcaseScreen(): React.JSX.Element {
             session={reader.session}
             request={reader.request}
             mode={readerMode}
+            // 设置页 / 新建抽屉盖住阅读器时暂停前台计时（进入暂停瞬间会 flush 已攒秒数）。
+            paused={settingsOpen || createSheetOpen}
             onClose={reader.close}
             onPaperThemeChange={handleReaderPaperThemeChange}
             onPanelChange={setReaderPanelOpen}

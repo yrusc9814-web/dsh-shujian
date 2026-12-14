@@ -41,6 +41,7 @@ import {
   listPracticeScopeBooks,
   listReviewQueue,
   loadOrStartPracticeSession,
+  restorePracticeSession,
   savePracticeDraft,
   setReviewControl as persistReviewControl,
   submitObjectiveAttempt,
@@ -130,7 +131,13 @@ export interface PracticeController {
   /** 主动清掉上一题的简评失败提示（翻题 / 切换模式时调用，避免跨题残留）。 */
   readonly clearGradeFailure: () => void;
   /** 保存当前主观题草稿（防抖由 UI 层做；空文本清草稿）。 */
-  readonly saveDraft: (input: { bookId: string; questionId: string; text: string }) => Promise<void>;
+  readonly saveDraft: (input: {
+    /** 写入时那一轮的会话 id（M-09：与当前会话不一致会被直接丢弃）。 */
+    readonly sessionId?: string;
+    readonly bookId: string;
+    readonly questionId: string;
+    readonly text: string;
+  }) => Promise<void>;
   /** 提交主观题 AI 简评；成功后自动原子落库。返回 null = 失败（已写入 gradeFailure）。 */
   readonly gradeSubjective: (options?: {
     /** UI 输入框的实时文本；缺省回落到快照里的已落库草稿。 */
@@ -257,6 +264,12 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
    * 前者防「同一场并发写两次」。
    */
   const roleplaySaveInFlightRef = useRef<string | null>(null);
+  /**
+   * 会话代数（M-09）：`setScopeBookId` / `ensureSession` / `startDueReviewSession`
+   * 入口先递增，`await` 返回后若代数已变（用户切书 / 又开了一轮）就直接丢弃结果，
+   * 绝不把旧作用域的组卷结果写进新界面，也绝不让它去改 `busy`。
+   */
+  const sessionGenerationRef = useRef(0);
 
   /** 当前停留题的归属键（用于判断异步回包是否仍属于这题）。 */
   const currentOwnerKey = useCallback((): string | null => {
@@ -291,6 +304,9 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
    * 为什么不能直接 `applySession`：AI 简评要等网络往返，期间用户可能已翻页 /
    * 切换作用域 / 开了新一轮；若把旧快照整份盖回去，游标会被拽回原题。
    * 因此只接受「同一会话、且回包更新」的快照，否则丢弃。
+   *
+   * M-09：优先按单调 `revision` 拒绝陈旧回包（同一毫秒的乱序回包也能被挡住），
+   * 同 revision 时再按 `updatedAtMs` 兜底。
    */
   const mergeSnapshot = useCallback(
     (nextSnapshot: PracticeSessionSnapshot): void => {
@@ -298,7 +314,12 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
       if (latest === null || latest.snapshot.sessionId !== nextSnapshot.sessionId) {
         return;
       }
-      if (nextSnapshot.updatedAtMs < latest.snapshot.updatedAtMs) {
+      const nextRevision = nextSnapshot.revision ?? 0;
+      const latestRevision = latest.snapshot.revision ?? 0;
+      if (nextRevision < latestRevision) {
+        return;
+      }
+      if (nextRevision === latestRevision && nextSnapshot.updatedAtMs < latest.snapshot.updatedAtMs) {
         return;
       }
       applySession({ ...latest, snapshot: nextSnapshot });
@@ -315,6 +336,10 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
       const abort = roleplayAbortRef.current;
       roleplayAbortRef.current = null;
       abort?.abort();
+      // N-06b：在飞的主观题 AI 简评同样必须中止，避免卸载后回写 / 白耗流量。
+      gradeAbortRef.current?.abort();
+      gradeAbortRef.current = null;
+      gradeOwnerRef.current = null;
     };
   }, []);
 
@@ -467,7 +492,16 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
     abort?.abort();
   }, []);
 
-  // 首次挂载：加载书目与卡组、错题复习队列，并恢复既有未完成会话（若有）。
+  // 首次挂载：加载书目与卡组、错题复习队列；会话恢复严格区分「被动 / 主动」。
+  //
+  // M-08：从底栏直接进训练页（`initialScopeBookId == null`）只能**被动恢复**
+  // `restorePracticeSession` —— 绝不调用组卷入口，否则会把单书未完成会话
+  // 覆盖成「全部藏书新卷」。
+  //
+  // M-09：单书详情页「直接刷题」（`initialScopeBookId` 非空）时，`PracticeScreen`
+  // 的 request effect 已经直接 `bootQuiz` → `ensureSession` 负责组卷 / 恢复；
+  // 这里再组一次就是双组卷竞态（后到的回包可能覆盖先到的会话），因此挂载路径
+  // 对主动进入只加载目录，绝不重复组卷。
   useEffect(() => {
     void (async () => {
       await loadCards(scopeBookId);
@@ -480,13 +514,26 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
       if (driver === null) {
         return;
       }
+      // 主动进入（单书「直接刷题」）：组卷由 request effect 唯一负责。
+      if (options.initialScopeBookId != null) {
+        return;
+      }
       try {
-        const restored = await loadOrStartPracticeSession(driver, {
-          scopeBookId,
-          localDate: localDateOf(),
-        });
-        if (mountedRef.current && restored !== null) {
-          applySession(restored);
+        const restored = await restorePracticeSession(driver);
+        if (!mountedRef.current || restored === null) {
+          return;
+        }
+        applySession(restored);
+        // 快照自带的作用域与当前（默认全部藏书）不一致时，界面必须对齐到快照，
+        // 并按该书作用域重新加载卡组 / 复习队列 / 对练。
+        const restoredScope = restored.snapshot.scopeBookId;
+        const scopeChanged = restoredScope !== scopeBookIdRef.current;
+        scopeBookIdRef.current = restoredScope;
+        setScopeBookIdState(restoredScope);
+        if (scopeChanged) {
+          void loadCards(restoredScope);
+          void loadReviewQueue(restoredScope);
+          void loadRoleplay(restoredScope);
         }
       } catch {
         // 会话恢复失败不影响卡组浏览：进入问答模式时会再尝试一次。
@@ -527,6 +574,8 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
 
   const setScopeBookId = useCallback(
     (bookId: string | null) => {
+      // 切书即让所有在途组卷结果失效（代数递增）。
+      sessionGenerationRef.current += 1;
       const next = bookId !== null && bookId.trim().length > 0 ? bookId.trim() : null;
       // 切书即放弃当前对练：abort 在途请求 + 失效迟到回包，零落库。
       invalidateRoleplay();
@@ -557,8 +606,9 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
       readonly forceNew?: boolean;
       readonly seedQuestions?: readonly PracticeQuestionKey[];
     } = {}): Promise<PracticeSession | null> => {
+      const gen = ++sessionGenerationRef.current;
       const driver = await resolveDriver();
-      if (!mountedRef.current) {
+      if (!mountedRef.current || gen !== sessionGenerationRef.current) {
         return null;
       }
       if (driver === null) {
@@ -580,7 +630,8 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
           forceNew: request.forceNew === true,
           ...(seedQuestions.length > 0 ? { seedQuestions } : {}),
         });
-        if (!mountedRef.current) {
+        // 代数不一致（用户已切书 / 又点了一次组卷）：丢弃结果，绝不覆盖新状态。
+        if (!mountedRef.current || gen !== sessionGenerationRef.current) {
           return null;
         }
         if (next === null) {
@@ -599,12 +650,12 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
         }
         return next;
       } catch {
-        if (mountedRef.current) {
+        if (mountedRef.current && gen === sessionGenerationRef.current) {
           showPillToast({ message: '组卷失败，稍后再试一次。', kind: 'poke' });
         }
         return null;
       } finally {
-        if (mountedRef.current) {
+        if (mountedRef.current && gen === sessionGenerationRef.current) {
           setBusy(false);
         }
       }
@@ -648,6 +699,51 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
     scopeBookIdRef.current = scopeBookId;
   }, [scopeBookId]);
 
+  /**
+   * 题包中途热升级导致旧会话失效（M-10）。
+   *
+   * 落库层抛出的是带「练习途中更新了」的清晰错误：这类失败绝不能当成普通
+   * 写库失败静默吞掉 —— 用户面前的题已经和快照不是同一道题了。
+   */
+  const isStaleSessionError = useCallback((error: unknown): boolean => {
+    return error instanceof Error && error.message.includes('在练习途中更新了');
+  }, []);
+
+  /**
+   * 从失效会话中恢复（M-10）。
+   *
+   * 丢弃当前会话、温和提示、并按当前作用域重新拉取（恢复优先，失败才新组卷）。
+   */
+  const recoverFromStaleSession = useCallback(async (): Promise<void> => {
+    showPillToast({
+      message: '这组题在练习途中更新了，已为你重新准备',
+      kind: 'poke',
+    });
+    applySession(null);
+    const driver = await resolveDriver();
+    if (!mountedRef.current || driver === null) {
+      return;
+    }
+    const gen = ++sessionGenerationRef.current;
+    try {
+      const next = await loadOrStartPracticeSession(driver, {
+        scopeBookId: scopeBookIdRef.current,
+        localDate: localDateOf(),
+      });
+      if (!mountedRef.current || gen !== sessionGenerationRef.current) {
+        return;
+      }
+      if (next === null) {
+        return;
+      }
+      applySession(next);
+      void loadCards(scopeBookIdRef.current);
+      void refreshReviewQueue();
+    } catch {
+      // 恢复失败保持空会话：用户可手动再点「开始微练」。
+    }
+  }, [applySession, loadCards, refreshReviewQueue, resolveDriver]);
+
   const markUnderstood = useCallback(
     async (card: PracticeCardRef): Promise<boolean> => {
       const driver = await resolveDriver();
@@ -664,6 +760,8 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
         });
         if (result.updated) {
           await loadCards(scopeBookIdRef.current);
+          // M-15：领悟卡数变化会直接改今日页「累计领悟卡数」，宿主必须立即刷新。
+          onAttemptSavedRef.current?.();
         }
         return result.updated;
       } catch {
@@ -712,9 +810,14 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
           void refreshReviewQueue();
         }
         return result;
-      } catch {
+      } catch (error) {
         if (mountedRef.current) {
-          showPillToast({ message: '这道题没能记下，稍后再试一次。', kind: 'poke' });
+          // M-10：题包中途热升级导致旧会话失效时，给出温和提示并刷新当前会话。
+          if (isStaleSessionError(error)) {
+            await recoverFromStaleSession();
+          } else {
+            showPillToast({ message: '这道题没能记下，稍后再试一次。', kind: 'poke' });
+          }
         }
         return null;
       } finally {
@@ -723,7 +826,7 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
         }
       }
     },
-    [applySession, refreshReviewQueue, resolveDriver, session],
+    [applySession, recoverFromStaleSession, refreshReviewQueue, resolveDriver, session],
   );
 
   const goNext = useCallback(async (): Promise<void> => {
@@ -771,11 +874,25 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
     }
   }, [applySession, resolveDriver, session]);
 
-  /** 保存主观题草稿（空文本清草稿）；成功后静默合并快照，不触发 onAttemptSaved。 */
+  /**
+   * 保存主观题草稿（空文本清草稿）；成功后静默合并快照，不触发 onAttemptSaved。
+   *
+   * M-09：调用方必须带上「写入时那一轮的 sessionId」。若它与控制器当前会话
+   * 不一致，说明期间已开新一轮 —— 直接丢弃，绝不把上一轮的文字写进新会话。
+   */
   const saveDraft = useCallback(
-    async (input: { bookId: string; questionId: string; text: string }): Promise<void> => {
+    async (input: {
+      readonly sessionId?: string;
+      readonly bookId: string;
+      readonly questionId: string;
+      readonly text: string;
+    }): Promise<void> => {
       const current = sessionRef.current;
       if (current === null) {
+        return;
+      }
+      const targetSessionId = input.sessionId ?? current.snapshot.sessionId;
+      if (targetSessionId !== current.snapshot.sessionId) {
         return;
       }
       const driver = await resolveDriver();
@@ -784,7 +901,7 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
       }
       try {
         const next = await savePracticeDraft(driver, {
-          sessionId: current.snapshot.sessionId,
+          sessionId: targetSessionId,
           bookId: input.bookId,
           questionId: input.questionId,
           text: input.text,
@@ -929,14 +1046,26 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
       void refreshReviewQueue();
       onAttemptSavedRef.current?.();
       return outcome;
-    } catch {
+    } catch (error) {
       // AI 结果已拿到但落库失败：不写 gradeFailure（那代表 AI 失败），只温和提示。
       if (mountedRef.current) {
-        showPillToast({ message: '简评结果没能记下，稍后再试一次。', kind: 'poke' });
+        if (isStaleSessionError(error)) {
+          await recoverFromStaleSession();
+        } else {
+          showPillToast({ message: '简评结果没能记下，稍后再试一次。', kind: 'poke' });
+        }
       }
       return null;
     }
-  }, [currentOwnerKey, mergeSnapshot, refreshReviewQueue, resolveDriver, resolveLiveAnswer]);
+  }, [
+    currentOwnerKey,
+    isStaleSessionError,
+    mergeSnapshot,
+    recoverFromStaleSession,
+    refreshReviewQueue,
+    resolveDriver,
+    resolveLiveAnswer,
+  ]);
 
   const cancelGrading = useCallback((): void => {
     gradeAbortRef.current?.abort();
@@ -988,14 +1117,25 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
         void refreshReviewQueue();
         onAttemptSavedRef.current?.();
         return result;
-      } catch {
+      } catch (error) {
         if (mountedRef.current) {
-          showPillToast({ message: '这道题没能记下，稍后再试一次。', kind: 'poke' });
+          if (isStaleSessionError(error)) {
+            await recoverFromStaleSession();
+          } else {
+            showPillToast({ message: '这道题没能记下，稍后再试一次。', kind: 'poke' });
+          }
         }
         return null;
       }
     },
-    [mergeSnapshot, refreshReviewQueue, resolveDriver, resolveLiveAnswer],
+    [
+      isStaleSessionError,
+      mergeSnapshot,
+      recoverFromStaleSession,
+      refreshReviewQueue,
+      resolveDriver,
+      resolveLiveAnswer,
+    ],
   );
 
   /** 暂停 / 恢复某题的复习计划；成功后刷新队列，异常温和提示。 */
@@ -1019,6 +1159,8 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
         });
         if (result.updated) {
           void refreshReviewQueue();
+          // M-15：暂停 / 恢复会改「到期复习数」，宿主必须立即重算今日页。
+          onAttemptSavedRef.current?.();
           return 'updated';
         }
         return 'unchanged';
@@ -1034,7 +1176,11 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
 
   /** 一键开启「只练到期错题」会话；今天没有到期错题时温和提示并返回 null。 */
   const startDueReviewSession = useCallback(async (): Promise<PracticeSession | null> => {
+    const gen = ++sessionGenerationRef.current;
     const driver = await resolveDriver();
+    if (!mountedRef.current || gen !== sessionGenerationRef.current) {
+      return null;
+    }
     if (driver === null) {
       showPillToast({ message: '本地书房还没有准备好，稍后再试一次。', kind: 'poke' });
       return null;
@@ -1046,7 +1192,7 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
         forceNew: true,
         dueOnly: true,
       });
-      if (!mountedRef.current) {
+      if (!mountedRef.current || gen !== sessionGenerationRef.current) {
         return null;
       }
       if (next === null) {
@@ -1056,7 +1202,7 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
       applySession(next);
       return next;
     } catch {
-      if (mountedRef.current) {
+      if (mountedRef.current && gen === sessionGenerationRef.current) {
         showPillToast({ message: '组卷失败，稍后再试一次。', kind: 'poke' });
       }
       return null;

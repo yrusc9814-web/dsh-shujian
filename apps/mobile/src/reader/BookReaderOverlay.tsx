@@ -101,6 +101,7 @@ import {
   clampChapterIndex,
   clampParagraphIndex,
   clampReaderFontSize,
+  resolveChapterSlotIndex,
   resolvePersistParagraphIndex,
   resolveReaderEntry,
   stepReaderFontSize,
@@ -111,7 +112,7 @@ import {
   ParagraphActionsPanel,
   type ReaderParagraphTarget,
 } from './reader-panels';
-import { shouldFlushReadingSeconds } from './reader-timer';
+import { shouldFlushReadingSeconds, listPendingSecondsBuckets, shouldRolloverReadingDate } from './reader-timer';
 
 /** 三档纸色展示顺序与中文标签。 */
 const PAPER_OPTIONS: readonly { readonly key: ReaderPaperKey; readonly label: string }[] = [
@@ -168,6 +169,13 @@ export interface BookReaderOverlayProps {
    * 缺省时抽屉自己收起并提示。
    */
   readonly onNavigateToSettings?: () => void;
+  /**
+   * 阅读器被上层覆盖层（设置页 / 新建抽屉）遮住时置 true。
+   *
+   * 被遮住期间停止前台秒数累计并立即 flush 一次已攒秒数：既不会把「其实没在读」
+   * 的时间算进有效阅读，也不会在退出前丢掉最后几秒。
+   */
+  readonly paused?: boolean;
 }
 
 /** 面板种类。 */
@@ -306,6 +314,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       onPanelChange,
       onHighlightsChanged,
       onNavigateToSettings,
+      paused = false,
     },
     ref,
   ) {
@@ -316,18 +325,25 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       () => resolveReaderEntry(request, session.progress, chapters),
       [chapters, request, session.progress],
     );
-    const initialChapterIndex = clampChapterIndex(entry.chapterIndex, chapters.length);
+    /**
+     * 数组槽位（`0..chapters.length - 1`）：只用于「取当前章 / 上一章 / 下一章 /
+     * 目录高亮 / 末章判定」，绝不能当成真实章号落库。
+     */
+    const initialChapterSlot = entry.slotIndex;
     const initialParagraphIndex = clampParagraphIndex(
       entry.paragraphIndex,
-      chapters[initialChapterIndex]?.paragraphCount ?? 0,
+      chapters[initialChapterSlot]?.paragraphCount ?? 0,
     );
     const isPreview = mode === 'evidence_preview';
     /** 查阅模式的目标段落：只在这个段位上画依据标识。 */
     const evidenceParagraphIndex = isPreview ? initialParagraphIndex : null;
+    /** 查阅模式目标章的**真实章号**（稀疏章号下绝不能拿数组槽位比对）。 */
+    const evidenceChapterIndex = isPreview ? entry.chapterIndex : null;
     const evidenceQuote = request.kind === 'evidence' ? request.evidenceQuote : undefined;
     const evidenceReturnLabel = request.kind === 'evidence' ? request.returnLabel : undefined;
 
-    const [chapterIndex, setChapterIndex] = useState(initialChapterIndex);
+    /** 当前章节数组槽位（持久化里的真实章号必须经 `resolveChapterSlotIndex` 换算）。 */
+    const [chapterSlot, setChapterSlot] = useState(initialChapterSlot);
     const [paragraphIndex, setParagraphIndex] = useState(initialParagraphIndex);
     const [panel, setPanel] = useState<ReaderPanel>('none');
     const [paperKey, setPaperKey] = useState<ReaderPaperKey>(session.preferences.paperTheme);
@@ -370,11 +386,11 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
     }, []);
 
     const paperTheme = readerPaperThemes[paperKey];
-    const chapter = chapters[chapterIndex];
-    const isLastChapter = chapterIndex >= chapters.length - 1;
+    const chapter = chapters[chapterSlot];
+    const isLastChapter = chapterSlot >= chapters.length - 1;
 
     const listRef = useRef<FlatList<ParagraphItem>>(null);
-    const chapterIndexRef = useRef(chapterIndex);
+    const chapterSlotRef = useRef(chapterSlot);
     const paragraphIndexRef = useRef(paragraphIndex);
     const offsetRef = useRef(entry.restoreScrollOffset);
     const restoreTargetRef = useRef(entry.restoreScrollOffset);
@@ -390,7 +406,27 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
     const progressQueueRef = useRef<Promise<void>>(Promise.resolve());
     const closedRef = useRef(false);
     const mountedRef = useRef(true);
-    const secondsRef = useRef({ pending: 0, known: 0, flushing: false, rewarded: false });
+    /**
+     * 前台有效阅读秒数状态（M-11）。
+     *
+     * - `pendingByDate` 按设备本地日历日分桶：熬夜跨过 00:00 后昨天的残余秒数仍
+     *   记在昨天，绝不错记到今天；
+     * - `known` / `rewarded` 永远描述 `activeDate` 这一天的累计与领奖状态；
+     * - `flushPromise` 单飞：同一时刻最多一轮排空在飞，后续调用在轮末继续排空。
+     */
+    const secondsRef = useRef<{
+      pendingByDate: Map<string, number>;
+      activeDate: string;
+      known: number;
+      rewarded: boolean;
+      flushPromise: Promise<void> | null;
+    }>({
+      pendingByDate: new Map<string, number>(),
+      activeDate: formatDeviceLocalDate(),
+      known: 0,
+      rewarded: false,
+      flushPromise: null,
+    });
     /** 卸载兜底 flush 用的稳定引用（卸载清理里不能依赖 useCallback 的最新绑定）。 */
     const flushSecondsRef = useRef<() => Promise<void>>(async () => {});
     const paperKeyRef = useRef(paperKey);
@@ -402,21 +438,21 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       readonly paragraphCount: number;
       readonly isLast: boolean;
     }>({
-      paragraphCount: chapters[chapterIndex]?.paragraphCount ?? 0,
-      isLast: chapterIndex >= chapters.length - 1,
+      paragraphCount: chapters[chapterSlot]?.paragraphCount ?? 0,
+      isLast: chapterSlot >= chapters.length - 1,
     });
     useEffect(() => {
       chapterRef.current = {
-        paragraphCount: chapters[chapterIndex]?.paragraphCount ?? 0,
-        isLast: chapterIndex >= chapters.length - 1,
+        paragraphCount: chapters[chapterSlot]?.paragraphCount ?? 0,
+        isLast: chapterSlot >= chapters.length - 1,
       };
       // 换章后「已到全书末尾」必须重新判定（只有末章才可能为真）。
       reachedEndRef.current = false;
-    }, [chapterIndex, chapters]);
+    }, [chapterSlot, chapters]);
 
     useEffect(() => {
-      chapterIndexRef.current = chapterIndex;
-    }, [chapterIndex]);
+      chapterSlotRef.current = chapterSlot;
+    }, [chapterSlot]);
     useEffect(() => {
       paragraphIndexRef.current = paragraphIndex;
     }, [paragraphIndex]);
@@ -438,12 +474,17 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       if (driver === null) {
         return;
       }
+      // 落库查询一律用当前章节的真实章号（稀疏章号下绝不能拿数组槽位当章号）。
+      const slotChapter = chapters[chapterSlotRef.current];
+      if (slotChapter === undefined) {
+        return;
+      }
       const token = highlightReloadTokenRef.current + 1;
       highlightReloadTokenRef.current = token;
       try {
         const result = await listChapterHighlights(driver, {
           bookId: session.bookId,
-          chapterIndex: chapterIndexRef.current,
+          chapterIndex: slotChapter.chapterIndex,
         });
         if (!mountedRef.current || token !== highlightReloadTokenRef.current) {
           return;
@@ -471,14 +512,14 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       } catch {
         // 读取失败不打断阅读：下一次换章 / 写入成功会重新拉取。
       }
-    }, [session.bookId]);
+    }, [chapters, session.bookId]);
 
     useEffect(() => {
       setChapterNotes(null);
       setSummaryHintDismissed(false);
       setParagraphTarget(null);
       void reloadChapterNotes();
-    }, [chapterIndex, reloadChapterNotes]);
+    }, [chapterSlot, reloadChapterNotes]);
 
     /** 按段落下标建索引：精确挂载划线（同段多条时取最早一条，其余进汇总）。 */
     const anchoredByParagraph = useMemo(() => {
@@ -713,7 +754,8 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
           return;
         }
         setParagraphTarget({
-          chapterIndex: chapterIndexRef.current,
+          // 落库身份必须是真实章号（段落面板后续的划线写入全靠它）。
+          chapterIndex: chapters[chapterSlotRef.current]?.chapterIndex ?? 0,
           paragraphIndex: index,
           quote,
           highlight: anchoredByParagraph.get(index) ?? null,
@@ -722,7 +764,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
         setConfirmReset(false);
         onPanelChange?.(true);
       },
-      [anchoredByParagraph, isPreview, onPanelChange],
+      [anchoredByParagraph, chapters, isPreview, onPanelChange],
     );
 
     /* ---------------- AI 伴读（按需抽屉，零网络请求读设置） ---------------- */
@@ -814,10 +856,10 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
         }
 
         // 上下文只取当前章的前后相邻段（不进正文全文搜索，不跨章）。
-        const chapterParagraphs =
-          chapters[clampChapterIndex(target.chapterIndex, chapters.length)]?.paragraphs ?? [];
-        const chapterTitle =
-          chapters[clampChapterIndex(target.chapterIndex, chapters.length)]?.title ?? '';
+        // `target.chapterIndex` 是真实章号：先换算数组槽位再取正文。
+        const targetSlot = resolveChapterSlotIndex(chapters, target.chapterIndex);
+        const chapterParagraphs = chapters[targetSlot]?.paragraphs ?? [];
+        const chapterTitle = chapters[targetSlot]?.title ?? '';
 
         let outcome: AiCompanionOutcome;
         try {
@@ -1016,19 +1058,25 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       if (driver === null) {
         return progressQueueRef.current;
       }
+      // M-12：在「排队那一刻」同步捕获真实章号与轮次，绝不能在异步回调里
+      // 才去读 ref —— 否则 reset 前排队的旧滚动保存会偷拿到 reset 后的新 epoch，
+      // 把旧章进度写回新轮次。
+      const capturedSlot = chapterSlotRef.current;
+      const capturedChapter = chapters[capturedSlot];
       const snapshot = {
-        chapterIndex: chapterIndexRef.current,
+        chapterIndex: capturedChapter?.chapterIndex ?? 0,
+        // 末章判定按数组槽位（稀疏章号下真实章号不能直接比较长度）。
+        slotIndex: capturedSlot,
         paragraphIndex: paragraphIndexRef.current,
         offset: offsetRef.current,
         reachedBookEnd: reachedEndRef.current,
+        resetEpoch: epochRef.current,
       };
-      const chapterParagraphs =
-        chapters[clampChapterIndex(snapshot.chapterIndex, chapters.length)]?.paragraphCount ?? 0;
       const persistParagraphIndex = resolvePersistParagraphIndex({
-        chapterIndex: snapshot.chapterIndex,
+        chapterIndex: snapshot.slotIndex,
         chapterCount: chapters.length,
         paragraphIndex: snapshot.paragraphIndex,
-        paragraphCount: chapterParagraphs,
+        paragraphCount: capturedChapter?.paragraphCount ?? 0,
         reachedBookEnd: snapshot.reachedBookEnd,
       });
       progressQueueRef.current = progressQueueRef.current.then(async () => {
@@ -1040,7 +1088,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
             localScrollOffset: snapshot.offset,
             localDate: formatDeviceLocalDate(),
             mode: modeRef.current,
-            resetEpoch: epochRef.current,
+            resetEpoch: snapshot.resetEpoch,
             nowMs: Date.now(),
           });
         } catch {
@@ -1048,7 +1096,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
         }
       });
       return progressQueueRef.current;
-    }, [chapters.length, session.bookId]);
+    }, [chapters, session.bookId]);
 
     const scheduleScrollFlush = useCallback(() => {
       // 只读查阅：滚动只改内存偏移，绝不排队写库（数据库层也有硬拦截，这里是第一道）。
@@ -1064,38 +1112,91 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       }, SCROLL_FLUSH_MS);
     }, [queueProgressSave]);
 
-    /* ---------------- 有效阅读计时 ---------------- */
-    const flushSeconds = useCallback(async (): Promise<void> => {
+    /* ---------------- 有效阅读计时（M-11：按自然日分桶 + 单飞排空） ---------------- */
+    /**
+     * 排空待写秒数。
+     *
+     * 关键语义：
+     * - 按本地日历日逐桶写库：跨过 00:00 后昨天的残余秒数仍记在昨天；
+     * - 单飞：同一时刻最多一轮排空在飞；期间的调用会**等待**当前轮，再继续排空
+     *   期间新攒下的桶，因此 `await flushSeconds()` 返回时所有已攒秒数 100% 落盘；
+     * - 某桶写失败时把该桶秒数退回原桶，下一次 tick 再试（绝不丢秒）。
+     */
+    const flushSeconds = useCallback((): Promise<void> => {
       const driver = getMobileDatabase();
-      const state = secondsRef.current;
       if (driver === null || modeRef.current !== 'reading') {
-        return;
+        return Promise.resolve();
       }
-      if (state.flushing || state.pending <= 0) {
-        return;
-      }
-      const delta = state.pending;
-      state.pending = 0;
-      state.flushing = true;
-      try {
-        const result = await recordActiveReadingTime(driver, {
-          bookId: session.bookId,
-          localDate: formatDeviceLocalDate(),
-          deltaSeconds: delta,
-          nowMs: Date.now(),
-        });
-        state.known = result.activeSeconds;
-        // 当日已领奖：后续前台计时回到 5 秒批处理，不再每秒写库。
-        state.rewarded = result.clientEventId !== null;
-        if (result.newlyRewarded) {
-          showPillToast({ message: '今日有效阅读满三分钟', kind: 'score', points: '+2' });
+      const state = secondsRef.current;
+      const run = async (): Promise<void> => {
+        // 循环排空：每圈把桶按日期升序快照（纯函数），逐桶写；期间新攒的秒数会落到
+        // 桶里，由同一圈之后的下一圈继续排空（因此 await 返回时已攒秒数全部落盘）。
+        for (;;) {
+          const buckets = listPendingSecondsBuckets(state.pendingByDate);
+          if (buckets.length === 0) {
+            state.pendingByDate.clear();
+            return;
+          }
+          let failed = false;
+          for (const { date: bucketDate, seconds: delta } of buckets) {
+            // 先从桶里扣除，失败时再退回（期间新 tick 累加的秒数不会被覆盖）。
+            const remaining = (state.pendingByDate.get(bucketDate) ?? 0) - delta;
+            if (remaining > 0) {
+              state.pendingByDate.set(bucketDate, remaining);
+            } else {
+              state.pendingByDate.delete(bucketDate);
+            }
+            try {
+              const result = await recordActiveReadingTime(driver, {
+                bookId: session.bookId,
+                localDate: bucketDate,
+                deltaSeconds: delta,
+                nowMs: Date.now(),
+              });
+              // 只有当前自然日桶的返回结果才代表「今天」的累计与领奖状态。
+              if (bucketDate === state.activeDate) {
+                state.known = result.activeSeconds;
+                state.rewarded = result.clientEventId !== null;
+              }
+              if (result.newlyRewarded) {
+                showPillToast({ message: '今日有效阅读满三分钟', kind: 'score', points: '+2' });
+              }
+            } catch {
+              // 写失败：把秒数退回该日期桶，并结束本轮（避免死循环重试）。
+              failed = true;
+              state.pendingByDate.set(
+                bucketDate,
+                (state.pendingByDate.get(bucketDate) ?? 0) + delta,
+              );
+            }
+          }
+          if (failed) {
+            return;
+          }
         }
-      } catch {
-        // 计时写失败：把秒数放回待写池，下一次 tick 再试。
-        state.pending += delta;
-      } finally {
-        state.flushing = false;
+      };
+      const settle = (promise: Promise<void>): Promise<void> => {
+        const tracked = promise.then(
+          () => {
+            if (state.flushPromise === tracked) {
+              state.flushPromise = null;
+            }
+          },
+          () => {
+            if (state.flushPromise === tracked) {
+              state.flushPromise = null;
+            }
+          },
+        );
+        state.flushPromise = tracked;
+        return tracked;
+      };
+      if (state.flushPromise !== null) {
+        // 已有排空在飞：等它结束后再跑一轮，保证调用方 await 到「全部落盘」。
+        const tail = state.flushPromise.then(run, run);
+        return settle(tail);
       }
+      return settle(run());
     }, [session.bookId]);
 
     useEffect(() => {
@@ -1162,10 +1263,10 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
 
     /* ---------------- 越界守卫：章节数据变化时钳制 ---------------- */
     useEffect(() => {
-      const clamped = clampChapterIndex(chapterIndexRef.current, chapters.length);
-      if (clamped !== chapterIndexRef.current) {
-        chapterIndexRef.current = clamped;
-        setChapterIndex(clamped);
+      const clamped = clampChapterIndex(chapterSlotRef.current, chapters.length);
+      if (clamped !== chapterSlotRef.current) {
+        chapterSlotRef.current = clamped;
+        setChapterSlot(clamped);
         paragraphIndexRef.current = 0;
         setParagraphIndex(0);
       }
@@ -1181,9 +1282,9 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       void queueProgressSave();
     }, [queueProgressSave]);
 
-    /* ---------------- 前台秒数 tick ---------------- */
+    /* ---------------- 前台秒数 tick（含跨零点自然日分桶） ---------------- */
     useEffect(() => {
-      if (mode !== 'reading' || !appActive) {
+      if (mode !== 'reading' || !appActive || paused) {
         return undefined;
       }
       let lastTick = Date.now();
@@ -1195,11 +1296,33 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
         }
         lastTick += elapsed * 1000;
         const state = secondsRef.current;
-        state.pending += elapsed;
+        // 跨零点（熬夜读过 00:00）：切到新自然日桶，今天的累计 / 领奖状态重新对齐。
+        const today = formatDeviceLocalDate(new Date(now));
+        if (shouldRolloverReadingDate(state.activeDate, today)) {
+          state.activeDate = today;
+          state.known = 0;
+          state.rewarded = false;
+          const driver = getMobileDatabase();
+          if (driver !== null) {
+            void readDailyReadingState(driver, today)
+              .then((daily) => {
+                // 对齐期间又跨了一天：丢弃过期回包。
+                if (state.activeDate !== today) {
+                  return;
+                }
+                state.known = daily.activeSeconds;
+                state.rewarded = daily.rewardClientEventId !== null;
+              })
+              .catch(() => {
+                // 读不到就按 0 起算；写库时服务层仍会读真实累计。
+              });
+          }
+        }
+        state.pendingByDate.set(today, (state.pendingByDate.get(today) ?? 0) + elapsed);
         // 领奖前：跨过 180 秒门槛的那一秒立即 flush；已领奖：回到 5 秒批处理，绝不每秒写库。
         if (
           shouldFlushReadingSeconds({
-            pending: state.pending,
+            pending: state.pendingByDate.get(state.activeDate) ?? 0,
             known: state.known,
             rewarded: state.rewarded,
           })
@@ -1210,7 +1333,16 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       return () => {
         clearInterval(interval);
       };
-    }, [appActive, flushSeconds, mode]);
+    }, [appActive, flushSeconds, mode, paused]);
+
+    /* ---------------- 被上层覆盖层遮住：暂停计时并立刻落盘已攒秒数 ---------------- */
+    useEffect(() => {
+      if (!paused) {
+        return;
+      }
+      // 进入暂停瞬间 flush 一次：这段时间不该再算阅读，但已攒的秒数必须落盘。
+      void flushSecondsRef.current();
+    }, [paused]);
 
     /* ---------------- 退出 ---------------- */
     const requestExit = useCallback(() => {
@@ -1253,16 +1385,16 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
 
     useImperativeHandle(ref, () => ({ requestExit, closePanel }), [closePanel, requestExit]);
 
-    /* ---------------- 章节切换 ---------------- */
+    /* ---------------- 章节切换（按数组槽位） ---------------- */
     const goToChapter = useCallback(
-      (nextIndex: number) => {
-        const clamped = clampChapterIndex(nextIndex, chapters.length);
-        if (clamped === chapterIndexRef.current) {
+      (nextSlot: number) => {
+        const clamped = clampChapterIndex(nextSlot, chapters.length);
+        if (clamped === chapterSlotRef.current) {
           return;
         }
         // 先落盘旧章与偏移，再把续读位置推到新章首。
         void queueProgressSave();
-        chapterIndexRef.current = clamped;
+        chapterSlotRef.current = clamped;
         paragraphIndexRef.current = 0;
         offsetRef.current = 0;
         restoreTargetRef.current = 0;
@@ -1273,21 +1405,21 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
           paragraphCount: chapters[clamped]?.paragraphCount ?? 0,
           isLast: clamped >= chapters.length - 1,
         };
-        setChapterIndex(clamped);
+        setChapterSlot(clamped);
         setParagraphIndex(0);
         setPanel('none');
         setConfirmReset(false);
-        // 换章由下方 `chapterIndex` effect 统一取消在飞伴读请求并清空伴读态。
+        // 换章由下方 `chapterSlot` effect 统一取消在飞伴读请求并清空伴读态。
         onPanelChange?.(false);
         void queueProgressSave();
       },
-      [chapters.length, onPanelChange, queueProgressSave],
+      [chapters, onPanelChange, queueProgressSave],
     );
 
-    /** 目录点击：切章并收起面板。 */
+    /** 目录点击：切章（目录项下标即数组槽位）并收起面板。 */
     const handleTocSelect = useCallback(
-      (index: number) => {
-        goToChapter(index);
+      (slot: number) => {
+        goToChapter(slot);
       },
       [goToChapter],
     );
@@ -1302,7 +1434,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       companionAbortRef.current?.abort();
       companionAbortRef.current = null;
       companionRequestIdRef.current += 1;
-    }, [chapterIndex]);
+    }, [chapterSlot]);
 
     /* ---------------- 字号 ---------------- */
     const changeFontSize = useCallback((next: number) => {
@@ -1346,7 +1478,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       };
     }, [fontSize]);
 
-    /* ---------------- 从头重读 ---------------- */
+    /* ---------------- 从头重读（M-12：串进同一条进度队列） ---------------- */
     const performReset = useCallback(() => {
       // 只读查阅层绝不提供重置入口；这里再兜一层，防止未来接线误开。
       if (modeRef.current === 'evidence_preview') {
@@ -1358,9 +1490,14 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
         return;
       }
       setConfirmReset(false);
-      void (async () => {
-        // 先排空旧写入，避免旧快照在 reset 之后把 resume 写回去。
-        await progressQueueRef.current;
+      // 同步清理滚动节流：reset 之后绝不允许旧滚动快照再被排队。
+      if (scrollTimerRef.current !== null) {
+        clearTimeout(scrollTimerRef.current);
+        scrollTimerRef.current = null;
+      }
+      // reset 与进度保存串进同一条队列：队列保证 reset 之前的快照都带旧 epoch、
+      // reset 之后的快照才带新 epoch，交错写入无从发生。
+      progressQueueRef.current = progressQueueRef.current.then(async () => {
         let resetResult: { readonly resetEpoch: number };
         try {
           resetResult = await resetReaderProgress(driver, {
@@ -1372,23 +1509,29 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
           showPillToast({ message: '这次没重置成功，再点一次就好', kind: 'poke' });
           return;
         }
-        chapterIndexRef.current = 0;
+        // 立即切到新轮次与第一章：此后任何残留 flush 都带新 epoch。
+        epochRef.current = resetResult.resetEpoch;
+        chapterSlotRef.current = 0;
         paragraphIndexRef.current = 0;
         offsetRef.current = 0;
         restoreTargetRef.current = 0;
         restoredRef.current = true;
         didInitialSaveRef.current = true;
-        // 立即切到新轮次：此后任何残留 flush 都带新 epoch，不会被服务层拒绝，
-        // 而 reset 之前已排队的旧快照带旧 epoch，会被拒绝。
-        epochRef.current = resetResult.resetEpoch;
-        setChapterIndex(0);
-        setParagraphIndex(0);
-        setPanel('none');
-        onPanelChange?.(false);
-        listRef.current?.scrollToOffset({ offset: 0, animated: false });
+        reachedEndRef.current = false;
+        chapterRef.current = {
+          paragraphCount: chapters[0]?.paragraphCount ?? 0,
+          isLast: chapters.length <= 1,
+        };
+        if (mountedRef.current) {
+          setChapterSlot(0);
+          setParagraphIndex(0);
+          setPanel('none');
+          onPanelChange?.(false);
+          listRef.current?.scrollToOffset({ offset: 0, animated: false });
+        }
         showPillToast({ message: '已重置阅读进度，从第一章重新开始', kind: 'checkin' });
-      })();
-    }, [onPanelChange, session.bookId]);
+      });
+    }, [chapters, onPanelChange, session.bookId]);
 
     /* ---------------- 正文列表 ---------------- */
     const paragraphItems = useMemo<readonly ParagraphItem[]>(() => {
@@ -1515,10 +1658,12 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
     const renderParagraph = useCallback(
       ({ item }: ListRenderItemInfo<ParagraphItem>): ReactElement => {
         // 只读查阅只呈现「原书依据」目标段，绝不把个人划线叠进依据视图。
+        // 目标章比对一律用真实章号（`chapters[slot].chapterIndex`），绝不拿数组槽位比对。
         const highlight = isPreview ? null : (anchoredByParagraph.get(item.index) ?? null);
         const isEvidenceTarget =
           isPreview &&
-          chapterIndex === initialChapterIndex &&
+          evidenceChapterIndex !== null &&
+          (chapters[chapterSlot]?.chapterIndex ?? null) === evidenceChapterIndex &&
           evidenceParagraphIndex === item.index;
         const userNote =
           highlight === null
@@ -1627,12 +1772,13 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       },
       [
         anchoredByParagraph,
-        chapterIndex,
+        chapterSlot,
+        chapters,
+        evidenceChapterIndex,
         evidenceParagraphIndex,
         evidenceQuote,
         fontSize,
         handleOpenParagraph,
-        initialChapterIndex,
         isPreview,
         lineHeight,
         paperTheme.hairline,
@@ -1655,7 +1801,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
                 color: paperTheme.ink2,
               }}
             >
-              {`第 ${chapterIndex + 1} / ${chapters.length} 章`}
+              {`第 ${chapterSlot + 1} / ${chapters.length} 章`}
             </SansText>
             {!isPreview && chapterNoteCount > 0 ? (
               <Pressable
@@ -1738,7 +1884,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       ),
       [
         chapter?.title,
-        chapterIndex,
+        chapterSlot,
         chapterNoteCount,
         chapterNotes,
         chapters.length,
@@ -1770,17 +1916,17 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
             <View style={styles.footActions}>
               <Pressable
                 onPress={() => {
-                  goToChapter(chapterIndex - 1);
+                  goToChapter(chapterSlot - 1);
                 }}
-                disabled={chapterIndex <= 0}
+                disabled={chapterSlot <= 0}
                 accessibilityRole="button"
                 accessibilityLabel="上一章"
-                accessibilityState={{ disabled: chapterIndex <= 0 }}
+                accessibilityState={{ disabled: chapterSlot <= 0 }}
                 style={({ pressed }) => [
                   styles.footKey,
                   { borderColor: paperTheme.hairline },
-                  chapterIndex <= 0 ? styles.disabled : null,
-                  pressed && chapterIndex > 0 ? styles.pressed : null,
+                  chapterSlot <= 0 ? styles.disabled : null,
+                  pressed && chapterSlot > 0 ? styles.pressed : null,
                 ]}
               >
                 <ChevronLeft size={15} strokeWidth={1.9} color={paperTheme.ink2} />
@@ -1795,7 +1941,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
               ) : (
                 <Pressable
                   onPress={() => {
-                    goToChapter(chapterIndex + 1);
+                    goToChapter(chapterSlot + 1);
                   }}
                   accessibilityRole="button"
                   accessibilityLabel="下一章"
@@ -1816,7 +1962,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
         </View>
       ),
       [
-        chapterIndex,
+        chapterSlot,
         goToChapter,
         isLastChapter,
         isPreview,
@@ -1993,7 +2139,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
                   contentContainerStyle={styles.tocContent}
                   showsVerticalScrollIndicator={false}
                   renderItem={({ item, index }) => {
-                    const active = index === chapterIndex;
+                    const active = index === chapterSlot;
                     return (
                       <Pressable
                         onPress={() => {
@@ -2177,7 +2323,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
               </PanelShell>
             ) : panel === 'paragraph' && paragraphTarget !== null ? (
               <ParagraphActionsPanel
-                key={`${chapterIndex}:${paragraphTarget.paragraphIndex}`}
+                key={`${chapterSlot}:${paragraphTarget.paragraphIndex}`}
                 theme={paperTheme}
                 insetsBottom={insets.bottom}
                 target={paragraphTarget}

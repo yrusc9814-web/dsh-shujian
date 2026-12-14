@@ -330,7 +330,7 @@ describe('双进度锚点：resume 可回翻，furthest 只进不退', () => {
     }
   });
 
-  it('emitSyncEvents=false 只写本地，不入队事件', async () => {
+  it('M-01：锚点真实变化时无条件入队事件（已彻底移除 emitSyncEvents 旁路）', async () => {
     const driver = await openReaderFixture();
     try {
       const result = await saveReaderProgress(driver, {
@@ -339,16 +339,51 @@ describe('双进度锚点：resume 可回翻，furthest 只进不退', () => {
         paragraphIndex: 1,
         localScrollOffset: 44,
         localDate: LOCAL_DATE,
-        emitSyncEvents: false,
         nowMs: 1_200,
       });
       expect(result.applied).toBe(true);
-      expect(result.queuedResume).toBe(false);
-      expect(result.queuedFurthest).toBe(false);
-      expect(await readOutbox(driver)).toHaveLength(0);
+      // 首次落库：resume 与 furthest 都是从 (0,0,0) 前进，两条事件都必须入队。
+      expect(result.queuedResume).toBe(true);
+      expect(result.queuedFurthest).toBe(true);
+      const outbox = await readOutbox(driver);
+      expect(outbox.map((row) => row.event_type)).toEqual([
+        'reading_progress_resume',
+        'reading_progress_furthest',
+      ]);
       const row = await readProgressRow(driver);
       expect(row.resume_chapter_index).toBe(1);
       expect(row.local_scroll_offset).toBe(44);
+
+      // 纯滚动：只写本地偏移，不发任何事件（像素变化不是进度锚点变化）。
+      const scrollOnly = await saveReaderProgress(driver, {
+        bookId: BOOK_ID,
+        chapterIndex: 1,
+        paragraphIndex: 1,
+        localScrollOffset: 128.5,
+        localDate: LOCAL_DATE,
+        nowMs: 1_300,
+      });
+      expect(scrollOnly.queuedResume).toBe(false);
+      expect(scrollOnly.queuedFurthest).toBe(false);
+      expect(await readOutbox(driver)).toHaveLength(2);
+      expect((await readProgressRow(driver)).local_scroll_offset).toBe(128.5);
+
+      // 回翻到更靠前的段落：resume 变化必入队，furthest 只进不退故不入队。
+      const rewind = await saveReaderProgress(driver, {
+        bookId: BOOK_ID,
+        chapterIndex: 0,
+        paragraphIndex: 2,
+        localScrollOffset: 0,
+        localDate: LOCAL_DATE,
+        nowMs: 1_400,
+      });
+      expect(rewind.queuedResume).toBe(true);
+      expect(rewind.queuedFurthest).toBe(false);
+      expect((await readOutbox(driver)).map((row) => row.event_type)).toEqual([
+        'reading_progress_resume',
+        'reading_progress_furthest',
+        'reading_progress_resume',
+      ]);
     } finally {
       await driver.close();
     }
@@ -418,7 +453,12 @@ describe('双进度锚点：resume 可回翻，furthest 只进不退', () => {
           paragraphCount: chapter.paragraphCount,
         })),
       );
-      expect(entry).toEqual({ chapterIndex: 3, paragraphIndex: 1, restoreScrollOffset: 0 });
+      expect(entry).toEqual({
+        slotIndex: 3,
+        chapterIndex: 3,
+        paragraphIndex: 1,
+        restoreScrollOffset: 0,
+      });
       expect(resolveReaderMode(request)).toBe('evidence_preview');
 
       const previewed = await saveReaderProgress(driver, {
@@ -443,7 +483,12 @@ describe('双进度锚点：resume 可回翻，furthest 只进不退', () => {
           paragraphCount: chapter.paragraphCount,
         })),
       );
-      expect(resumed).toEqual({ chapterIndex: 1, paragraphIndex: 3, restoreScrollOffset: 260 });
+      expect(resumed).toEqual({
+        slotIndex: 1,
+        chapterIndex: 1,
+        paragraphIndex: 3,
+        restoreScrollOffset: 260,
+      });
 
       const rowAfter = await readProgressRow(driver);
       expect(rowAfter).toEqual(rowBefore);
@@ -741,6 +786,160 @@ describe('前台有效阅读计时与每日 180 秒唯一积分事件', () => {
     const date = new Date(2026, 0, 5, 23, 30, 0);
     expect(formatDeviceLocalDate(date)).toBe('2026-01-05');
     expect(formatDeviceLocalDate(new Date(2026, 11, 31))).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+  });
+});
+
+describe('M-06：稀疏章号（真实章号 0 / 2 / 5）—— 落点与落库都不拿下标当章号', () => {
+  /** 打开一本「章号为 0 / 2 / 5」的稀疏书（数组只有 3 章）。 */
+  async function openSparseReaderFixture(): Promise<SqliteDriver> {
+    const driver = await openNodeSqliteTestDriver(':memory:');
+    await runLocalMigrations(driver);
+    await driver.run(
+      `INSERT INTO books (
+         id, pack_id, pack_version, source_type, kind, title, author, subtitle, summary,
+         cover_hue, cover_motif, chapter_count, question_count, card_count,
+         archived, imported_at_ms, updated_at_ms
+       ) VALUES (?, NULL, NULL, 'book_pack', 'literary', '稀疏章号书', '测试作者', NULL, NULL,
+         'leaf', 'stacked_bars', 3, 0, 0, 0, 100, 100)`,
+      [BOOK_ID],
+    );
+    const sparseIndexes = [0, 2, 5] as const;
+    for (const chapterIndex of sparseIndexes) {
+      const paragraphs = [`第 ${chapterIndex + 1} 章第 1 段正文。`, `第 ${chapterIndex + 1} 章第 2 段正文。`];
+      await driver.run(
+        `INSERT INTO chapters (
+           book_id, id, chapter_index, title, paragraphs_json, paragraph_count, char_count,
+           content_hash, archived
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+        [
+          BOOK_ID,
+          `ch-${chapterIndex}`,
+          chapterIndex,
+          `第 ${chapterIndex + 1} 章`,
+          JSON.stringify(paragraphs),
+          paragraphs.length,
+          paragraphs.join('').length,
+          computeChapterHash(`第 ${chapterIndex + 1} 章`, paragraphs),
+        ],
+      );
+    }
+    await driver.run('INSERT INTO reading_progress (book_id, updated_at_ms) VALUES (?, 100)', [BOOK_ID]);
+    return driver;
+  }
+
+  it('落库用真实章号；续读经槽位换算后 100% 回到同一真实章号', async () => {
+    const driver = await openSparseReaderFixture();
+    try {
+      // 用户在真实第 5 章（数组槽位 2）阅读并落库。
+      await saveReaderProgress(driver, {
+        bookId: BOOK_ID,
+        chapterIndex: 5,
+        paragraphIndex: 1,
+        localScrollOffset: 320,
+        localDate: LOCAL_DATE,
+        nowMs: 2_000,
+      });
+      const sessions = await loadReaderSession(driver, BOOK_ID);
+      expect(sessions?.chapters.map((chapter) => chapter.chapterIndex)).toEqual([0, 2, 5]);
+      expect(sessions?.progress.resume).toEqual({
+        resetEpoch: 0,
+        chapterIndex: 5,
+        paragraphIndex: 1,
+      });
+      if (sessions === null) {
+        throw new Error('会话读取失败');
+      }
+      const entry = resolveReaderEntry(
+        { kind: 'continue' },
+        sessions.progress,
+        sessions.chapters.map((chapter) => ({
+          chapterIndex: chapter.chapterIndex,
+          paragraphCount: chapter.paragraphCount,
+        })),
+      );
+      // 真实章号 5 映射到数组槽位 2，落库目标章号仍是 5。
+      expect(entry.slotIndex).toBe(2);
+      expect(entry.chapterIndex).toBe(5);
+      expect(entry.paragraphIndex).toBe(1);
+      expect(entry.restoreScrollOffset).toBe(320);
+
+      // 目录点击真实章号 2 → 槽位 1，落库章号 2（不是下标 1 以外的任何值）。
+      const tocEntry = resolveReaderEntry(
+        { kind: 'chapter', chapterIndex: 2 },
+        sessions.progress,
+        sessions.chapters.map((chapter) => ({
+          chapterIndex: chapter.chapterIndex,
+          paragraphCount: chapter.paragraphCount,
+        })),
+      );
+      expect(tocEntry).toMatchObject({ slotIndex: 1, chapterIndex: 2, paragraphIndex: 0 });
+      await saveReaderProgress(driver, {
+        bookId: BOOK_ID,
+        chapterIndex: tocEntry.chapterIndex,
+        paragraphIndex: 0,
+        localScrollOffset: 0,
+        localDate: LOCAL_DATE,
+        nowMs: 3_000,
+      });
+      expect((await readProgressRow(driver)).resume_chapter_index).toBe(2);
+
+      // 旧进度指向已归档的真实章号 3：回退到最近的合法章（2），偏移归零。
+      await saveReaderProgress(driver, {
+        bookId: BOOK_ID,
+        chapterIndex: 3,
+        paragraphIndex: 1,
+        localScrollOffset: 480,
+        localDate: LOCAL_DATE,
+        nowMs: 4_000,
+      });
+      const stale = await loadReaderSession(driver, BOOK_ID);
+      if (stale === null) {
+        throw new Error('会话读取失败');
+      }
+      const staleEntry = resolveReaderEntry(
+        { kind: 'continue' },
+        stale.progress,
+        stale.chapters.map((chapter) => ({
+          chapterIndex: chapter.chapterIndex,
+          paragraphCount: chapter.paragraphCount,
+        })),
+      );
+      expect(staleEntry.slotIndex).toBe(1);
+      expect(staleEntry.chapterIndex).toBe(2);
+      expect(staleEntry.restoreScrollOffset).toBe(0);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('稀疏章号下划线查询按真实章号分桶（不串到相邻槽位）', async () => {
+    const driver = await openSparseReaderFixture();
+    try {
+      const { listChapterHighlights, upsertParagraphHighlight } = await import('../highlight-store');
+      await upsertParagraphHighlight(driver, {
+        bookId: BOOK_ID,
+        chapterIndex: 5,
+        paragraphIndex: 0,
+        quote: '第 6 章第 1 段正文。',
+        isFavorite: true,
+        sharedToClub: false,
+        localDate: LOCAL_DATE,
+        nowMs: 1_000,
+      });
+      const chapterFive = await listChapterHighlights(driver, {
+        bookId: BOOK_ID,
+        chapterIndex: 5,
+      });
+      expect(chapterFive.anchored).toHaveLength(1);
+      // 槽位 2 → 若误用数组下标当章号查询（chapterIndex: 2），会在这里读到别的章的划线。
+      const chapterTwo = await listChapterHighlights(driver, {
+        bookId: BOOK_ID,
+        chapterIndex: 2,
+      });
+      expect(chapterTwo.anchored).toHaveLength(0);
+    } finally {
+      await driver.close();
+    }
   });
 });
 

@@ -12,7 +12,8 @@
  *   拼进任何返回值或日志。
  *
  * 红线：
- * - `passed` 一律以 `score >= 7` 本地重算为准（核心 schema 已 superRefine，这里再兜一层）；
+ * - `passed` 一律复用 `@glint/core` 的 `isAnswerCorrect` 判定（与 SRS / 积分同一真源，
+ *   绝不在多处硬编码阈值）；
  * - 日志出口只有 `formatSafeAiErrorLog`，绝不 `console.error(error)`；
  * - 本文件平台无关（不 import 原生模块），`fetch` / `signal` 全部由调用方注入。
  */
@@ -21,6 +22,7 @@ import {
   createAiClient,
   formatSafeAiErrorLog,
   getErrorCopy,
+  isAnswerCorrect,
 } from '@glint/core';
 import type {
   AiAbortSignal,
@@ -50,7 +52,7 @@ export interface GradeSubjectiveSuccess {
   readonly ok: true;
   /** 0..10 整数分。 */
   readonly score: number;
-  /** 一律等于 `score >= 7`（本地重算兜底）。 */
+  /** 与核心 `isAnswerCorrect` 完全同一判定口径（AI 分达到门槛即通过）。 */
   readonly passed: boolean;
   readonly feedback: string;
   readonly strengths: readonly string[];
@@ -89,7 +91,7 @@ export interface GradeReaderSubjectiveAnswerOptions {
  *
  * 流程：读配置 → 未配置 Key 短路（fetch 0 次）→ 输入前置校验（空题干 /
  * 空引文 / 空作答短路，fetch 0 次）→ 组装兜底后的评分细则 → 调核心客户端 →
- * 成功返回五字段（`passed` 以 `score >= 7` 重算），失败映射成脱敏 copy。
+ * 成功返回五字段（`passed` 复用核心 `isAnswerCorrect` 判定），失败映射成脱敏 copy。
  */
 export async function gradeReaderSubjectiveAnswer(
   options: GradeReaderSubjectiveAnswerOptions,
@@ -148,8 +150,16 @@ export async function gradeReaderSubjectiveAnswer(
       evidenceQuote,
       userAnswer,
     });
-    // 本地再兜一层：passed 必须与 score >= 7 一致（核心 schema 已 superRefine）。
-    const passed = result.score >= 7;
+    // 本地再兜一层：passed 与 `@glint/core` 的 `isAnswerCorrect` 完全同一口径
+    // （AI 分达到门槛即通过），绝不在多处硬编码阈值。
+    const passed = isAnswerCorrect({
+      questionId: 'subjective-answer',
+      questionType: 'subjective',
+      status: 'graded',
+      isCorrect: false,
+      aiScore: result.score,
+      selfRatedMastered: false,
+    });
     return {
       ok: true,
       score: result.score,

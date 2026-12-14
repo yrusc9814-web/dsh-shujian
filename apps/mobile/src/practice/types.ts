@@ -166,6 +166,23 @@ export interface PracticeSessionSnapshot {
   readonly sources: Readonly<Record<string, PracticeQuestionSource>>;
   /** 未提交判分的草稿文本（键同 answers，仅主观题使用）；缺省 / 无不表示无草稿。 */
   readonly draftTexts?: Readonly<Record<string, string>>;
+  /**
+   * 单调递增快照版本号（M-09）。
+   *
+   * 每次快照写入 +1，让异步回包可以按「版本号更大才采纳」合并，
+   * 彻底消除同一毫秒内乱序回包把旧快照盖回去的竞态。
+   * 旧快照（升级前写入）没有该字段，按 `0` / `undefined` 兼容解析。
+   */
+  readonly revision?: number;
+  /**
+   * 组卷时的题目内容签名（M-10）：键为 `practiceAnswerKey(bookId, questionId)`，
+   * 值为 `` `${row.type}:${row.content_hash}` ``。
+   *
+   * 刷题中途题包热升级会改写 `questions` 行：签名不再一致即说明此题已不是
+   * 原来的题，必须让旧会话安全失效，绝不拿旧选项 / 旧题型硬判新题。
+   * 旧快照没有该字段（向后兼容）：此时不做签名校验。
+   */
+  readonly itemSignatures?: Readonly<Record<string, string>>;
   readonly updatedAtMs: number;
 }
 

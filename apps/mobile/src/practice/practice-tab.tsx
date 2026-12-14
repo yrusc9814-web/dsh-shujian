@@ -41,6 +41,11 @@ export interface PracticeTabProps {
 export interface PracticeTabHandle {
   /** 设置页返回后调用：重读 AI Key 并刷新训练场 key 状态。 */
   readonly refreshAiKeyState: () => Promise<boolean | null>;
+  /**
+   * 书库内容变更（导入 / 升级 / 绑定题包 / 粘贴长文）后调用：
+   * 并发刷新卡组、错题复习队列与对练情境，让训练页立即看到新内容。
+   */
+  readonly refreshCatalog: () => Promise<void>;
 }
 
 /** 训练页接线层：控制器 + 主视图。 */
@@ -62,12 +67,21 @@ export const PracticeTab = forwardRef<PracticeTabHandle, PracticeTabProps>(
       initialScopeBookId: launchRequest?.bookId ?? null,
     });
 
+    const refreshCatalog = useCallback(async (): Promise<void> => {
+      await Promise.all([
+        controller.refreshCards(),
+        controller.refreshReviewQueue(),
+        controller.refreshRoleplay(),
+      ]);
+    }, [controller.refreshCards, controller.refreshReviewQueue, controller.refreshRoleplay]);
+
     useImperativeHandle(
       ref,
       () => ({
         refreshAiKeyState: controller.refreshAiKeyState,
+        refreshCatalog,
       }),
-      [controller.refreshAiKeyState],
+      [controller.refreshAiKeyState, refreshCatalog],
     );
 
     return (
