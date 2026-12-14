@@ -1,13 +1,15 @@
 /**
- * 训练页接线层（VAN-244 / VAN-245）。
+ * 训练页接线层（VAN-244 / VAN-245 / VAN-246）。
  *
  * `app/index.tsx` 只负责：
  * - 用 `usePractice` 建一个训练场控制器，并把宿主能力（原书依据跳转、
  *   作答后刷新书架）注入进来；
  * - 把单书详情页「直接刷题」的请求（bookId + 递增 token）透传给 `PracticeScreen`。
  *
- * 所有渲染细节（卡组 / 题卡 / 主观简答双轨 / 复习队列 / 小结 / 空状态）都在
- * `src/practice/PracticeScreen`，新数据一律从 controller 取，宿主无需新增 props。
+ * 所有渲染细节（卡组 / 题卡 / 主观简答双轨 / 复习队列 / 情境对练 / 小结 /
+ * 空状态）都在 `src/practice/PracticeScreen`，新数据一律从 controller 取，
+ * 宿主无需新增 props。VAN-246 的 `onOpenSettings` 是可选宿主能力：未传时
+ * 对练「去设置」入口只弹温和胶囊提示，绝不导航。
  */
 import { useCallback } from 'react';
 
@@ -31,6 +33,8 @@ export interface PracticeTabProps {
   readonly onDataChanged: () => void;
   /** 单书详情页「直接刷题」进站请求。 */
   readonly launchRequest: PracticeLaunchRequest | null;
+  /** 打开设置页（VAN-246 对练 key_missing 引导条）；未传时点按只弹胶囊提示。 */
+  readonly onOpenSettings?: () => void;
 }
 
 /** 训练页接线层：控制器 + 主视图。 */
@@ -40,6 +44,7 @@ export function PracticeTab({
   onOpenEvidence,
   onDataChanged,
   launchRequest,
+  onOpenSettings,
 }: PracticeTabProps): React.JSX.Element {
   const handleAttemptSaved = useCallback(() => {
     onDataChanged();
@@ -57,6 +62,7 @@ export function PracticeTab({
       onOpenLibrary={onOpenLibrary}
       onOpenEvidence={onOpenEvidence}
       request={launchRequest}
+      onOpenSettings={onOpenSettings}
     />
   );
 }

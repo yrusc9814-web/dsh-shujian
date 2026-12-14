@@ -16,6 +16,9 @@
  * 5. 主观题草稿（`savePracticeDraft`）：只写快照、零同步事件。
  * 6. 确定性错题复习队列（`listReviewQueue`）+ 暂停 / 恢复（`setReviewControl`）：
  *    排序只依赖本地重放状态与 `localDate`，暂停 / 恢复一律追加事件，绝不改历史行。
+ * 7. 作用域书目（`listPracticeScopeBooks`）：同时计入知识卡、可练题与对练剧本
+ *    三类活跃内容，任一非空即视为可练书（VAN-246 已纳入对练剧本计数）。
+ *    情境对练的持久化本身在 `roleplay-store.ts`。
  *
  * 跨书隔离铁律：`@glint/core` 的 SRS 重放以字符串 `questionId` 为键，不同书包
  * 可能存在同名题号。本文件在重放时一律使用 `` `${book_id}\u0000${question_id}` ``
@@ -364,9 +367,16 @@ export interface PracticeScopeBook {
   readonly title: string;
   readonly cardCount: number;
   readonly questionCount: number;
+  /** 活跃对练剧本数（VAN-246）：只算 `roleplay_scenarios`，知识卡兜底不计数。 */
+  readonly scenarioCount: number;
 }
 
-/** 列出有知识卡或可练题的活跃书目（按最近更新倒序）。 */
+/**
+ * 列出有知识卡、可练题或对练剧本的活跃书目（按最近更新倒序）。
+ *
+ * 三类内容计数互相独立：只有同一本书的活跃卡、活跃可练题与活跃剧本全为 0
+ * 时才跳过；任一非空都进入作用域 Chip 行。
+ */
 export async function listPracticeScopeBooks(
   driver: SqliteDriver,
 ): Promise<PracticeScopeBook[]> {
@@ -376,6 +386,7 @@ export async function listPracticeScopeBooks(
     updated_at_ms: number;
     card_count: number;
     question_count: number;
+    scenario_count: number;
   }>(
     `SELECT b.id, b.title, b.updated_at_ms,
             (SELECT COUNT(*) FROM knowledge_cards kc
@@ -383,7 +394,9 @@ export async function listPracticeScopeBooks(
             (SELECT COUNT(*) FROM questions q
               WHERE q.book_id = b.id AND q.archived = 0
                 AND q.type IN ('single_choice', 'true_false', 'subjective')
-                AND q.alignment_status != 'unmatched') AS question_count
+                AND q.alignment_status != 'unmatched') AS question_count,
+            (SELECT COUNT(*) FROM roleplay_scenarios rs
+              WHERE rs.book_id = b.id AND rs.archived = 0) AS scenario_count
        FROM books b
       WHERE b.archived = 0
       ORDER BY b.updated_at_ms DESC, b.imported_at_ms DESC, b.id ASC`,
@@ -392,10 +405,17 @@ export async function listPracticeScopeBooks(
   for (const row of rows) {
     const cardCount = Math.max(0, Math.floor(row.card_count));
     const questionCount = Math.max(0, Math.floor(row.question_count));
-    if (cardCount === 0 && questionCount === 0) {
+    const scenarioCount = Math.max(0, Math.floor(row.scenario_count));
+    if (cardCount === 0 && questionCount === 0 && scenarioCount === 0) {
       continue;
     }
-    books.push({ bookId: row.id, title: row.title, cardCount, questionCount });
+    books.push({
+      bookId: row.id,
+      title: row.title,
+      cardCount,
+      questionCount,
+      scenarioCount,
+    });
   }
   return books;
 }

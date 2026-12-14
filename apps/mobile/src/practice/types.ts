@@ -1,20 +1,22 @@
 /**
- * 训练场共享类型契约（VAN-244 / VAN-245）。
+ * 训练场共享类型契约（VAN-244 / VAN-245 / VAN-246）。
  *
  * 为什么单列一个文件：
- * - 持久化服务层（`src/db/practice-store.ts`）与 UI 层（`src/practice/*` +
- *   `app/index.tsx`）共享同一套纯类型，避免两处各写一份导致契约漂移；
+ * - 持久化服务层（`src/db/practice-store.ts`、`src/db/roleplay-store.ts`）与 UI 层
+ *   （`src/practice/*` + `app/index.tsx`）共享同一套纯类型，避免两处各写一份导致契约漂移；
  * - 这里只放类型、常量与纯函数（答案键编码 / 解码），不含任何 SQL、
  *   React 或宿主 API，可被 Node 单测直接引用；
  * - `VAN-245` 已放开主观简答（`subjective`）并新增错题复习队列视图类型；
+ *   `VAN-246` 新增 3 轮线性情境对练（`roleplay`）的情境 / 复盘 / 对话类型；
  *   复习间隔等受保护规则一律从 `@glint/core` 引用，本文件绝不重复定义。
  */
-import type { CardProgressStatus } from '@glint/core';
+import type { CardProgressStatus, RoleplayMessage } from '@glint/core';
+import type { AiErrorCode, ErrorCopyEntry } from '@glint/core';
 
 import type { LibraryBookKind } from '../db/library-store';
 
-/** 训练页三种模式：扇形知识卡组 / 随堂问答 / 错题复习队列。 */
-export type PracticeMode = 'deck' | 'quiz' | 'review';
+/** 训练页四种模式：扇形知识卡组 / 随堂问答 / 错题复习队列 / 情境对练。 */
+export type PracticeMode = 'deck' | 'quiz' | 'review' | 'roleplay';
 
 /** 题型（与 `@glint/core` 的同步协议完全一致）。 */
 export type PracticeQuestionType = 'single_choice' | 'true_false' | 'subjective';
@@ -249,4 +251,120 @@ export interface PracticeReviewQueue {
   readonly asOfLocalDate: string;
   readonly items: readonly PracticeReviewQueueItem[];
   readonly summary: PracticeReviewQueueSummary;
+}
+
+/* ------------------------------------------------------------------ */
+/* 情境对练（VAN-246）                                                  */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 对练情境来源：
+ * - `pack`：书包自带 `roleplayScenarios`；
+ * - `card_fallback`：该书无活跃剧本但有活跃知识卡，按知识卡确定性派生。
+ */
+export type RoleplayScenarioSource = 'pack' | 'card_fallback';
+
+/** 3 轮线性对练的一个情境（由 `listRoleplayScenarios` 提供）。 */
+export interface RoleplayScenarioItem {
+  readonly bookId: string;
+  readonly bookTitle: string;
+  /** `pack` → 剧本 id；`card_fallback` → `card:${cardId}`。 */
+  readonly scenarioId: string;
+  readonly title: string;
+  readonly context: string;
+  /** 干净自然的 1 句对手开场白（非空）。 */
+  readonly opponentOpening: string;
+  readonly goal: string;
+  /** 已 trim、去空、去重保序；可能为空数组（此时调用侧绝不传 `rubric`）。 */
+  readonly rubric: readonly string[];
+  readonly source: RoleplayScenarioSource;
+  /** `pack` 剧本的关联卡；知识卡兜底时等于来源卡 id。 */
+  readonly relatedCardId: string | null;
+  readonly sortOrder: number;
+}
+
+/** 一条已落库的终局复盘卡（`roleplay_summaries` 的离线视图）。 */
+export interface RoleplaySummaryItem {
+  readonly clientEventId: string;
+  readonly localSeq: number;
+  readonly bookId: string | null;
+  readonly bookTitle: string | null;
+  readonly scenarioId: string;
+  readonly scenarioTitle: string | null;
+  readonly turns: number;
+  readonly score: number | null;
+  readonly highlight: string;
+  readonly improvement: string;
+  /** 完整对练记录（对手开场 + 3 轮用户 + 前 2 轮对手回击 = 6 条）。 */
+  readonly transcript: readonly RoleplayMessage[];
+  readonly localDate: string;
+  readonly createdAtMs: number;
+}
+
+/** 对练流程的线性轮次（与 `@glint/core` 的 `RoleplayRound` 同值域）。 */
+export type RoleplayTurnNumber = 1 | 2 | 3;
+
+/** 固定 3 轮的线性对练总轮数。 */
+export const ROLEPLAY_TOTAL_ROUNDS = 3;
+
+/** 对练失败时的脱敏展示块（copy 只来自 `getErrorCopy`，绝不含密钥 / URL）。 */
+export interface RoleplayFailureState {
+  readonly kind: 'key_missing' | 'error';
+  readonly errorCode: AiErrorCode;
+  readonly copy: ErrorCopyEntry;
+  readonly retryable: boolean;
+}
+
+/** 第 3 轮已拿到但尚未落库的终局复盘（落库失败时保留，允许只重试保存）。 */
+export interface RoleplayTerminalReview {
+  readonly score: number;
+  readonly highlight: string;
+  readonly improvement: string;
+  /** 完整 6 条往返：对手开场 + 3 条 user + 2 条 opponent。 */
+  readonly transcript: readonly RoleplayMessage[];
+}
+
+/** 一场内存态对练（**绝不持久化**；只有第 3 轮完成后才写 `roleplay_summaries`）。 */
+export interface RoleplaySessionState {
+  readonly bookId: string;
+  readonly bookTitle: string;
+  readonly scenarioId: string;
+  readonly scenarioTitle: string;
+  readonly scenarioContext: string;
+  readonly goal: string;
+  readonly rubric: readonly string[];
+  /** 首条为对手开场白；其后按「用户 → 对手」交替追加。 */
+  readonly messages: readonly RoleplayMessage[];
+  /** 当前待提交轮次（1..3）。 */
+  readonly round: RoleplayTurnNumber;
+  /** 用户本轮输入（请求失败时原样保留，供「重试本轮」）。 */
+  readonly draft: string;
+  readonly pending: boolean;
+  readonly failure: RoleplayFailureState | null;
+  /** 第 3 轮 AI 复盘（落库成功前也可能存在）。 */
+  readonly terminal: RoleplayTerminalReview | null;
+  /** 已原子落库的复盘卡；非 null 表示整场已收尾。 */
+  readonly saved: RoleplaySummaryItem | null;
+  /** 第 3 轮复盘已生成但落库失败（只允许「重试保存」，绝不重跑 AI）。 */
+  readonly saveFailed: boolean;
+  readonly startedAtMs: number;
+}
+
+/** 对练情境的作用域键：`bookId\u0000scenarioId`（仅内存态使用）。 */
+export function roleplayScenarioKey(bookId: string, scenarioId: string): string {
+  return `${bookId}\u0000${scenarioId}`;
+}
+
+/**
+ * 单次对练的尝试键：`bookId\u0000scenarioId\u0000startedAtMs`。
+ *
+ * 只用于内存态的落库去重：同一场对练的第 3 轮复盘**最多只能写一次**，
+ * 「再对一次」会换出新键，因此不会与上一场混淆。
+ */
+export function roleplayAttemptKey(session: {
+  readonly bookId: string;
+  readonly scenarioId: string;
+  readonly startedAtMs: number;
+}): string {
+  return `${roleplayScenarioKey(session.bookId, session.scenarioId)}\u0000${session.startedAtMs}`;
 }

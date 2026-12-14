@@ -16,15 +16,18 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { getErrorCopy, resolveHostAiFetch } from '@glint/core';
+import type { RoleplayMessage } from '@glint/core';
 
 import {
   expoSecureSecretStore,
   gradeReaderSubjectiveAnswer,
   readAiSettings,
+  runReaderRoleplayTurn,
 } from '../ai';
 import type {
   GradeSubjectiveFailure,
   GradeSubjectiveOutcome,
+  RoleplayTurnOutcome,
   SecretKeyValueStore,
 } from '../ai';
 import { showPillToast } from '../components';
@@ -44,7 +47,13 @@ import {
   submitSubjectiveAttempt,
   type PracticeScopeBook,
 } from '../db/practice-store';
-import { practiceAnswerKey } from './types';
+import {
+  completeRoleplaySession,
+  listRoleplayScenarios,
+  listRoleplaySummaries,
+} from '../db/roleplay-store';
+import { practiceAnswerKey, roleplayAttemptKey, roleplayScenarioKey, ROLEPLAY_TOTAL_ROUNDS } from './types';
+import { resolveRoleplayTurnEffect } from './view-model';
 import type {
   PracticeCardItem,
   PracticeQuestionKey,
@@ -52,6 +61,10 @@ import type {
   PracticeSession,
   PracticeSessionSnapshot,
   PracticeSubmitResult,
+  RoleplayScenarioItem,
+  RoleplaySessionState,
+  RoleplaySummaryItem,
+  RoleplayTerminalReview,
 } from './types';
 
 /** 训练场控制器状态。 */
@@ -138,6 +151,26 @@ export interface PracticeController {
   }) => Promise<ReviewControlOutcome>;
   /** 一键开启「只练到期错题」会话；返回 null 表示今天没有到期错题。 */
   readonly startDueReviewSession: () => Promise<PracticeSession | null>;
+  /** 当前作用域下的对练情境（内置剧本 + 知识卡兜底，VAN-246）。 */
+  readonly roleplayScenarios: readonly RoleplayScenarioItem[];
+  /** 本地已完成的终局复盘卡（按时间倒序，离线可读）。 */
+  readonly roleplaySummaries: readonly RoleplaySummaryItem[];
+  /** 当前内存态对练（null = 未开局）；**绝不持久化半截草稿**。 */
+  readonly roleplaySession: RoleplaySessionState | null;
+  /** 选中一个情境并开新局（会 abort 在途请求并递增会话代数）。 */
+  readonly startRoleplay: (scenario: RoleplayScenarioItem) => void;
+  /** 更新本轮输入草稿（失败重试时原样保留）。 */
+  readonly setRoleplayDraft: (text: string) => void;
+  /** 提交本轮；第 3 轮成功后会立即原子落库。 */
+  readonly submitRoleplayTurn: () => Promise<void>;
+  /** 第 3 轮已拿到复盘但落库失败时，只重试保存（不重跑 AI）。 */
+  readonly retryRoleplaySave: () => Promise<void>;
+  /** 重新开局（保留同一情境，清空对话与复盘）。 */
+  readonly resetRoleplay: () => void;
+  /** 放弃当前对练（切走模式 / 切书时调用，零落库）。 */
+  readonly cancelRoleplay: () => void;
+  /** 重新加载情境与历史复盘卡。 */
+  readonly refreshRoleplay: () => Promise<void>;
 }
 
 /** `usePractice` 选项。 */
@@ -185,6 +218,43 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
   const [hasAiKey, setHasAiKey] = useState<boolean | null>(null);
   const [grading, setGrading] = useState(false);
   const [gradeFailure, setGradeFailure] = useState<GradeSubjectiveFailure | null>(null);
+  const [roleplayScenarios, setRoleplayScenarios] = useState<readonly RoleplayScenarioItem[]>([]);
+  const [roleplaySummaries, setRoleplaySummaries] = useState<readonly RoleplaySummaryItem[]>([]);
+  const [roleplaySession, setRoleplaySessionState] = useState<RoleplaySessionState | null>(null);
+  /**
+   * 对练会话代数与在途请求隔离（VAN-246 防串场铁律）。
+   *
+   * `generation` 每次切情境 / 重新开局 / 切换作用域 / 离开模式都递增；
+   * 请求只在「代数未变且仍停在同一情境」时才允许写回状态，
+   * 迟到的回包既不会串入新情境，也绝不会触发 `completeRoleplaySession`。
+   */
+  const roleplayGenerationRef = useRef(0);
+  const roleplayAbortRef = useRef<AbortController | null>(null);
+  const roleplaySessionRef = useRef<RoleplaySessionState | null>(null);
+  const roleplayTokenRef = useRef(0);
+  /**
+   * 已发起过落库的「对练尝试键」集合（内存态去重）。
+   *
+   * 为什么不能只靠 `saved`：落库是异步的，用户可能在等待期间点「再对一次」，
+   * 那会清空 `saved` 并换出新尝试键；若没有这层集合，「同一场 3 轮」就可能
+   * 写两次 `roleplay_summaries` 与两条同步事件。失败时会删除该键，允许真正重试。
+   */
+  const roleplaySavedAttemptsRef = useRef<Set<string>>(new Set());
+  /**
+   * 提交权锁：`submitRoleplayTurn` 在**首次 await 之前**同步占用。
+   *
+   * 为什么必须同步占用：`resolveDriver()` 是异步的，若等它返回后才设 `pending`，
+   * 用户连点两次就能发出同一轮的两个请求；切情境恰好发生在该挂起点时，
+   * 旧提交还能用新代数恢复旧快照并通过归属检查，造成串场。
+   */
+  const roleplaySubmitInFlightRef = useRef(false);
+  /**
+   * 保存权锁：同一场对练的终局落库最多一个在途事务。
+   *
+   * 与 `roleplaySavedAttemptsRef`（跨尝试去重）互补：后者防「同一场写两次」，
+   * 前者防「同一场并发写两次」。
+   */
+  const roleplaySaveInFlightRef = useRef<string | null>(null);
 
   /** 当前停留题的归属键（用于判断异步回包是否仍属于这题）。 */
   const currentOwnerKey = useCallback((): string | null => {
@@ -238,6 +308,11 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      // 卸载即中止在途对练请求：绝不留在后台跑完再回写 / 落库。
+      roleplayGenerationRef.current += 1;
+      const abort = roleplayAbortRef.current;
+      roleplayAbortRef.current = null;
+      abort?.abort();
     };
   }, []);
 
@@ -329,11 +404,73 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
     await loadCards(scopeBookId);
   }, [loadCards, scopeBookId]);
 
+  /**
+   * 按作用域加载对练情境与历史复盘卡。
+   *
+   * 两个查询互不阻塞：情境读失败仍能看历史复盘卡；反之亦然。
+   * 失败一律静默（保留上一次结果），绝不阻塞知识卡组 / 微练 / 复习。
+   */
+  const loadRoleplay = useCallback(
+    async (scope: string | null): Promise<void> => {
+      const driver = await resolveDriver();
+      if (!mountedRef.current || driver === null) {
+        return;
+      }
+      const token = roleplayTokenRef.current + 1;
+      roleplayTokenRef.current = token;
+      const [scenarios, summaries] = await Promise.all([
+        listRoleplayScenarios(driver, { scopeBookId: scope }).catch(() => null),
+        listRoleplaySummaries(driver, { scopeBookId: scope }).catch(() => null),
+      ]);
+      if (!mountedRef.current || token !== roleplayTokenRef.current) {
+        return;
+      }
+      if (scenarios !== null) {
+        setRoleplayScenarios(scenarios);
+      }
+      if (summaries !== null) {
+        setRoleplaySummaries(summaries);
+      }
+    },
+    [resolveDriver],
+  );
+
+  const refreshRoleplay = useCallback((): Promise<void> => {
+    return loadRoleplay(scopeBookIdRef.current);
+  }, [loadRoleplay]);
+
+  /** 对练会话更新的唯一入口：同步镜像 + setState。 */
+  const applyRoleplaySession = useCallback((next: RoleplaySessionState | null): void => {
+    roleplaySessionRef.current = next;
+    setRoleplaySessionState(next);
+  }, []);
+
+  /** 清空对练列表（切书瞬间先清，避免旧书情境在新作用域下仍可点）。 */
+  const clearRoleplayLists = useCallback((): void => {
+    roleplayTokenRef.current += 1;
+    setRoleplayScenarios([]);
+    setRoleplaySummaries([]);
+  }, []);
+
+  /**
+   * 中断在途对练请求并让所有迟到回包失效。
+   *
+   * `generation` 必须**先**递增再 abort：即使 abort 触发的 reject 微任务先跑，
+   * 它读到的代数也已经不是自己的那一代，绝不会写回状态。
+   */
+  const invalidateRoleplay = useCallback((): void => {
+    roleplayGenerationRef.current += 1;
+    const abort = roleplayAbortRef.current;
+    roleplayAbortRef.current = null;
+    abort?.abort();
+  }, []);
+
   // 首次挂载：加载书目与卡组、错题复习队列，并恢复既有未完成会话（若有）。
   useEffect(() => {
     void (async () => {
       await loadCards(scopeBookId);
       void loadReviewQueue(scopeBookIdRef.current);
+      void loadRoleplay(scopeBookIdRef.current);
       if (!mountedRef.current) {
         return;
       }
@@ -383,12 +520,27 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
   const setScopeBookId = useCallback(
     (bookId: string | null) => {
       const next = bookId !== null && bookId.trim().length > 0 ? bookId.trim() : null;
+      // 切书即放弃当前对练：abort 在途请求 + 失效迟到回包，零落库。
+      invalidateRoleplay();
+      applyRoleplaySession(null);
+      // 旧书的情境 / 复盘必须立刻清空：否则新作用域下仍能点到旧书情境，
+      // 开局时代数与情境键都会「恰好」通过校验，形成串场。
+      clearRoleplayLists();
       setScopeBookIdState(next);
       applySession(null);
       void loadCards(next);
       void loadReviewQueue(next);
+      void loadRoleplay(next);
     },
-    [applySession, loadCards, loadReviewQueue],
+    [
+      applyRoleplaySession,
+      applySession,
+      clearRoleplayLists,
+      invalidateRoleplay,
+      loadCards,
+      loadReviewQueue,
+      loadRoleplay,
+    ],
   );
 
   const ensureSession = useCallback(
@@ -429,7 +581,13 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
         }
         applySession(next);
         if (targetScope !== scopeBookId) {
+          // 组卷会隐式切换作用域：与显式切书一致，先失效并清空对练列表，
+          // 绝不让旧书情境在新作用域下继续可点。
+          invalidateRoleplay();
+          applyRoleplaySession(null);
+          clearRoleplayLists();
           setScopeBookIdState(targetScope);
+          void loadRoleplay(targetScope);
         }
         return next;
       } catch {
@@ -443,7 +601,15 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
         }
       }
     },
-    [applySession, resolveDriver, scopeBookId],
+    [
+      applyRoleplaySession,
+      applySession,
+      clearRoleplayLists,
+      invalidateRoleplay,
+      loadRoleplay,
+      resolveDriver,
+      scopeBookId,
+    ],
   );
 
   const markViewed = useCallback(
@@ -889,6 +1055,356 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
     }
   }, [applySession, resolveDriver]);
 
+  /**
+   * 选中一个情境开新局（VAN-246）。
+   *
+   * 铁律：开局只写内存态，**绝不落库**；切情境先失效在途请求，
+   * 迟到的第 2 / 3 轮回包绝不可能串进新情境。
+   */
+  const startRoleplay = useCallback(
+    (scenario: RoleplayScenarioItem): void => {
+      // 作用域守卫：只允许开当前所选书目的情境，旧列表残留绝不串场。
+      const scope = scopeBookIdRef.current;
+      if (scope !== null && scenario.bookId !== scope) {
+        showPillToast({ message: '这本书的情境已经换了，请重新选择。', kind: 'poke' });
+        return;
+      }
+      // 开场白是开局的前提：空字符串绝不进入内存态（否则首条 history 非法）。
+      if (scenario.opponentOpening.trim().length === 0) {
+        return;
+      }
+      invalidateRoleplay();
+      applyRoleplaySession({
+        bookId: scenario.bookId,
+        bookTitle: scenario.bookTitle,
+        scenarioId: scenario.scenarioId,
+        scenarioTitle: scenario.title,
+        scenarioContext: scenario.context,
+        goal: scenario.goal,
+        rubric: scenario.rubric,
+        messages: [{ role: 'opponent', content: scenario.opponentOpening }],
+        round: 1,
+        draft: '',
+        pending: false,
+        failure: null,
+        terminal: null,
+        saved: null,
+        saveFailed: false,
+        startedAtMs: Date.now(),
+      });
+    },
+    [applyRoleplaySession, invalidateRoleplay],
+  );
+
+  /** 本轮输入的本地草稿：只进内存，失败时原样保留供重试。 */
+  const setRoleplayDraft = useCallback(
+    (text: string): void => {
+      const current = roleplaySessionRef.current;
+      if (current === null || current.pending || current.saved !== null) {
+        return;
+      }
+      applyRoleplaySession({ ...current, draft: text, failure: null });
+    },
+    [applyRoleplaySession],
+  );
+
+  /** 重新开局：保留同一情境，清空对话与复盘（同样 `generation + 1`）。 */
+  const resetRoleplay = useCallback((): void => {
+    const current = roleplaySessionRef.current;
+    if (current === null) {
+      return;
+    }
+    // 开场白永远来自首条对手消息（`startRoleplay` 已保证非空）；
+    // 万一脏数据为空则直接放弃，绝不构造出空消息的新局。
+    const opening = current.messages[0];
+    if (opening === undefined || opening.role !== 'opponent' || opening.content.trim().length === 0) {
+      return;
+    }
+    invalidateRoleplay();
+    applyRoleplaySession({
+      bookId: current.bookId,
+      bookTitle: current.bookTitle,
+      scenarioId: current.scenarioId,
+      scenarioTitle: current.scenarioTitle,
+      scenarioContext: current.scenarioContext,
+      goal: current.goal,
+      rubric: current.rubric,
+      messages: [{ role: 'opponent', content: opening.content }],
+      round: 1,
+      draft: '',
+      pending: false,
+      failure: null,
+      terminal: null,
+      saved: null,
+      saveFailed: false,
+      startedAtMs: Date.now(),
+    });
+  }, [applyRoleplaySession, invalidateRoleplay]);
+
+  /** 放弃当前对练（切模式 / 切书 / 返回）：abort + 失效，零新增行。 */
+  const cancelRoleplay = useCallback((): void => {
+    invalidateRoleplay();
+    applyRoleplaySession(null);
+  }, [applyRoleplaySession, invalidateRoleplay]);
+
+  /** 第 3 轮终局原子落库（AI 已拿到复盘时才会调用）。 */
+  const persistRoleplayTerminal = useCallback(
+    async (
+      driver: SqliteDriver,
+      session: RoleplaySessionState,
+      terminal: RoleplayTerminalReview,
+      generation: number,
+    ): Promise<void> => {
+      const attemptKey = roleplayAttemptKey(session);
+      // 同一场对练最多落库一次：「再对一次」/ 重复点「重试保存」都不会二次入队。
+      if (roleplaySavedAttemptsRef.current.has(attemptKey)) {
+        return;
+      }
+      // 同一场对练最多一个在途事务：连点「重试保存」在第一个 await 前就被挡掉。
+      if (roleplaySaveInFlightRef.current === attemptKey) {
+        return;
+      }
+      roleplaySavedAttemptsRef.current.add(attemptKey);
+      roleplaySaveInFlightRef.current = attemptKey;
+
+      /** 复盘是否仍属于界面上当前这场对练（决定是否回写 UI）。 */
+      const stillSameAttempt = (): boolean => {
+        const latest = roleplaySessionRef.current;
+        return (
+          mountedRef.current &&
+          roleplayGenerationRef.current === generation &&
+          latest !== null &&
+          roleplayAttemptKey(latest) === attemptKey
+        );
+      };
+
+      let saved: RoleplaySummaryItem | null = null;
+      try {
+        saved = await completeRoleplaySession(driver, {
+          bookId: session.bookId,
+          scenarioId: session.scenarioId,
+          turns: ROLEPLAY_TOTAL_ROUNDS,
+          score: terminal.score,
+          highlight: terminal.highlight,
+          improvement: terminal.improvement,
+          transcript: terminal.transcript,
+          localDate: localDateOf(),
+        });
+      } catch {
+        // 保存失败：撤销去重标记，允许用户「重试保存」真正重试一次。
+        roleplaySavedAttemptsRef.current.delete(attemptKey);
+        if (stillSameAttempt() && roleplaySessionRef.current !== null) {
+          const latest = roleplaySessionRef.current;
+          applyRoleplaySession({ ...latest, saveFailed: true, pending: false });
+          showPillToast({ message: '复盘没能记下，稍后再试一次。', kind: 'poke' });
+        }
+        return;
+      } finally {
+        if (roleplaySaveInFlightRef.current === attemptKey) {
+          roleplaySaveInFlightRef.current = null;
+        }
+      }
+
+      // 数据已合法落库：无论界面是否还停在这场，宿主与历史复盘都必须刷新。
+      // 这两步放在 try 之外，避免它们自己抛错时把已提交的记录误标成「保存失败」。
+      onAttemptSavedRef.current?.();
+      void loadRoleplay(scopeBookIdRef.current);
+
+      const latest = roleplaySessionRef.current;
+      if (saved === null || !stillSameAttempt() || latest === null) {
+        return;
+      }
+      applyRoleplaySession({ ...latest, saved, saveFailed: false, pending: false });
+    },
+    [applyRoleplaySession, loadRoleplay],
+  );
+
+  /**
+   * 提交本轮发言。
+   *
+   * 归属隔离：每次请求绑定「代数 + 情境键」；只有仍属于同一场对练时才写回，
+   * 且**只有第 3 轮的复盘才会进入 `completeRoleplaySession`**。
+   */
+  const submitRoleplayTurn = useCallback(async (): Promise<void> => {
+      // 同步占位：连点 / 并发调用在第一个 await 之前就被挡掉。
+      if (roleplaySubmitInFlightRef.current) {
+        return;
+      }
+      const current = roleplaySessionRef.current;
+      if (current === null || current.pending || current.saved !== null) {
+        return;
+      }
+      const userMessage = current.draft.trim();
+      if (userMessage.length === 0) {
+        showPillToast({ message: '先写下这一轮的回应，再发送。', kind: 'poke' });
+        return;
+      }
+      const generation = roleplayGenerationRef.current;
+      const scenarioKey = roleplayScenarioKey(current.bookId, current.scenarioId);
+      /** 回包是否仍属于本次请求（代数 + 情境键 + 挂载状态）。 */
+      const stillOwner = (): boolean =>
+        mountedRef.current &&
+        roleplayGenerationRef.current === generation &&
+        roleplaySessionRef.current !== null &&
+        roleplayScenarioKey(
+          roleplaySessionRef.current.bookId,
+          roleplaySessionRef.current.scenarioId,
+        ) === scenarioKey;
+      roleplaySubmitInFlightRef.current = true;
+      try {
+        const driver = await resolveDriver();
+        if (!stillOwner()) {
+          return;
+        }
+        if (driver === null) {
+          showPillToast({ message: '本地书房还没有准备好，稍后再试一次。', kind: 'poke' });
+          return;
+        }
+        const abort = new AbortController();
+        roleplayAbortRef.current = abort;
+        applyRoleplaySession({ ...current, pending: true, failure: null });
+
+        let outcome: RoleplayTurnOutcome;
+        try {
+          outcome = await runReaderRoleplayTurn({
+            driver,
+            secretStore: secretStoreRef.current,
+            bookTitle: current.bookTitle,
+            scenarioTitle: current.scenarioTitle,
+            scenarioContext: current.scenarioContext,
+            goal: current.goal,
+            rubric: current.rubric,
+            history: current.messages,
+            userMessage,
+            round: current.round,
+            fetch: resolveHostAiFetch() ?? (async () => {
+              throw new Error('fetch unavailable');
+            }),
+            signal: abort.signal,
+          });
+        } catch {
+          if (stillOwner()) {
+            applyRoleplaySession({
+              ...current,
+              pending: false,
+              failure: {
+                kind: 'error',
+                errorCode: 'ai.network',
+                copy: getErrorCopy('ai.network'),
+                retryable: true,
+              },
+            });
+          }
+          return;
+        } finally {
+          if (roleplayAbortRef.current === abort) {
+            roleplayAbortRef.current = null;
+          }
+        }
+
+        if (!stillOwner()) {
+          return;
+        }
+        if (!outcome.ok) {
+          if (outcome.kind === 'key_missing') {
+            // 缺 Key 是全局事实：只走入口的温和引导条，绝不写失败卡造成双份提示。
+            setHasAiKey(false);
+            applyRoleplaySession({ ...current, pending: false, failure: null });
+            return;
+          }
+          applyRoleplaySession({
+            ...current,
+            pending: false,
+            failure: {
+              kind: outcome.kind,
+              errorCode: outcome.errorCode,
+              copy: outcome.copy,
+              retryable: outcome.retryable,
+            },
+          });
+          return;
+        }
+
+        // 该做什么由纯函数决定：只有第 3 轮终局才会返回 `persist_terminal`。
+        const effect = resolveRoleplayTurnEffect({
+          requestedRound: current.round,
+          outcomeCompleted: outcome.completed,
+          stillOwner: stillOwner(),
+          attemptAlreadySaved: roleplaySavedAttemptsRef.current.has(
+            roleplayAttemptKey(current),
+          ),
+        });
+        if (effect.kind === 'ignore') {
+          return;
+        }
+
+        const userEntry: RoleplayMessage = { role: 'user', content: userMessage };
+        if (effect.kind === 'append_ongoing') {
+          if (outcome.completed) {
+            return;
+          }
+          applyRoleplaySession({
+            ...current,
+            messages: [
+              ...current.messages,
+              userEntry,
+              { role: 'opponent', content: outcome.opponentReply },
+            ],
+            round: effect.nextRound,
+            draft: '',
+            pending: false,
+            failure: null,
+          });
+          return;
+        }
+
+        if (!outcome.completed) {
+          return;
+        }
+        // 第 3 轮：先把完整 6 条往返收敛成终局复盘，再立即原子落库。
+        const transcript: readonly RoleplayMessage[] = [...current.messages, userEntry];
+        const terminal: RoleplayTerminalReview = {
+          score: outcome.score,
+          highlight: outcome.highlight,
+          improvement: outcome.improvement,
+          transcript,
+        };
+        const completedSession: RoleplaySessionState = {
+          ...current,
+          messages: transcript,
+          draft: '',
+          pending: false,
+          failure: null,
+          terminal,
+        };
+        applyRoleplaySession(completedSession);
+        await persistRoleplayTerminal(driver, completedSession, terminal, generation);
+      } finally {
+        roleplaySubmitInFlightRef.current = false;
+      }
+    }, [applyRoleplaySession, persistRoleplayTerminal, resolveDriver]);
+
+  /**
+   * 只重试第 3 轮复盘的保存（AI 结果已在内存里，绝不重跑请求、绝不重复入队）。
+   */
+  const retryRoleplaySave = useCallback(async (): Promise<void> => {
+    const current = roleplaySessionRef.current;
+    if (current === null || current.terminal === null || current.saved !== null) {
+      return;
+    }
+    const driver = await resolveDriver();
+    if (driver === null) {
+      showPillToast({ message: '本地书房还没有准备好，稍后再试一次。', kind: 'poke' });
+      return;
+    }
+    await persistRoleplayTerminal(
+      driver,
+      current,
+      current.terminal,
+      roleplayGenerationRef.current,
+    );
+  }, [persistRoleplayTerminal, resolveDriver]);
+
   return {
     status,
     errorMessage,
@@ -918,5 +1434,15 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
     refreshReviewQueue,
     setReviewControl,
     startDueReviewSession,
+    roleplayScenarios,
+    roleplaySummaries,
+    roleplaySession,
+    startRoleplay,
+    setRoleplayDraft,
+    submitRoleplayTurn,
+    retryRoleplaySave,
+    resetRoleplay,
+    cancelRoleplay,
+    refreshRoleplay,
   };
 }

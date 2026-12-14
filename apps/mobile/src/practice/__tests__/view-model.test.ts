@@ -12,7 +12,9 @@
  * 5. summaryHeadline / summaryDetail：答满 / 未答满 / 零新增零到期 / 都大于 0；
  * 6. resolveDeckActions：正反面 × 三状态 × 有无关联题 / 依据；
  * 7. answersForSession / sourceFor：题序与缺失默认值；
- * 8. scopeChipLabel：null / 空标题兜底 / 正常书名。
+ * 8. scopeChipLabel：null / 空标题兜底 / 正常书名；
+ * 9. VAN-246 情境对练文案：轮次 / 分数 / 复盘标题 / 历史标题与 meta /
+ *    输入区四态 / 说话人标签 / 情境 Chip 与来源标记 / 提交与占位文案 / 常量。
  */
 import { describe, expect, it } from 'vitest';
 
@@ -31,6 +33,9 @@ import type {
 } from '../types';
 import { practiceAnswerKey } from '../types';
 import {
+  ROLEPLAY_HISTORY_EMPTY,
+  ROLEPLAY_SCENARIO_EMPTY,
+  ROLEPLAY_KEY_MISSING_HINT,
   answersForSession,
   firstSentence,
   practiceModeLabel,
@@ -40,10 +45,22 @@ import {
   resolveDeckActions,
   resolveOptionVisual,
   resolveQuizPrimaryAction,
+  resolveRoleplayInputState,
+  resolveRoleplayTurnEffect,
   resolveSubjectiveVerdict,
   reviewDueActionLabel,
   reviewQueueSummaryLabel,
   reviewScheduleLabel,
+  roleplayHistoryMeta,
+  roleplayHistoryTitle,
+  roleplayInputPlaceholder,
+  roleplayRoundLabel,
+  roleplayScenarioChipLabel,
+  roleplayScenarioSourceLabel,
+  roleplayScoreLabel,
+  roleplaySpeakerLabel,
+  roleplaySubmitLabel,
+  roleplaySummaryHeadline,
   rubricLines,
   scopeChipLabel,
   sourceFor,
@@ -740,5 +757,207 @@ describe('主按钮 disabled 文案按题型区分（VAN-245）', () => {
     expect(quizPrimaryLabel('disabled')).toBe('请先选择一个选项');
     expect(quizPrimaryLabel('disabled', 'single_choice')).toBe('请先选择一个选项');
     expect(quizPrimaryLabel('disabled', 'true_false')).toBe('请先选择一个选项');
+  });
+});
+
+describe('情境对练文案（VAN-246）', () => {
+  it('practiceModeLabel：roleplay 在 dueCount 0 与 6 都是「情境对练」', () => {
+    expect(practiceModeLabel('roleplay' satisfies PracticeMode, 0)).toBe('情境对练');
+    expect(practiceModeLabel('roleplay' satisfies PracticeMode, 6)).toBe('情境对练');
+  });
+
+  it('roleplayRoundLabel：1..3 逐轮递进', () => {
+    expect(roleplayRoundLabel(1)).toBe('第 1 / 3 轮');
+    expect(roleplayRoundLabel(2)).toBe('第 2 / 3 轮');
+    expect(roleplayRoundLabel(3)).toBe('第 3 / 3 轮');
+  });
+
+  it('roleplayRoundLabel：越界与非法轮次收敛到合法区间', () => {
+    expect(roleplayRoundLabel(0)).toBe('第 1 / 3 轮');
+    expect(roleplayRoundLabel(4)).toBe('第 3 / 3 轮');
+    expect(roleplayRoundLabel(Number.NaN)).toBe('第 1 / 3 轮');
+  });
+
+  it('roleplayScoreLabel：整数 0..10 输出「N / 10 分」', () => {
+    expect(roleplayScoreLabel(8)).toBe('8 / 10 分');
+    expect(roleplayScoreLabel(0)).toBe('0 / 10 分');
+    expect(roleplayScoreLabel(10)).toBe('10 / 10 分');
+  });
+
+  it('roleplayScoreLabel：null / 越界 / 小数 → 空串（UI 隐藏分数）', () => {
+    expect(roleplayScoreLabel(null)).toBe('');
+    expect(roleplayScoreLabel(11)).toBe('');
+    expect(roleplayScoreLabel(-1)).toBe('');
+    expect(roleplayScoreLabel(8.5)).toBe('');
+  });
+
+  it('roleplaySummaryHeadline：本场对练完成 · 第 3 / 3 轮', () => {
+    expect(roleplaySummaryHeadline()).toBe('本场对练完成 · 第 3 / 3 轮');
+  });
+
+  it('roleplayHistoryTitle：双段与单段拼接', () => {
+    expect(roleplayHistoryTitle({ bookTitle: '山月记', scenarioTitle: '劝诱史官' })).toBe(
+      '《山月记》· 劝诱史官',
+    );
+    expect(roleplayHistoryTitle({ bookTitle: '山月记', scenarioTitle: null })).toBe('《山月记》');
+    expect(roleplayHistoryTitle({ bookTitle: null, scenarioTitle: '劝诱史官' })).toBe('劝诱史官');
+  });
+
+  it('roleplayHistoryTitle：都缺失 / 空串 → 兜底「已归档的对练情境」', () => {
+    expect(roleplayHistoryTitle({ bookTitle: null, scenarioTitle: null })).toBe(
+      '已归档的对练情境',
+    );
+    expect(roleplayHistoryTitle({ bookTitle: '   ', scenarioTitle: '' })).toBe(
+      '已归档的对练情境',
+    );
+  });
+
+  it('roleplayHistoryMeta：有分数拼「日期 · 分数」，无分数只留日期', () => {
+    expect(roleplayHistoryMeta({ localDate: '2026-12-14', score: 8 })).toBe(
+      '2026-12-14 · 8 / 10 分',
+    );
+    expect(roleplayHistoryMeta({ localDate: '2026-12-14', score: null })).toBe('2026-12-14');
+  });
+
+  it('resolveRoleplayInputState：按 Key 探测与完成态解析四态', () => {
+    expect(resolveRoleplayInputState({ hasAiKey: false, completed: false })).toBe('key_missing');
+    expect(resolveRoleplayInputState({ hasAiKey: null, completed: false })).toBe('probing');
+    expect(resolveRoleplayInputState({ hasAiKey: true, completed: false })).toBe('ready');
+    // 完成态优先：即使 Key 未配置也不再渲染输入区。
+    expect(resolveRoleplayInputState({ hasAiKey: false, completed: true })).toBe('complete');
+    expect(resolveRoleplayInputState({ hasAiKey: true, completed: true })).toBe('complete');
+  });
+
+  it('roleplaySpeakerLabel：首条对手「对手 · 开场」，后续对手「对手」，用户「我」', () => {
+    expect(roleplaySpeakerLabel({ role: 'opponent', isOpening: true })).toBe('对手 · 开场');
+    expect(roleplaySpeakerLabel({ role: 'opponent', isOpening: false })).toBe('对手');
+    expect(roleplaySpeakerLabel({ role: 'user', isOpening: false })).toBe('我');
+    // 用户永远不可能是开场方（首条固定为对手开场白）。
+    expect(roleplaySpeakerLabel({ role: 'user', isOpening: true })).toBe('我');
+  });
+
+  it('roleplayScenarioChipLabel：书名 + 情境名加书名号拼接', () => {
+    expect(roleplayScenarioChipLabel({ bookTitle: '山月记', title: '劝诱史官' })).toBe(
+      '《山月记》· 劝诱史官',
+    );
+  });
+
+  it('roleplayScenarioSourceLabel：pack / card_fallback 两来源标记', () => {
+    expect(roleplayScenarioSourceLabel('pack')).toBe('书包剧本');
+    expect(roleplayScenarioSourceLabel('card_fallback')).toBe('由知识卡生成');
+  });
+
+  it('roleplaySubmitLabel：按轮次与请求中区分', () => {
+    expect(roleplaySubmitLabel({ round: 1, pending: false })).toBe('发送这一轮');
+    expect(roleplaySubmitLabel({ round: 3, pending: false })).toBe('提交并看复盘');
+    expect(roleplaySubmitLabel({ round: 2, pending: true })).toBe('正在等对方回应…');
+  });
+
+  it('roleplayInputPlaceholder：三轮各有引导且互不相同', () => {
+    const round1 = roleplayInputPlaceholder(1);
+    const round2 = roleplayInputPlaceholder(2);
+    const round3 = roleplayInputPlaceholder(3);
+    expect(round1.length).toBeGreaterThan(0);
+    expect(round2.length).toBeGreaterThan(0);
+    expect(round3.length).toBeGreaterThan(0);
+    expect(round1).not.toBe(round2);
+    expect(round2).not.toBe(round3);
+    expect(round1).not.toBe(round3);
+  });
+
+  it('三个常量文案非空', () => {
+    expect(ROLEPLAY_KEY_MISSING_HINT.length).toBeGreaterThan(0);
+    expect(ROLEPLAY_HISTORY_EMPTY.length).toBeGreaterThan(0);
+    expect(ROLEPLAY_SCENARIO_EMPTY.length).toBeGreaterThan(0);
+  });
+
+  it('roleplay 文案零 emoji（无高码位字符）', () => {
+    const texts = [
+      roleplayRoundLabel(1),
+      roleplayInputPlaceholder(1),
+      roleplaySubmitLabel({ round: 2, pending: true }),
+      roleplaySummaryHeadline(),
+      ROLEPLAY_KEY_MISSING_HINT,
+      ROLEPLAY_HISTORY_EMPTY,
+      ROLEPLAY_SCENARIO_EMPTY,
+    ];
+    for (const text of texts) {
+      for (const char of text) {
+        expect(char.codePointAt(0) ?? 0).toBeLessThan(0x1f000);
+      }
+    }
+  });
+
+  it('resolveRoleplayTurnEffect：第 1 / 2 轮绝不落库，只推进对话', () => {
+    expect(
+      resolveRoleplayTurnEffect({
+        requestedRound: 1,
+        outcomeCompleted: false,
+        stillOwner: true,
+        attemptAlreadySaved: false,
+      }),
+    ).toEqual({ kind: 'append_ongoing', nextRound: 2 });
+    expect(
+      resolveRoleplayTurnEffect({
+        requestedRound: 2,
+        outcomeCompleted: false,
+        stillOwner: true,
+        attemptAlreadySaved: false,
+      }),
+    ).toEqual({ kind: 'append_ongoing', nextRound: 3 });
+  });
+
+  it('resolveRoleplayTurnEffect：第 3 轮完成才允许原子落库', () => {
+    expect(
+      resolveRoleplayTurnEffect({
+        requestedRound: 3,
+        outcomeCompleted: true,
+        stillOwner: true,
+        attemptAlreadySaved: false,
+      }),
+    ).toEqual({ kind: 'persist_terminal' });
+  });
+
+  it('resolveRoleplayTurnEffect：同场已保存 / 迟到回包 / 形状不符一律 ignore', () => {
+    // 同一场已保存过：绝不二次入队。
+    expect(
+      resolveRoleplayTurnEffect({
+        requestedRound: 3,
+        outcomeCompleted: true,
+        stillOwner: true,
+        attemptAlreadySaved: true,
+      }),
+    ).toEqual({ kind: 'ignore' });
+    // 迟到回包（已切情境 / 切书）：绝不串场、绝不落库。
+    for (const requestedRound of [1, 2, 3] as const) {
+      expect(
+        resolveRoleplayTurnEffect({
+          requestedRound,
+          outcomeCompleted: requestedRound === 3,
+          stillOwner: false,
+          attemptAlreadySaved: false,
+        }),
+      ).toEqual({ kind: 'ignore' });
+    }
+    // 第 3 轮却没拿到终局复盘：不落库。
+    expect(
+      resolveRoleplayTurnEffect({
+        requestedRound: 3,
+        outcomeCompleted: false,
+        stillOwner: true,
+        attemptAlreadySaved: false,
+      }),
+    ).toEqual({ kind: 'ignore' });
+    // 第 1 / 2 轮却拿到终局复盘：形状不符，丢弃。
+    for (const requestedRound of [1, 2] as const) {
+      expect(
+        resolveRoleplayTurnEffect({
+          requestedRound,
+          outcomeCompleted: true,
+          stillOwner: true,
+          attemptAlreadySaved: false,
+        }),
+      ).toEqual({ kind: 'ignore' });
+    }
   });
 });

@@ -12,7 +12,7 @@
 import type { CardProgressStatus } from '@glint/core';
 
 import type { LibraryBookKind } from '../db/library-store';
-import { practiceAnswerKey } from './types';
+import { practiceAnswerKey, ROLEPLAY_TOTAL_ROUNDS } from './types';
 import type {
   PracticeCardItem,
   PracticeMode,
@@ -469,5 +469,197 @@ export function practiceModeLabel(mode: PracticeMode, dueCount: number): string 
   if (mode === 'quiz') {
     return '随堂问答';
   }
+  if (mode === 'roleplay') {
+    return '情境对练';
+  }
   return dueCount > 0 ? `错题复习 · ${dueCount}` : '错题复习';
 }
+
+/* ------------------------------------------------------------------ */
+/* 情境对练文案（VAN-246）                                              */
+/* ------------------------------------------------------------------ */
+
+/** 轮次进度文案：「第 1 / 3 轮」..「第 3 / 3 轮」；非法轮次收敛到合法区间。 */
+export function roleplayRoundLabel(round: number): string {
+  const bounded = Number.isFinite(round)
+    ? Math.min(ROLEPLAY_TOTAL_ROUNDS, Math.max(1, Math.trunc(round)))
+    : 1;
+  return `第 ${bounded} / ${ROLEPLAY_TOTAL_ROUNDS} 轮`;
+}
+
+/** 对练输入框占位文案（按轮次给出不同的引导口吻）。 */
+export function roleplayInputPlaceholder(round: number): string {
+  if (round >= ROLEPLAY_TOTAL_ROUNDS) {
+    return '最后一句：把立场说完整，也给出一个可落地的做法…';
+  }
+  return round === 1
+    ? '回应对方这句开场白，把你的立场说清楚…'
+    : '接着对方的话往下说，别只讲道理…';
+}
+
+/** 提交按钮文案（按进行中 / 请求中区分）。 */
+export function roleplaySubmitLabel(options: {
+  readonly round: number;
+  readonly pending: boolean;
+}): string {
+  if (options.pending) {
+    return '正在等对方回应…';
+  }
+  return options.round >= ROLEPLAY_TOTAL_ROUNDS ? '提交并看复盘' : '发送这一轮';
+}
+
+/** 终局复盘分数文案：「8 / 10 分」；非整数或越界返回空串（UI 隐藏分数）。 */
+export function roleplayScoreLabel(score: number | null): string {
+  if (score === null || !Number.isInteger(score) || score < 0 || score > 10) {
+    return '';
+  }
+  return `${score} / 10 分`;
+}
+
+/** 终局复盘头部文案：「本场对练完成 · 第 3 / 3 轮」。 */
+export function roleplaySummaryHeadline(): string {
+  return `本场对练完成 · ${roleplayRoundLabel(ROLEPLAY_TOTAL_ROUNDS)}`;
+}
+
+/** 复盘记录标题：「《书名》· 情境名」；缺任一段都只渲染已有部分。 */
+export function roleplayHistoryTitle(input: {
+  readonly bookTitle: string | null;
+  readonly scenarioTitle: string | null;
+}): string {
+  const book = input.bookTitle?.trim() ?? '';
+  const scenario = input.scenarioTitle?.trim() ?? '';
+  if (book.length > 0 && scenario.length > 0) {
+    return `《${book}》· ${scenario}`;
+  }
+  if (scenario.length > 0) {
+    return scenario;
+  }
+  if (book.length > 0) {
+    return `《${book}》`;
+  }
+  return '已归档的对练情境';
+}
+
+/** 复盘记录副标题：「2026-12-14 · 8 / 10 分」；无分数只留日期。 */
+export function roleplayHistoryMeta(input: {
+  readonly localDate: string;
+  readonly score: number | null;
+}): string {
+  const scoreText = roleplayScoreLabel(input.score);
+  return scoreText.length > 0 ? `${input.localDate} · ${scoreText}` : input.localDate;
+}
+
+/**
+ * 对练输入区状态（纯函数，UI 直接按此渲染）：
+ * - `key_missing`：未配置 Key，只展示温和单行引导，绝不发请求；
+ * - `probing`：正在探测 Key 配置；
+ * - `ready`：可输入；
+ * - `complete`：已完成 3 轮，切换到终局复盘卡。
+ */
+export type RoleplayInputState = 'key_missing' | 'probing' | 'ready' | 'complete';
+
+/** 解析输入区状态：完成态优先，其次按 Key 探测结果。 */
+export function resolveRoleplayInputState(input: {
+  readonly hasAiKey: boolean | null;
+  readonly completed: boolean;
+}): RoleplayInputState {
+  if (input.completed) {
+    return 'complete';
+  }
+  if (input.hasAiKey === true) {
+    return 'ready';
+  }
+  return input.hasAiKey === false ? 'key_missing' : 'probing';
+}
+
+/** 无 AI Key 时的克制的单行引导（语义来自 `getErrorCopy('ai.key_missing')`）。 */
+export const ROLEPLAY_KEY_MISSING_HINT =
+  '尚未配置 AI 密钥，前往设置页填写后即可开启三轮对练。';
+
+/** 未接入设置页时的温和胶囊提示。 */
+export const ROLEPLAY_OPEN_SETTINGS_UNAVAILABLE = '设置页稍后开放，这里先看看情境与历史复盘。';
+
+/**
+ * 对话卡上的说话人标签：
+ * - 首条对手消息固定为「对手 · 开场」；
+ * - 其余对手消息为「对手」；用户消息为「我」。
+ */
+export function roleplaySpeakerLabel(input: {
+  readonly role: 'user' | 'opponent';
+  readonly isOpening: boolean;
+}): string {
+  if (input.role === 'user') {
+    return '我';
+  }
+  return input.isOpening ? '对手 · 开场' : '对手';
+}
+
+/** 情境 Chip 标签：「《书名》· 情境名」。 */
+export function roleplayScenarioChipLabel(scenario: {
+  readonly bookTitle: string;
+  readonly title: string;
+}): string {
+  const book = scenario.bookTitle.trim();
+  const title = scenario.title.trim();
+  if (book.length > 0 && title.length > 0) {
+    return `《${book}》· ${title}`;
+  }
+  return title.length > 0 ? title : book;
+}
+
+/** 情境来源的克制标记：知识卡兜底的情境需要让用户知道它从哪来。 */
+export function roleplayScenarioSourceLabel(
+  source: 'pack' | 'card_fallback',
+): string {
+  return source === 'pack' ? '书包剧本' : '由知识卡生成';
+}
+
+/** 复盘卡里的「最大亮点」/「一条改进话术」小标题。 */
+export const ROLEPLAY_HIGHLIGHT_LABEL = '最大亮点';
+export const ROLEPLAY_IMPROVEMENT_LABEL = '一条改进话术';
+
+/**
+ * 一轮 AI 回包应触发的动作（纯决策，控制器与单测共用同一份逻辑）。
+ *
+ * 这是「只在第 3 轮完成后原子落库」的核心不变量所在：
+ * - 回包已不属于当前这局（迟到 / 已切情境）→ `ignore`；
+ * - 第 1 / 2 轮拿到进行中结果 → 只把对话推进到下一轮，**绝不落库**；
+ * - 第 3 轮拿到终局复盘 → 才允许 `persist_terminal`；
+ * - 形状与请求轮次不符、或同一场已保存过 → `ignore`（绝不再写一次）。
+ */
+export type RoleplayTurnEffect =
+  | { readonly kind: 'ignore' }
+  | { readonly kind: 'append_ongoing'; readonly nextRound: 2 | 3 }
+  | { readonly kind: 'persist_terminal' };
+
+/** 解析一轮 AI 回包该做什么（见 `RoleplayTurnEffect` 的规则说明）。 */
+export function resolveRoleplayTurnEffect(input: {
+  readonly requestedRound: 1 | 2 | 3;
+  readonly outcomeCompleted: boolean;
+  readonly stillOwner: boolean;
+  readonly attemptAlreadySaved: boolean;
+}): RoleplayTurnEffect {
+  if (!input.stillOwner) {
+    return { kind: 'ignore' };
+  }
+  if (input.requestedRound === 3) {
+    if (!input.outcomeCompleted) {
+      return { kind: 'ignore' };
+    }
+    return input.attemptAlreadySaved ? { kind: 'ignore' } : { kind: 'persist_terminal' };
+  }
+  if (input.outcomeCompleted) {
+    // 第 1 / 2 轮却收到终局复盘：形状不符，丢弃（核心 schema 已拦截）。
+    return { kind: 'ignore' };
+  }
+  return {
+    kind: 'append_ongoing',
+    nextRound: input.requestedRound === 1 ? 2 : 3,
+  };
+}
+
+/** 历史复盘区的标题与空状态文案。 */
+export const ROLEPLAY_HISTORY_TITLE = '往期复盘';
+export const ROLEPLAY_HISTORY_EMPTY = '还没有完成过的对练，跑完三轮后会自动留档。';
+export const ROLEPLAY_SCENARIO_EMPTY = '当前范围还没有可对练的情境。';
+export const ROLEPLAY_DIALOGUE_TITLE = '本场对话';

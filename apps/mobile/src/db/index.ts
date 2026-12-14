@@ -20,3 +20,4 @@ export * from './highlight-store';
 export * from './book-importer';
 export * from './checkin-store';
 export * from './practice-store';
+export * from './roleplay-store';

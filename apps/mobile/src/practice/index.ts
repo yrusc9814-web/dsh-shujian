@@ -1,8 +1,8 @@
 /**
- * `src/practice` 统一出口（VAN-244 / VAN-245）。
+ * `src/practice` 统一出口（VAN-244 / VAN-245 / VAN-246）。
  *
  * UI（`app/index.tsx`）与宿主只从这里取训练场公共契约；
- * 持久化能力仍由 `src/db/practice-store` 提供，两处不重复定义。
+ * 持久化能力仍由 `src/db/practice-store` / `src/db/roleplay-store` 提供，两处不重复定义。
  */
 export {
   DEFAULT_PRACTICE_LIMIT,
@@ -38,9 +38,21 @@ export type {
   SubmitSubjectiveAttemptInput,
 } from '../db/practice-store';
 export {
+  completeRoleplaySession,
+  listRoleplayScenarios,
+  listRoleplaySummaries,
+} from '../db/roleplay-store';
+export type {
+  CompleteRoleplaySessionInput,
+  ListRoleplayScenariosOptions,
+  ListRoleplaySummariesOptions,
+} from '../db/roleplay-store';
+export {
   PRACTICE_QUIZ_TYPES,
+  ROLEPLAY_TOTAL_ROUNDS,
   parsePracticeAnswerKey,
   practiceAnswerKey,
+  roleplayScenarioKey,
 } from './types';
 export type {
   PracticeCardItem,
@@ -60,4 +72,11 @@ export type {
   PracticeSessionSnapshot,
   PracticeSessionSummary,
   PracticeSubmitResult,
+  RoleplayFailureState,
+  RoleplayScenarioItem,
+  RoleplayScenarioSource,
+  RoleplaySessionState,
+  RoleplaySummaryItem,
+  RoleplayTerminalReview,
+  RoleplayTurnNumber,
 } from './types';

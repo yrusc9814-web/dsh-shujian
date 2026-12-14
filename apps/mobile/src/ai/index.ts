@@ -5,7 +5,8 @@
  * - `ai-config-store`：非敏感元数据（SQLite `app_meta`）+ 密钥（安全存储）两段式读写；
  * - `expo-secret-store`：`expo-secure-store` 适配（唯一接触原生模块的文件）；
  * - `passage-companion`：段落伴读调用、上下文裁剪与「收藏为本章想法」正文格式化；
- * - `subjective-grading`：主观题 AI 简评调用与 rubric 兜底（VAN-245）。
+ * - `subjective-grading`：主观题 AI 简评调用与 rubric 兜底（VAN-245）；
+ * - `roleplay-runner`：3 轮线性情境对练回合调用（进行中 / 终局复盘，VAN-246）。
  *
  * 平台红线：除 `expo-secret-store` 外，本目录其余文件保持平台无关，
  * 可在 Node Vitest 下用真实 `node:sqlite` + 注入式 fetch 完整覆盖。
@@ -47,3 +48,13 @@ export type {
   GradeSubjectiveOutcome,
   GradeSubjectiveSuccess,
 } from './subjective-grading';
+
+export { runReaderRoleplayTurn } from './roleplay-runner';
+export type {
+  RoleplayFinalSuccess,
+  RoleplayOngoingSuccess,
+  RoleplayTurnFailure,
+  RoleplayTurnOutcome,
+  RoleplayTurnSuccess,
+  RunReaderRoleplayTurnOptions,
+} from './roleplay-runner';

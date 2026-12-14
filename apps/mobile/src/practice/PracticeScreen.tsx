@@ -1,7 +1,7 @@
 /**
- * 训练场主视图（VAN-244 / VAN-245）。
+ * 训练场主视图（VAN-244 / VAN-245 / VAN-246）。
  *
- * 三块真实能力：
+ * 四块真实能力：
  * 1. 知识卡扇形抽卡：真实 SQLite 卡组喂给 `ArcCardDeckFanPicker` 双模卡面；
  *    翻到背面静默推进 `viewed`，点「标记已领悟」推进 `understood`；
  *    卡面自带「练关联题」与「查看原书依据」两个闭环入口。
@@ -9,6 +9,9 @@
  *    `subjective` 主观简答双轨体验（VAN-245）：草稿多行输入 → AI 简评或
  *    参考要点自评 → 已答回执 + 参考对照，作答动作全部收在卡内，底部只管翻页。
  * 3. 错题复习队列：汇总卡 + 一键「只练到期错题」+ 每行暂停 / 恢复。
+ * 4. 情境对练（VAN-246）：3 轮线性对练，选情境 → 逐轮回应对手 →
+ *    终局复盘；第 3 轮完成才原子落库，中途切走零落库。输入区收在滚动内容
+ *    里（`bottomPanel` 返回 null），键盘高度沿用 `bottomGap` 垫高。
  *
  * 软键盘避让：`keyboardDidShow/Hide` 监听 → `keyboardHeight` → `TableScreen`
  * 的 `bottomGap`（内容区与 bottomPanel 的 paddingBottom 同步垫高，见
@@ -16,7 +19,8 @@
  *
  * 视觉红线：零阴影 / 零渐变 / 零模糊；圆角 `overflow: 'hidden'` 容器的
  * `borderWidth` 全程恒定（只切换 `borderColor`）；衬线文本只用 `<SerifText>`
- * 且不传字重；用户自由输入与 AI 点评统一 `<SansText>`。
+ * 且不传字重；用户自由输入与 AI 点评统一 `<SansText>`（对练对话、输入、
+ * AI 点评都可能是生僻字，绝不走衬线子集字体）。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Keyboard, Pressable, ScrollView, StyleSheet, TextInput, View } from 'react-native';
@@ -50,10 +54,21 @@ import type {
   PracticeSessionAnswer,
   PracticeSessionSnapshot,
   PracticeSessionSummary,
+  RoleplayScenarioItem,
+  RoleplaySessionState,
+  RoleplaySummaryItem,
 } from './types';
 import { summarizePracticeSession } from '../db/practice-store';
 import { practiceAnswerKey } from './types';
 import {
+  ROLEPLAY_DIALOGUE_TITLE,
+  ROLEPLAY_HIGHLIGHT_LABEL,
+  ROLEPLAY_HISTORY_EMPTY,
+  ROLEPLAY_HISTORY_TITLE,
+  ROLEPLAY_IMPROVEMENT_LABEL,
+  ROLEPLAY_KEY_MISSING_HINT,
+  ROLEPLAY_OPEN_SETTINGS_UNAVAILABLE,
+  ROLEPLAY_SCENARIO_EMPTY,
   practiceModeLabel,
   questionTypeLabel,
   quizEyebrowLabel,
@@ -61,10 +76,21 @@ import {
   resolveDeckActions,
   resolveOptionVisual,
   resolveQuizPrimaryAction,
+  resolveRoleplayInputState,
   resolveSubjectiveVerdict,
   reviewDueActionLabel,
   reviewQueueSummaryLabel,
   reviewScheduleLabel,
+  roleplayHistoryMeta,
+  roleplayHistoryTitle,
+  roleplayInputPlaceholder,
+  roleplayRoundLabel,
+  roleplayScenarioChipLabel,
+  roleplayScenarioSourceLabel,
+  roleplayScoreLabel,
+  roleplaySpeakerLabel,
+  roleplaySubmitLabel,
+  roleplaySummaryHeadline,
   rubricLines,
   subjectiveAnswerHeadline,
   subjectiveScoreLabel,
@@ -99,6 +125,11 @@ export interface PracticeScreenProps {
   readonly onOpenEvidence: (target: PracticeEvidenceTargetLike) => void;
   /** 单书详情页「直接刷题」的进站请求；null 表示自由进入。 */
   readonly request: PracticeLaunchRequest | null;
+  /**
+   * 打开设置页（对练 key_missing 引导条里的「去设置」入口）。
+   * 未传时点按只弹温和胶囊提示，不导航。
+   */
+  readonly onOpenSettings?: () => void;
 }
 
 /** 知识卡状态中文（动作区回执与无障碍文案共用）。 */
@@ -123,6 +154,7 @@ export function PracticeScreen({
   onOpenLibrary,
   onOpenEvidence,
   request,
+  onOpenSettings,
 }: PracticeScreenProps): React.JSX.Element {
   const [mode, setMode] = useState<PracticeMode>('deck');
   const [flipped, setFlipped] = useState(false);
@@ -173,6 +205,16 @@ export function PracticeScreen({
     refreshReviewQueue,
     setReviewControl,
     startDueReviewSession,
+    roleplayScenarios,
+    roleplaySummaries,
+    roleplaySession,
+    startRoleplay,
+    setRoleplayDraft,
+    submitRoleplayTurn,
+    retryRoleplaySave,
+    resetRoleplay,
+    cancelRoleplay,
+    refreshRoleplay,
   } = controller;
 
   // 作用域切换：卡组复位；review 模式只刷新队列，不重置卡组 / 会话状态。
@@ -309,27 +351,49 @@ export function PracticeScreen({
   );
 
   const handleSelectDeck = useCallback(() => {
+    // 从对练切走：立即放弃当前局（abort 在途请求，零落库）。
+    if (roleplaySession !== null) {
+      cancelRoleplay();
+    }
     setMode('deck');
     setSummaryVisible(false);
     clearGradeFailure();
-  }, [clearGradeFailure]);
+  }, [cancelRoleplay, clearGradeFailure, roleplaySession]);
 
   const handleSelectQuiz = useCallback(() => {
+    // 从对练切走：立即放弃当前局（abort 在途请求，零落库）。
+    if (roleplaySession !== null) {
+      cancelRoleplay();
+    }
     setMode('quiz');
     setSummaryVisible(false);
     clearGradeFailure();
     if (session === null || session.snapshot.completed) {
       bootQuiz(scopeBookId, false);
     }
-  }, [bootQuiz, clearGradeFailure, scopeBookId, session]);
+  }, [bootQuiz, cancelRoleplay, clearGradeFailure, scopeBookId, session]);
 
   /** 切到错题复习：只刷新队列，不重置卡组 / 会话状态。 */
   const handleSelectReview = useCallback(() => {
+    // 从对练切走：立即放弃当前局（abort 在途请求，零落库）。
+    if (roleplaySession !== null) {
+      cancelRoleplay();
+    }
     setMode('review');
     setSummaryVisible(false);
     clearGradeFailure();
     void refreshReviewQueue();
-  }, [clearGradeFailure, refreshReviewQueue]);
+  }, [cancelRoleplay, clearGradeFailure, refreshReviewQueue, roleplaySession]);
+
+  /** 切到情境对练：清问答失败提示；首次进入且没有情境时加载一次。 */
+  const handleSelectRoleplay = useCallback(() => {
+    setMode('roleplay');
+    setSummaryVisible(false);
+    clearGradeFailure();
+    if (roleplayScenarios.length === 0) {
+      void refreshRoleplay();
+    }
+  }, [clearGradeFailure, refreshRoleplay, roleplayScenarios.length]);
 
   // 未完成会话仍在第 N 题时，问答模式的「做完这一轮」不应被重置：
   // 用户切回知识卡再切回来，仍停在原题（会话由 SQLite 恢复兜底）。
@@ -342,10 +406,14 @@ export function PracticeScreen({
     lastRequestTokenRef.current = request.token;
     wantQuizRef.current = true;
     setScopeBookId(request.bookId);
+    // 从对练切走：立即放弃当前局（零落库），再进问答组卷。
+    if (roleplaySession !== null) {
+      cancelRoleplay();
+    }
     setMode('quiz');
     setSummaryVisible(false);
     bootQuiz(request.bookId, false);
-  }, [bootQuiz, request, setScopeBookId]);
+  }, [bootQuiz, cancelRoleplay, request, roleplaySession, setScopeBookId]);
 
   // 从知识卡「练关联题」进入的问答也走同一套启动路径。
   useEffect(() => {
@@ -397,6 +465,10 @@ export function PracticeScreen({
     if (activeCard === undefined || activeCard.relatedQuestions.length === 0) {
       return;
     }
+    // 从对练切走：立即放弃当前局（零落库），再进问答组卷。
+    if (roleplaySession !== null) {
+      cancelRoleplay();
+    }
     setScopeBookId(activeCard.bookId);
     setMode('quiz');
     setSummaryVisible(false);
@@ -409,7 +481,7 @@ export function PracticeScreen({
     }).finally(() => {
       setQuizPending(false);
     });
-  }, [activeCard, clearGradeFailure, ensureSession, setScopeBookId]);
+  }, [activeCard, cancelRoleplay, clearGradeFailure, ensureSession, roleplaySession, setScopeBookId]);
 
   const handleOpenCardEvidence = useCallback(() => {
     if (activeCard === undefined || activeCard.evidence === null) {
@@ -493,7 +565,9 @@ export function PracticeScreen({
     session === null ? null : summarizePracticeSession(session);
 
   const isDeck = mode === 'deck';
+  const isQuiz = mode === 'quiz';
   const isReview = mode === 'review';
+  const isRoleplay = mode === 'roleplay';
   const scopeChips = (
     <ScrollView
       horizontal
@@ -524,13 +598,38 @@ export function PracticeScreen({
   );
 
   const dueCount = reviewQueue?.summary.dueCount ?? 0;
+  // 对练局的轮次与复盘视图（saved 非空 = 整场已收尾，标题切到「对练复盘」）。
+  const roleplaySavedSummary = roleplaySession?.saved ?? null;
+  const roleplayHeaderLabel = roleplaySession === null
+    ? '训练 · 情境对练'
+    : roleplaySavedSummary !== null
+      ? '训练 · 对练复盘'
+      : `训练 · 对练 ${roleplayRoundLabel(roleplaySession.round)}`;
   const headerLabel = isDeck
     ? '训练 · 知识卡组'
-    : isReview
-      ? '训练 · 错题复习'
-      : showSummary
-        ? '训练 · 本轮小结'
-        : `训练 · 第 ${Math.min(currentIndex + 1, Math.max(1, questions.length))} 题`;
+    : isRoleplay
+      ? roleplayHeaderLabel
+      : isReview
+        ? '训练 · 错题复习'
+        : showSummary
+          ? '训练 · 本轮小结'
+          : `训练 · 第 ${Math.min(currentIndex + 1, Math.max(1, questions.length))} 题`;
+
+  /** 返回今日：离开前先放弃在途对练（abort + 失效），绝不后台跑完再写库。 */
+  const handleBack = useCallback((): void => {
+    if (roleplaySession !== null) {
+      cancelRoleplay();
+    }
+    onBack();
+  }, [cancelRoleplay, onBack, roleplaySession]);
+
+  /** 前往书房：离开训练页前放弃在途对练（与返回今日同口径）。 */
+  const handleOpenLibrary = useCallback((): void => {
+    if (roleplaySession !== null) {
+      cancelRoleplay();
+    }
+    onOpenLibrary();
+  }, [cancelRoleplay, onOpenLibrary, roleplaySession]);
 
   /**
    * 空状态文案：
@@ -543,9 +642,10 @@ export function PracticeScreen({
     session === null &&
     !quizPending;
   const emptyState = scopedBookEmpty ? getEmptyStateCopy('book_question_pack.empty') : null;
-  // review 有专属空状态（见 ReviewPanel），绝不走通用空状态。
+  // review / roleplay 都有专属面板（ReviewPanel / RoleplayPanel），绝不走通用空状态。
   const showEmpty =
     !isReview &&
+    !isRoleplay &&
     ((isDeck && cards.length === 0) || (!isDeck && session === null && !busy && !quizPending));
 
   /** 一键「只练到期错题」：收起键盘 → 组卷成功后切到问答模式。 */
@@ -683,7 +783,7 @@ export function PracticeScreen({
         <KeyCapsule label={deckActions.primaryLabel} onPress={handleDeckPrimary} />
       </View>
     )
-  ) : isReview ? null : showSummary ? null : currentQuestion === undefined ? null : (
+  ) : isReview || isRoleplay ? null : showSummary ? null : currentQuestion === undefined ? null : (
     // 主观题未作答时底部只放依据入口（作答动作全部收在卡内，见 SubjectiveQuizCard）；
     // 已作答 / 客观题沿用「下一题 / 小结 / 再来一组」的翻页主键。
     <View style={styles.bottomPanel}>
@@ -710,7 +810,7 @@ export function PracticeScreen({
       // 若保留面板会被撑高一个键盘高度、把题卡压成一条缝。
       bottomGap={keyboardHeight > 0 ? keyboardHeight : 0}
       statusBarStyle={null}
-      // 主观题有内联输入框：键盘弹起时第一次点按钮必须直接命中按钮，
+      // 对练 / 主观题都有内联输入框：键盘弹起时第一次点按钮必须直接命中按钮，
       // 而不是只把键盘收起来（默认 'never' 会吞掉那一次点击）。
       keyboardShouldPersistTaps="handled"
       bar={
@@ -720,7 +820,7 @@ export function PracticeScreen({
               icon={ArrowLeft}
               surface="felt"
               accessibilityLabel="回到今日"
-              onPress={onBack}
+              onPress={handleBack}
             />
           }
           label={headerLabel}
@@ -730,7 +830,12 @@ export function PracticeScreen({
         keyboardHeight > 0 || bottomPanel === null ? undefined : bottomPanel
       }
     >
-      <View style={styles.modeRow}>
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        contentContainerStyle={styles.modeRowContent}
+        style={styles.modeRow}
+      >
         <Chip
           label={practiceModeLabel('deck', dueCount)}
           surface="felt"
@@ -740,7 +845,7 @@ export function PracticeScreen({
         <Chip
           label={practiceModeLabel('quiz', dueCount)}
           surface="felt"
-          selected={!isDeck && !isReview}
+          selected={isQuiz}
           onPress={handleSelectQuiz}
         />
         <Chip
@@ -749,7 +854,13 @@ export function PracticeScreen({
           selected={isReview}
           onPress={handleSelectReview}
         />
-      </View>
+        <Chip
+          label={practiceModeLabel('roleplay', dueCount)}
+          surface="felt"
+          selected={isRoleplay}
+          onPress={handleSelectRoleplay}
+        />
+      </ScrollView>
       {scopeChips}
 
       {status === 'loading' ? (
@@ -771,6 +882,23 @@ export function PracticeScreen({
           onToggleControl={handleToggleReviewControl}
           onSelectQuiz={handleSelectQuiz}
           onSelectDeck={handleSelectDeck}
+        />
+      ) : isRoleplay ? (
+        <RoleplayPanel
+          scenarios={roleplayScenarios}
+          summaries={roleplaySummaries}
+          session={roleplaySession}
+          hasAiKey={hasAiKey}
+          onOpenSettings={onOpenSettings}
+          onStartScenario={startRoleplay}
+          onDraftChange={setRoleplayDraft}
+          onSubmitTurn={() => {
+            void submitRoleplayTurn();
+          }}
+          onRetrySave={() => {
+            void retryRoleplaySave();
+          }}
+          onReset={resetRoleplay}
         />
       ) : showEmpty ? (
         <View style={styles.emptyWrap}>
@@ -810,13 +938,13 @@ export function PracticeScreen({
                 size="small"
                 label="回到书房"
                 accessibilityLabel="回到书房页"
-                onPress={onOpenLibrary}
+                onPress={handleOpenLibrary}
               />
               <QuietCapsule
                 size="small"
                 label="回到今日"
                 accessibilityLabel="回到今日页"
-                onPress={onBack}
+                onPress={handleBack}
               />
             </View>
           </FreeCard>
@@ -925,6 +1053,373 @@ export function PracticeScreen({
         />
       )}
     </TableScreen>
+  );
+}
+
+/**
+ * 情境对练面板（VAN-246）。
+ *
+ * 区块自上而下：情境选择 → 当前情境卡 → 对话流 → 本轮失败卡 →
+ * 输入区 / 引导区 → 终局复盘卡 → 往期复盘。
+ *
+ * 离线规则：往期复盘是已落库数据，必须独立于 `hasAiKey` 渲染；
+ * 输入区按 `resolveRoleplayInputState` 四态渲染（key_missing 只给温和
+ * 引导条，绝不发请求）。视觉红线：零阴影 / 零渐变 / 零模糊；对话、
+ * 输入、AI 点评一律 `<SansText>`（生僻字不落衬线子集）。
+ */
+function RoleplayPanel({
+  scenarios,
+  summaries,
+  session,
+  hasAiKey,
+  onOpenSettings,
+  onStartScenario,
+  onDraftChange,
+  onSubmitTurn,
+  onRetrySave,
+  onReset,
+}: {
+  readonly scenarios: readonly RoleplayScenarioItem[];
+  readonly summaries: readonly RoleplaySummaryItem[];
+  readonly session: RoleplaySessionState | null;
+  readonly hasAiKey: boolean | null;
+  readonly onOpenSettings: (() => void) | undefined;
+  readonly onStartScenario: (scenario: RoleplayScenarioItem) => void;
+  readonly onDraftChange: (text: string) => void;
+  readonly onSubmitTurn: () => void;
+  readonly onRetrySave: () => void;
+  readonly onReset: () => void;
+}): React.JSX.Element {
+  const completed = session !== null && (session.terminal !== null || session.saved !== null);
+  const inputState = resolveRoleplayInputState({
+    hasAiKey,
+    completed,
+  });
+  // 终局复盘数据：优先展示已落库的 saved，落库失败退回内存里的 terminal。
+  const review = session?.saved ?? session?.terminal ?? null;
+  const scoreLabel = roleplayScoreLabel(review?.score ?? null);
+  // 未配置 Key 且尚未开局：进入即给一条温和单行引导，不要求先选情境。
+  const showRoleplayKeyMissingGuide = session === null && inputState === 'key_missing';
+  // 会话态没带来源标记，从情境列表按作用域键找回（card_fallback 需要标注来路）。
+  const currentScenario =
+    session === null
+      ? null
+      : (scenarios.find(
+          (scenario) => scenario.bookId === session.bookId && scenario.scenarioId === session.scenarioId,
+        ) ?? null);
+
+  /** 提交本轮：先收键盘（键盘收起腾出视野，按钮可达）。 */
+  const handleSubmitTurn = useCallback((): void => {
+    Keyboard.dismiss();
+    onSubmitTurn();
+  }, [onSubmitTurn]);
+
+  return (
+    <View style={styles.roleplayWrap}>
+      {/* 0. 未配置 Key：进入即给一条温和单行引导，不要求先选情境。 */}
+      {showRoleplayKeyMissingGuide ? (
+        <View style={styles.roleplayEmptyWrap}>
+          <FreeCard>
+            <View style={styles.roleplayKeyMissingRow}>
+              <View style={styles.roleplayKeyMissingText}>
+                <SansText variant="meta" style={styles.roleplayKeyMissingHint}>
+                  {ROLEPLAY_KEY_MISSING_HINT}
+                </SansText>
+              </View>
+              <QuietCapsule
+                size="small"
+                label="去设置"
+                accessibilityLabel="去设置页填写 AI 密钥"
+                onPress={
+                  onOpenSettings === undefined
+                    ? () => {
+                        showPillToast({
+                          message: ROLEPLAY_OPEN_SETTINGS_UNAVAILABLE,
+                          kind: 'poke',
+                        });
+                      }
+                    : onOpenSettings
+                }
+              />
+            </View>
+          </FreeCard>
+        </View>
+      ) : null}
+      {/* 1. 情境选择区：横向滚动 Chip；空范围给温和文案，不渲染死入口。 */}
+      {scenarios.length === 0 ? (
+        <View style={styles.roleplayEmptyWrap}>
+          <FreeCard>
+            <SansText variant="body" style={styles.roleplayEmptyBody}>
+              {ROLEPLAY_SCENARIO_EMPTY}
+            </SansText>
+          </FreeCard>
+        </View>
+      ) : (
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.roleplayScenarioRowContent}
+          style={styles.roleplayScenarioRow}
+        >
+          {scenarios.map((scenario) => {
+            const selected =
+              session?.scenarioId === scenario.scenarioId &&
+              session?.bookId === scenario.bookId;
+            return (
+              <Chip
+                key={`${scenario.bookId}\u0000${scenario.scenarioId}`}
+                label={roleplayScenarioChipLabel(scenario)}
+                surface="paper"
+                selected={selected}
+                onPress={() => {
+                  onStartScenario(scenario);
+                }}
+              />
+            );
+          })}
+        </ScrollView>
+      )}
+
+      {/* 2. 当前情境卡（开局后出现）。 */}
+      {session === null ? null : (
+        <FreeCard>
+          <SansText variant="eyebrow" style={styles.cardEyebrow}>
+            ROLEPLAY SCENARIO
+          </SansText>
+          <SansText variant="meta" style={styles.roleplayBookTitle}>
+            {`《${session.bookTitle}》`}
+          </SansText>
+          <SerifText variant="sectionHead" style={styles.roleplayScenarioTitle}>
+            {session.scenarioTitle}
+          </SerifText>
+          {currentScenario === null ? null : (
+            <SansText variant="meta" style={styles.roleplayBookTitle}>
+              {roleplayScenarioSourceLabel(currentScenario.source)}
+            </SansText>
+          )}
+          <SansText variant="body" style={styles.roleplayContextText}>
+            {session.scenarioContext}
+          </SansText>
+          <WashWell style={styles.roleplayGoalWell}>
+            <SansText variant="meta" style={styles.roleplayWellLabel}>
+              对练目标
+            </SansText>
+            <SansText variant="body" style={styles.roleplayWellBody}>
+              {session.goal}
+            </SansText>
+          </WashWell>
+          <SansText variant="meta" style={styles.roleplayRoundNote}>
+            {roleplayRoundLabel(session.round)}
+          </SansText>
+        </FreeCard>
+      )}
+
+      {/* 3. 对话流卡（开局后出现；逐条 SansText，开场浅底）。 */}
+      {session === null || session.messages.length === 0 ? null : (
+        <FreeCard>
+          <SansText variant="eyebrow" style={styles.cardEyebrow}>
+            {ROLEPLAY_DIALOGUE_TITLE}
+          </SansText>
+          <View style={styles.roleplayMessageList}>
+            {session.messages.map((message, index) => {
+              const isOpening = index === 0;
+              return (
+                <View
+                  key={`${index}-${message.role}`}
+                  style={[
+                    styles.roleplayMessage,
+                    isOpening ? styles.roleplayMessageOpening : null,
+                  ]}
+                >
+                  <SansText variant="meta" style={styles.roleplaySpeakerLabel}>
+                    {roleplaySpeakerLabel({ role: message.role, isOpening })}
+                  </SansText>
+                  <SansText variant="body" style={styles.roleplayMessageBody}>
+                    {message.content}
+                  </SansText>
+                </View>
+              );
+            })}
+          </View>
+        </FreeCard>
+      )}
+
+      {/* 4. 本轮失败卡：脱敏 copy + 重试（key_missing 只给引导，不给重试）。 */}
+      {session?.failure == null ? null : (
+        <FreeCard>
+          <WashWell style={styles.roleplayFailureWell}>
+            <SansText variant="meta" style={styles.roleplayFailureTitle}>
+              {session.failure.copy.title}
+            </SansText>
+            <SansText variant="body" style={styles.roleplayFailureBody}>
+              {session.failure.copy.message}
+            </SansText>
+            {session.failure.kind === 'key_missing' ? null : session.failure.retryable ? (
+              <View style={styles.roleplayFailureActions}>
+                <KeyCapsule
+                  size="small"
+                  label="重试本轮"
+                  accessibilityLabel="重试这一轮对练回应"
+                  onPress={handleSubmitTurn}
+                />
+              </View>
+            ) : null}
+          </WashWell>
+        </FreeCard>
+      )}
+
+      {/* 5. 输入区 / 引导区（完成态不渲染，改看终局复盘卡）。 */}
+      {session === null || completed ? null : inputState === 'ready' ? (
+        <FreeCard>
+          <TextInput
+            value={session.draft}
+            onChangeText={onDraftChange}
+            editable={!session.pending}
+            multiline
+            placeholder={roleplayInputPlaceholder(session.round)}
+            placeholderTextColor={colors.ink3}
+            textAlignVertical="top"
+            autoCorrect={false}
+            autoCapitalize="none"
+            blurOnSubmit={false}
+            accessibilityLabel="对练回应输入框"
+            style={styles.roleplayInput}
+          />
+          <View style={styles.roleplayInputActions}>
+            <KeyCapsule
+              label={roleplaySubmitLabel({ round: session.round, pending: session.pending })}
+              disabled={session.pending || session.draft.trim().length === 0}
+              accessibilityLabel="提交这一轮对练回应"
+              onPress={handleSubmitTurn}
+            />
+          </View>
+        </FreeCard>
+      ) : inputState === 'key_missing' ? (
+        <View style={styles.roleplayEmptyWrap}>
+          <FreeCard>
+            <View style={styles.roleplayKeyMissingRow}>
+              <View style={styles.roleplayKeyMissingText}>
+                <SansText variant="meta" style={styles.roleplayKeyMissingHint}>
+                  {ROLEPLAY_KEY_MISSING_HINT}
+                </SansText>
+              </View>
+              <QuietCapsule
+                size="small"
+                label="去设置"
+                accessibilityLabel="去设置页填写 AI 密钥"
+                onPress={
+                  onOpenSettings === undefined
+                    ? () => {
+                        showPillToast({
+                          message: ROLEPLAY_OPEN_SETTINGS_UNAVAILABLE,
+                          kind: 'poke',
+                        });
+                      }
+                    : onOpenSettings
+                }
+              />
+            </View>
+          </FreeCard>
+        </View>
+      ) : (
+        <View style={styles.roleplayEmptyWrap}>
+          <FreeCard>
+            <SansText variant="meta" style={styles.roleplayKeyMissingHint}>
+              正在确认 AI 配置…
+            </SansText>
+          </FreeCard>
+        </View>
+      )}
+
+      {/* 6. 终局复盘卡（terminal 已拿到或 saved 已落库）。 */}
+      {review === null ? null : (
+        <FreeCard>
+          <SansText variant="eyebrow" style={styles.cardEyebrow}>
+            ROLEPLAY REVIEW
+          </SansText>
+          <SerifText variant="name" style={styles.roleplayReviewTitle}>
+            {roleplaySummaryHeadline()}
+          </SerifText>
+          {scoreLabel.length > 0 ? (
+            <SansText style={styles.roleplayScore}>{scoreLabel}</SansText>
+          ) : null}
+          <SansText variant="meta" style={styles.roleplayWellLabel}>
+            {ROLEPLAY_HIGHLIGHT_LABEL}
+          </SansText>
+          <SansText variant="body" style={styles.roleplayWellBody}>
+            {review.highlight}
+          </SansText>
+          <SansText variant="meta" style={styles.roleplayReviewImprovementLabel}>
+            {ROLEPLAY_IMPROVEMENT_LABEL}
+          </SansText>
+          <SansText variant="body" style={styles.roleplayWellBody}>
+            {review.improvement}
+          </SansText>
+          {session?.saveFailed === true ? (
+            <View style={styles.roleplaySaveRetryRow}>
+              <SansText variant="meta" style={styles.roleplaySaveRetryNote}>
+                复盘暂未写进本机，稍后可以重试保存。
+              </SansText>
+              <KeyCapsule
+                size="small"
+                label="重试保存"
+                accessibilityLabel="重试保存这场对练的复盘"
+                onPress={onRetrySave}
+              />
+            </View>
+          ) : session?.saved != null ? (
+            <SansText variant="meta" style={styles.roleplaySaveRetryNote}>
+              已存进本机复盘记录。
+            </SansText>
+          ) : null}
+          <View style={styles.roleplayResetRow}>
+            <QuietCapsule
+              size="small"
+              label="再对一次"
+              accessibilityLabel="用同一情境重新开始对练"
+              onPress={onReset}
+            />
+          </View>
+        </FreeCard>
+      )}
+
+      {/* 7. 往期复盘区：离线已落库数据，独立于 hasAiKey 渲染。 */}
+      <View style={styles.roleplayHistoryBlock}>
+        <SansText variant="eyebrow" style={styles.roleplayHistoryTitle}>
+          {ROLEPLAY_HISTORY_TITLE}
+        </SansText>
+        {summaries.length === 0 ? (
+          <View style={styles.roleplayEmptyWrap}>
+            <FreeCard>
+              <SansText variant="body" style={styles.roleplayEmptyBody}>
+                {ROLEPLAY_HISTORY_EMPTY}
+              </SansText>
+            </FreeCard>
+          </View>
+        ) : (
+          summaries.map((item) => (
+            <FreeCard key={item.clientEventId}>
+              <SansText variant="body" style={styles.roleplayHistoryItemTitle}>
+                {roleplayHistoryTitle(item)}
+              </SansText>
+              <SansText variant="meta" style={styles.roleplayHistoryItemMeta}>
+                {roleplayHistoryMeta(item)}
+              </SansText>
+              {item.highlight.trim().length > 0 ? (
+                <SansText variant="caption" numberOfLines={2} style={styles.roleplayHistoryLine}>
+                  {`${ROLEPLAY_HIGHLIGHT_LABEL}：${item.highlight}`}
+                </SansText>
+              ) : null}
+              {item.improvement.trim().length > 0 ? (
+                <SansText variant="caption" numberOfLines={2} style={styles.roleplayHistoryLine}>
+                  {`${ROLEPLAY_IMPROVEMENT_LABEL}：${item.improvement}`}
+                </SansText>
+              ) : null}
+            </FreeCard>
+          ))
+        )}
+      </View>
+    </View>
   );
 }
 
@@ -1582,12 +2077,14 @@ function EvidenceCapsule({
 }
 
 const styles = StyleSheet.create({
+  // 模式栏：4 枚 Chip 横向可滚（内容 padding 与间距放进 contentContainerStyle）。
   modeRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    columnGap: 8,
-    paddingHorizontal: 16,
     marginBottom: 6,
+  },
+  modeRowContent: {
+    paddingHorizontal: 16,
+    columnGap: 8,
+    alignItems: 'center',
   },
   chipRow: {
     marginBottom: 4,
@@ -1918,6 +2415,160 @@ const styles = StyleSheet.create({
   reviewControlRow: {
     marginTop: 10,
     flexDirection: 'row',
+  },
+  // ---- 情境对练（VAN-246）----
+  roleplayWrap: {
+    paddingTop: 2,
+    rowGap: 8,
+  },
+  roleplayScenarioRow: {
+    flexGrow: 0,
+  },
+  roleplayScenarioRowContent: {
+    paddingHorizontal: 16,
+    columnGap: 8,
+    alignItems: 'center',
+  },
+  roleplayEmptyWrap: {
+    paddingHorizontal: 0,
+  },
+  roleplayEmptyBody: {
+    color: colors.ink2,
+  },
+  roleplayBookTitle: {
+    marginTop: 6,
+    color: colors.ink3,
+  },
+  roleplayScenarioTitle: {
+    marginTop: 2,
+    color: colors.ink,
+  },
+  roleplayContextText: {
+    marginTop: 10,
+    color: colors.ink2,
+  },
+  roleplayGoalWell: {
+    marginTop: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    rowGap: 6,
+  },
+  roleplayWellLabel: {
+    color: colors.ink3,
+  },
+  roleplayWellBody: {
+    color: colors.ink2,
+  },
+  roleplayRoundNote: {
+    marginTop: 10,
+    color: colors.ink3,
+  },
+  roleplayMessageList: {
+    marginTop: 10,
+    rowGap: 10,
+  },
+  // 边框宽度恒定 1.5（透明为常态色），开场行只切底色，绝不跨渲染增删 borderWidth。
+  roleplayMessage: {
+    borderRadius: radii.well,
+    borderWidth: 1.5,
+    borderColor: 'transparent',
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    rowGap: 4,
+  },
+  roleplayMessageOpening: {
+    backgroundColor: colors.wash,
+  },
+  roleplaySpeakerLabel: {
+    color: colors.ink3,
+  },
+  roleplayMessageBody: {
+    color: colors.ink,
+  },
+  roleplayFailureWell: {
+    marginTop: 0,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    rowGap: 6,
+  },
+  roleplayFailureTitle: {
+    color: colors.warning,
+    fontWeight: '600',
+  },
+  roleplayFailureBody: {
+    color: colors.ink2,
+  },
+  roleplayFailureActions: {
+    marginTop: 8,
+    flexDirection: 'row',
+  },
+  roleplayInput: {
+    minHeight: 88,
+    backgroundColor: colors.wash,
+    borderRadius: radii.input,
+    padding: 12,
+    fontSize: 14,
+    lineHeight: 21,
+    color: colors.ink,
+  },
+  roleplayInputActions: {
+    marginTop: 12,
+  },
+  roleplayKeyMissingRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    columnGap: 12,
+  },
+  roleplayKeyMissingText: {
+    flex: 1,
+    rowGap: 2,
+  },
+  roleplayKeyMissingHint: {
+    color: colors.ink3,
+  },
+  roleplayReviewTitle: {
+    marginTop: 8,
+    color: colors.ink,
+  },
+  roleplayScore: {
+    marginTop: 6,
+    fontSize: 28,
+    lineHeight: 34,
+    fontWeight: '600',
+    color: colors.done,
+  },
+  roleplayReviewImprovementLabel: {
+    marginTop: 10,
+    color: colors.ink3,
+  },
+  roleplaySaveRetryRow: {
+    marginTop: 12,
+    rowGap: 8,
+  },
+  roleplaySaveRetryNote: {
+    color: colors.ink3,
+  },
+  roleplayResetRow: {
+    marginTop: 14,
+    flexDirection: 'row',
+  },
+  roleplayHistoryBlock: {
+    rowGap: 8,
+    paddingBottom: 8,
+  },
+  roleplayHistoryTitle: {
+    color: colors.onBaize2,
+  },
+  roleplayHistoryItemTitle: {
+    color: colors.ink,
+  },
+  roleplayHistoryItemMeta: {
+    marginTop: 4,
+    color: colors.ink3,
+  },
+  roleplayHistoryLine: {
+    marginTop: 6,
+    color: colors.ink2,
   },
   bottomPanel: {
     rowGap: 8,
