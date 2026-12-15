@@ -15,7 +15,8 @@
     "test": "npm run test --workspaces --if-present",
     "check:arch": "node scripts/check-arch.mjs",
     "check:glyphs": "node scripts/check-serif-glyphs.mjs",
-    "lint": "eslint apps/mobile"
+    "lint": "eslint apps/mobile",
+    "cloud:issue-transfer": "npm run cloud:issue-transfer --workspace @glint/cloud"
   },
   "devDependencies": {
     "@expo-google-fonts/noto-serif-sc": "^0.4.4",

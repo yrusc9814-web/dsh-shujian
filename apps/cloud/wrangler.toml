@@ -5,3 +5,13 @@ compatibility_flags = ["nodejs_compat"]
 
 [observability]
 enabled = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "glint-club-db"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+[[r2_buckets]]
+binding = "BOOK_PACKS"
+bucket_name = "glint-book-packs"
