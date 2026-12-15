@@ -188,6 +188,7 @@ export function DynamicPillToast({
 
   return (
     <View
+      collapsable={false}
       pointerEvents="box-none"
       style={[
         {

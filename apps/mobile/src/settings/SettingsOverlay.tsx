@@ -107,6 +107,8 @@ function SettingsField({
         placeholderTextColor={colors.ink3}
         autoCapitalize="none"
         autoCorrect={false}
+        multiline={false}
+        numberOfLines={1}
         secureTextEntry={secureTextEntry}
         editable={editable}
         accessibilityLabel={accessibilityLabel}
@@ -788,7 +790,11 @@ const styles = StyleSheet.create({
     borderColor: colors.hairline,
     backgroundColor: colors.wash,
     paddingHorizontal: 14,
+    paddingVertical: 0,
     fontSize: 15,
+    lineHeight: 20,
+    textAlignVertical: 'center',
+    includeFontPadding: false,
     color: colors.ink,
   },
   clearKey: {

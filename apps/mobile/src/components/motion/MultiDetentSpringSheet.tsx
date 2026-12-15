@@ -425,7 +425,12 @@ export const MultiDetentSpringSheet = forwardRef<
 
   return (
     // 外层铺满全屏但 box-none：抽屉关闭时不拦截任何触摸，打开时遮罩才接管。
-    <View pointerEvents="box-none" style={[StyleSheet.absoluteFill, style]}>
+    // collapsable={false}：保留独立原生 ViewGroup，避免安卓视图拍平让抽屉层级失控。
+    <View
+      collapsable={false}
+      pointerEvents="box-none"
+      style={[StyleSheet.absoluteFill, style]}
+    >
       <BottomSheet
         ref={sheetRef}
         index={-1}

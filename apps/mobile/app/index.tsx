@@ -795,7 +795,10 @@ function BookDetailOverlay({
     timerRef.current = setTimeout(onClose, 200);
   }, [onClose, opacity]);
   return (
-    <Animated.View style={[StyleSheet.absoluteFill, styles.detailOverlay, { opacity }]}>
+    <Animated.View
+      collapsable={false}
+      style={[StyleSheet.absoluteFill, styles.detailOverlay, { opacity }]}
+    >
       <BookDetailContent
         book={book}
         onBack={close}
@@ -1394,7 +1397,7 @@ export default function ShowcaseScreen(): React.JSX.Element {
 
   return (
     <ReducedMotionOverrideProvider forceReducedMotion={forceReducedMotion}>
-      <View style={styles.root} onLayout={handleLayout}>
+      <View collapsable={false} style={styles.root} onLayout={handleLayout}>
         {/* 状态栏单一来源：四页签姿态全部传 statusBarStyle={null}。
             阅读器打开期间随纸色联动（纸色主题自带 barStyle：white/warm → dark，night → light）；
             退出阅读器回到 Baize Folio 立即切回 light。 */}
@@ -1491,7 +1494,7 @@ export default function ShowcaseScreen(): React.JSX.Element {
             金句本保持挂载（筛选、滚动位置、已读数据全部保留），退出阅读器即原样回到金句本；
             物理返回键由 back-priority 保证「阅读器开着时先退阅读器、再关金句本」。 */}
         {favoritesOpen ? (
-          <View style={StyleSheet.absoluteFill}>
+          <View collapsable={false} style={[StyleSheet.absoluteFill, styles.favoritesLayer]}>
             <FavoriteQuotesOverlay
               onClose={() => {
                 setFavoritesOpen(false);
@@ -1511,30 +1514,32 @@ export default function ShowcaseScreen(): React.JSX.Element {
         ) : null}
         {/* 阅读器：in-tree absoluteFill（非 Modal），位于单书详情之上、抽屉与胶囊之下。 */}
         {reader.session === null || reader.request === null ? null : (
-          <BookReaderOverlay
-            key={`${reader.session.bookId}-${
-              reader.request.kind === 'chapter'
-                ? `ch-${reader.request.chapterIndex}`
-                : reader.request.kind === 'evidence'
-                  ? `ev-${reader.request.chapterIndex}-${reader.request.paragraphIndex ?? 0}`
-                  : 'continue'
-            }`}
-            ref={readerRef}
-            session={reader.session}
-            request={reader.request}
-            mode={readerMode}
-            // 设置页 / 新建抽屉盖住阅读器时暂停前台计时（进入暂停瞬间会 flush 已攒秒数）。
-            paused={settingsOpen || createSheetOpen}
-            onClose={reader.close}
-            onPaperThemeChange={handleReaderPaperThemeChange}
-            onPanelChange={setReaderPanelOpen}
-            onHighlightsChanged={handleHighlightsChanged}
-            onNavigateToSettings={handleNavigateToAiSettings}
-          />
+          <View collapsable={false} style={[StyleSheet.absoluteFill, styles.readerLayer]}>
+            <BookReaderOverlay
+              key={`${reader.session.bookId}-${
+                reader.request.kind === 'chapter'
+                  ? `ch-${reader.request.chapterIndex}`
+                  : reader.request.kind === 'evidence'
+                    ? `ev-${reader.request.chapterIndex}-${reader.request.paragraphIndex ?? 0}`
+                    : 'continue'
+              }`}
+              ref={readerRef}
+              session={reader.session}
+              request={reader.request}
+              mode={readerMode}
+              // 设置页 / 新建抽屉盖住阅读器时暂停前台计时（进入暂停瞬间会 flush 已攒秒数）。
+              paused={settingsOpen || createSheetOpen}
+              onClose={reader.close}
+              onPaperThemeChange={handleReaderPaperThemeChange}
+              onPanelChange={setReaderPanelOpen}
+              onHighlightsChanged={handleHighlightsChanged}
+              onNavigateToSettings={handleNavigateToAiSettings}
+            />
+          </View>
         )}
         {/* 设置页覆盖层：层级高于阅读器与单书详情，返回键只关它，填完密钥即回到原页。 */}
         {settingsOpen ? (
-          <View style={StyleSheet.absoluteFill}>
+          <View collapsable={false} style={[StyleSheet.absoluteFill, styles.settingsLayer]}>
             <SettingsOverlay
               onClose={() => {
                 setSettingsOpen(false);
@@ -1546,6 +1551,7 @@ export default function ShowcaseScreen(): React.JSX.Element {
         {/* 抽屉挂在底栏之后：打开时遮罩盖住整页含底栏，关闭时 box-none 不挡触摸。 */}
         <MultiDetentSpringSheet
           ref={sheetRef}
+          style={styles.createSheetLayer}
           onCheckinNote={handleCheckinNote}
           onImportItemPress={handleImportItemPress}
           onPasteArticle={handlePasteArticle}
@@ -1561,7 +1567,7 @@ export default function ShowcaseScreen(): React.JSX.Element {
           }}
         />
         {/* 灵动胶囊永远在最上层，不拦截下方点击。 */}
-        <DynamicPillToast />
+        <DynamicPillToast style={styles.toastLayer} />
       </View>
     </ReducedMotionOverrideProvider>
   );
@@ -1575,8 +1581,28 @@ const styles = StyleSheet.create({
   content: {
     flex: 1,
   },
+  // 顶层覆盖层显式 zIndex（仅 zIndex + collapsable，绝不加 elevation 免生阴影）：
+  // 安卓 Fabric 会把无 collapsable={false} 的容器拍平，子节点提升到同一原生父级后
+  // zIndex 会跨层穿透（阅读器 topBar zIndex:2 盖住设置页顶栏）。
   detailOverlay: {
     backgroundColor: colors.baize,
+    zIndex: 10,
+  },
+  favoritesLayer: {
+    zIndex: 20,
+  },
+  readerLayer: {
+    zIndex: 30,
+  },
+  settingsLayer: {
+    zIndex: 40,
+    backgroundColor: colors.baize,
+  },
+  createSheetLayer: {
+    zIndex: 50,
+  },
+  toastLayer: {
+    zIndex: 60,
   },
   scrollBody: {
     paddingBottom: 24,

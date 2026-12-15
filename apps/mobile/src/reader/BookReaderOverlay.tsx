@@ -2045,7 +2045,12 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
 
     /* ---------------- 渲染 ---------------- */
     return (
-      <View style={[StyleSheet.absoluteFill, styles.root, { backgroundColor: paperTheme.paper }]}>
+      // collapsable={false}：封死原生 ViewGroup 堆叠上下文，内部 topBar(zIndex:2) 与
+      // companionLayer(zIndex:3) 绝不越级穿透到外层覆盖层（安卓 Fabric 视图拍平防线）。
+      <View
+        collapsable={false}
+        style={[StyleSheet.absoluteFill, styles.root, { backgroundColor: paperTheme.paper }]}
+      >
         {/* 顶栏：不透明纸色实底 + 状态栏安全区，正文上滚不撞系统图标。 */}
         <View
           style={[
