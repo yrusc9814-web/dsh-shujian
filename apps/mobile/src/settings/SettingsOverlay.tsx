@@ -95,26 +95,41 @@ function SettingsField({
   readonly secureTextEntry?: boolean;
   readonly editable: boolean;
 }): ReactElement {
+  const showPlaceholder = value.length === 0 && placeholder.length > 0;
   return (
     <View style={styles.field}>
       <SansText variant="meta" style={styles.fieldLabel}>
         {label}
       </SansText>
-      <TextInput
-        value={value}
-        onChangeText={onChangeText}
-        placeholder={placeholder}
-        placeholderTextColor={colors.ink3}
-        autoCapitalize="none"
-        autoCorrect={false}
-        multiline={false}
-        numberOfLines={1}
-        secureTextEntry={secureTextEntry}
-        editable={editable}
-        accessibilityLabel={accessibilityLabel}
-        maxFontSizeMultiplier={1}
-        style={styles.input}
-      />
+      <View style={styles.inputShell}>
+        <TextInput
+          value={value}
+          onChangeText={onChangeText}
+          autoCapitalize="none"
+          autoCorrect={false}
+          multiline={false}
+          numberOfLines={1}
+          secureTextEntry={secureTextEntry}
+          editable={editable}
+          accessibilityLabel={accessibilityLabel}
+          maxFontSizeMultiplier={1}
+          style={styles.input}
+        />
+        {/* 自绘单行占位层：安卓原生 EditText.hint 在长 URL 下可能溢出重绘第二行
+            露出底边残影小点；改由 RN Text 严格单行 + 尾部省略，杜绝折行。 */}
+        {showPlaceholder ? (
+          <View pointerEvents="none" style={styles.inputPlaceholderWrap}>
+            <SansText
+              numberOfLines={1}
+              ellipsizeMode="tail"
+              maxFontSizeMultiplier={1}
+              style={styles.inputPlaceholder}
+            >
+              {placeholder}
+            </SansText>
+          </View>
+        ) : null}
+      </View>
       <SansText variant="caption" style={styles.fieldHint}>
         {hint}
       </SansText>
@@ -783,6 +798,9 @@ const styles = StyleSheet.create({
     marginTop: 6,
     color: colors.ink3,
   },
+  inputShell: {
+    position: 'relative',
+  },
   input: {
     height: layout.inputHeight,
     borderRadius: radii.input,
@@ -796,6 +814,21 @@ const styles = StyleSheet.create({
     textAlignVertical: 'center',
     includeFontPadding: false,
     color: colors.ink,
+  },
+  inputPlaceholderWrap: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    justifyContent: 'center',
+    paddingHorizontal: 15,
+  },
+  inputPlaceholder: {
+    fontSize: 15,
+    lineHeight: 20,
+    includeFontPadding: false,
+    color: colors.ink3,
   },
   clearKey: {
     marginTop: 10,
