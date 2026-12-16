@@ -158,3 +158,39 @@ export function summarizeSyncStatus(input: {
 export function permissionGuidanceCopy(): string {
   return '通知权限尚未开启：请在系统设置中允许“书见”发送通知，再打开每日提醒。';
 }
+
+// ---------------------------------------------------------------------------
+// 书院连接与同步（T-M4-B4 设置页第三节）
+// ---------------------------------------------------------------------------
+
+/** 邀请码 / 换机码草稿的展示用归一化：仅委托 club 侧纯函数语义的轻量实现。 */
+export function normalizeJoinCodeInput(raw: string): string | null {
+  if (typeof raw !== 'string') {
+    return null;
+  }
+  const stripped = raw.replace(/[\s-]/g, '').toUpperCase();
+  let normalized = '';
+  for (const char of stripped) {
+    const mapped = char === 'O' ? '0' : char === 'I' || char === 'L' ? '1' : char;
+    normalized += mapped;
+  }
+  return /^[0-9ABCDEFGHJKMNPQRSTVWXYZ]{8}$/u.test(normalized) ? normalized : null;
+}
+
+/** 成员角色中文标签（与 club 侧口径一致）。 */
+export function describeClubRoleLabel(role: string): '院长' | '书友' {
+  return role === 'admin' ? '院长' : '书友';
+}
+
+/** 书院同步状态一行摘要：已绑定带角色，未绑定回落单机模式。 */
+export function describeClubSyncStatusLine(status: {
+  readonly hasToken: boolean;
+  readonly pendingOutboxCount: number;
+  readonly member: { readonly role: string } | null;
+}): string {
+  const pending = toNonNegativeInt(status.pendingOutboxCount);
+  if (!status.hasToken || status.member === null) {
+    return pending > 0 ? `单机离线模式 · ${pending} 条待同步` : '单机离线模式';
+  }
+  return `已绑定书院 · ${describeClubRoleLabel(status.member.role)}`;
+}

@@ -312,6 +312,28 @@ export async function clearClubSessionToken(
 }
 
 /**
+ * 更新本地成员资料里的角色（院长移交 / 被移除降级后调用）。
+ *
+ * 只改 `app_meta.club_member_profile` 的 `role` 字段，其余字段原样保留；
+ * 未加入书院（无资料）返回 null，绝不抛错、绝不动 Token 与学习数据。
+ */
+export async function updateClubMemberProfileRole(
+  driver: SqliteDriver,
+  role: string,
+  nowMs: number = Date.now(),
+): Promise<ClubMemberProfile | null> {
+  return driver.withTransaction(async (tx) => {
+    const profile = parseMemberProfile(await readMetaString(tx, META_MEMBER_PROFILE));
+    if (profile === null) {
+      return null;
+    }
+    const next: ClubMemberProfile = { ...profile, role };
+    await writeMetaString(tx, META_MEMBER_PROFILE, JSON.stringify(next), nowMs);
+    return next;
+  });
+}
+
+/**
  * 读取同步连接状态摘要（供设置页 / 诊断消费，不含明文 Token）。
  */
 export async function readClubSyncStatus(

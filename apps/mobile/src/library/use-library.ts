@@ -19,7 +19,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { getErrorCopy, type ErrorCode } from '@glint/core';
 
+import { expoSecureSecretStore } from '../ai';
 import { showPillToast } from '../components';
+import { describeClubApiError } from '../club';
 import {
   bindQuestionPackToLocalBook,
   importEpubFromBytes,
@@ -42,9 +44,30 @@ import {
   type LibraryBookDetail,
   type LibraryBookSummary,
 } from '../db/library-store';
-import type { ImportFilePayload, ImportJob, ImportJobStage } from './types';
+import {
+  describeCloudPackApplyToast,
+  downloadAndApplyCloudPack,
+  fetchCloudPackManifest,
+  readClubServerUrl,
+  readClubSessionToken,
+  type CloudPackLocalBook,
+} from '../sync';
+import { buildCloudPackViewItems } from './view-model';
+import type {
+  CloudPackViewItem,
+  CloudPacksStatus,
+  ImportFilePayload,
+  ImportJob,
+  ImportJobStage,
+} from './types';
 
-export type { ImportFilePayload, ImportJob, ImportJobStage } from './types';
+export type {
+  ImportFilePayload,
+  ImportJob,
+  ImportJobStage,
+  CloudPackViewItem,
+  CloudPacksStatus,
+} from './types';
 
 /** 待选择绑定目标的纯题包。 */
 export interface PendingPackBinding {
@@ -99,6 +122,19 @@ export interface LibraryController {
   readonly dismissPendingBinding: () => void;
   /** 保存一次「书见于行」打卡（原子写 `action_checkins` + `sync_outbox`）。 */
   readonly saveCheckin: (note: string) => Promise<void>;
+  /** 书院云端书包三态条目（未绑定书院时为空数组）。 */
+  readonly cloudPacks: readonly CloudPackViewItem[];
+  readonly cloudPacksStatus: CloudPacksStatus;
+  /** 温和错误文案（离线 / 超时 / 服务端异常）；`unbound` 与成功时为 null。 */
+  readonly cloudPacksError: string | null;
+  /** 正在下载的 packId（按钮据此禁用 / 显示进度）。 */
+  readonly downloadingPackId: string | null;
+  /** 本机是否已绑定书院（有服务地址且有 Token）；未绑定不打扰单机体验。 */
+  readonly hasClubSession: boolean;
+  /** 拉取云端书包清单并重算三态（静默，不弹错误）。 */
+  readonly refreshCloudPacks: () => Promise<void>;
+  /** 下载并应用单个云端书包（三态升级，历史进度与批注无损）。 */
+  readonly downloadCloudPack: (packId: string) => Promise<void>;
 }
 
 /** 失败时展示错误文案的标准方式。 */
@@ -135,6 +171,17 @@ function baseName(fileName: string): string {
   return base.length > 0 ? base : fileName;
 }
 
+/** 本地藏书汇总 → 云书包 diff 所需的最小字段。 */
+function toCloudPackLocalBook(book: LibraryBookSummary): CloudPackLocalBook {
+  return { id: book.id, packId: book.packId, packVersion: book.packVersion };
+}
+
+/** 本机书架未就绪时的温和提示（下载 / 刷新共用）。 */
+const LOCAL_SHELF_NOT_READY_MESSAGE = '本机书架还没准备好，稍后再试一次';
+
+/** 会话失效时的安抚文案：强调本地数据零丢失。 */
+const CLUB_SESSION_EXPIRED_MESSAGE = '登录状态已失效，原有书籍与学习记录完整保留';
+
 /**
  * 书房控制器：数据库加载 + 四源导入 + 取消 + 绑定选择 + 打卡。
  *
@@ -156,6 +203,19 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
   const [books, setBooks] = useState<readonly LibraryBookSummary[]>([]);
   const [importJob, setImportJob] = useState<ImportJob | null>(null);
   const [pendingBinding, setPendingBinding] = useState<PendingPackBinding | null>(null);
+  /** `books` 的最新镜像：异步流程里读缓存时不受闭包快照影响。 */
+  const booksRef = useRef<readonly LibraryBookSummary[]>(books);
+  const [cloudPacks, setCloudPacks] = useState<readonly CloudPackViewItem[]>([]);
+  const [cloudPacksStatus, setCloudPacksStatus] = useState<CloudPacksStatus>('unbound');
+  const [cloudPacksError, setCloudPacksError] = useState<string | null>(null);
+  const [hasClubSession, setHasClubSession] = useState(false);
+  const [downloadingPackId, setDownloadingPackId] = useState<string | null>(null);
+  /** `downloadingPackId` 的镜像：双击竞态下同步判重，不等下一次渲染。 */
+  const downloadingPackIdRef = useRef<string | null>(null);
+  /** 并发刷新保护：只采纳最新一次请求的结果，旧响应直接丢弃。 */
+  const cloudPacksRequestIdRef = useRef(0);
+
+  booksRef.current = books;
 
   useEffect(() => {
     onCatalogChangedRef.current = options.onCatalogChanged;
@@ -207,10 +267,126 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
     void loadBooks();
   }, [loadBooks]);
 
+  /**
+   * 静默拉取云端书包清单并重算三态（T-M4-B4）。
+   *
+   * - 未绑定书院（缺服务地址或 Token）→ `unbound`，不打扰单机体验；
+   * - 会话失效（401 / `auth.not_bound`）→ 回落 `unbound`，Token 已由服务层
+   *   清理，本地 SQLite 学习数据零改动；
+   * - 离线 / 超时 / 服务端异常 → `error` + 温和文案，保留上一帧清单，不崩页；
+   * - 并发刷新只采纳最新一次结果（`cloudPacksRequestIdRef`），卸载后不 setState。
+   */
+  const refreshCloudPacks = useCallback(async (): Promise<void> => {
+    cloudPacksRequestIdRef.current += 1;
+    const requestId = cloudPacksRequestIdRef.current;
+    const isCurrent = (): boolean =>
+      mountedRef.current && cloudPacksRequestIdRef.current === requestId;
+
+    let driver: SqliteDriver | null = driverRef.current ?? getMobileDatabase();
+    if (driver === null) {
+      try {
+        const init = await initMobileLocalDatabase();
+        driver = init.ok ? init.driver : null;
+        if (driver !== null) {
+          driverRef.current = driver;
+        }
+      } catch {
+        driver = null;
+      }
+    }
+    if (!isCurrent()) {
+      return;
+    }
+    if (driver === null) {
+      setCloudPacksStatus('error');
+      setCloudPacksError(LOCAL_SHELF_NOT_READY_MESSAGE);
+      return;
+    }
+
+    let serverUrl: string | null;
+    let token: string | null;
+    try {
+      serverUrl = await readClubServerUrl(driver);
+      token = await readClubSessionToken(expoSecureSecretStore);
+    } catch {
+      if (!isCurrent()) {
+        return;
+      }
+      setCloudPacksStatus('error');
+      setCloudPacksError(LOCAL_SHELF_NOT_READY_MESSAGE);
+      return;
+    }
+    if (!isCurrent()) {
+      return;
+    }
+    if (serverUrl === null || token === null) {
+      setHasClubSession(false);
+      setCloudPacks([]);
+      setCloudPacksStatus('unbound');
+      setCloudPacksError(null);
+      return;
+    }
+
+    setHasClubSession(true);
+    setCloudPacksStatus('loading');
+    setCloudPacksError(null);
+
+    // 本地书列表优先取最新真实数据；失败则退回缓存，绝不因对比失败而清空书架。
+    let localBooks: readonly CloudPackLocalBook[];
+    try {
+      const list = await listLibraryBooks(driver);
+      localBooks = list.map(toCloudPackLocalBook);
+      if (isCurrent()) {
+        setBooks(list);
+      }
+    } catch {
+      localBooks = booksRef.current.map(toCloudPackLocalBook);
+    }
+    if (!isCurrent()) {
+      return;
+    }
+
+    const result = await fetchCloudPackManifest(driver, expoSecureSecretStore);
+    if (!isCurrent()) {
+      return;
+    }
+    if (result.ok) {
+      setCloudPacks(buildCloudPackViewItems(result.manifest.packs, localBooks));
+      setCloudPacksStatus('ready');
+      setCloudPacksError(null);
+      return;
+    }
+    if (result.kind === 'unauthorized' || result.errorCode === 'auth.not_bound') {
+      // 服务层已清 Token：这里只回落展示态，绝不弹错误、绝不动本地数据。
+      setHasClubSession(false);
+      setCloudPacks([]);
+      setCloudPacksStatus('unbound');
+      setCloudPacksError(null);
+      return;
+    }
+    // 离线 / 超时 / http：保留上一帧清单，只温和标注错误；会话仍视为已绑定。
+    setCloudPacksStatus('error');
+    setCloudPacksError(describeClubApiError(result, Date.now()));
+  }, []);
+
+  useEffect(() => {
+    void loadBooks().then(
+      () => {
+        // 首屏书架就绪后静默探测一次书院绑定态，未绑定不会打扰单机体验。
+        void refreshCloudPacks();
+      },
+      () => {
+        // 首屏加载失败已由 `loadBooks` 内部收敛为错误态，这里不重复报错。
+      },
+    );
+  }, [loadBooks, refreshCloudPacks]);
+
   const refresh = useCallback(async (): Promise<void> => {
     const driver = driverRef.current ?? getMobileDatabase();
     if (driver === null) {
       await loadBooks();
+      // 云书包三态跟随本地书架：数据库刚就绪时也补一次静默探测。
+      void refreshCloudPacks();
       return;
     }
     try {
@@ -222,7 +398,9 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
     } catch {
       // 刷新失败不清空已有列表：宁可展示上一帧真实数据，也不闪白。
     }
-  }, [loadBooks]);
+    // 本地书架变了，云端三态（已装 / 可升级）可能同步变化；不 await、不阻塞刷新。
+    void refreshCloudPacks();
+  }, [loadBooks, refreshCloudPacks]);
 
   /** 更新任务快照（卸载后丢弃）。 */
   const updateJob = useCallback((patch: Partial<ImportJob> & { readonly id: number }): void => {
@@ -671,6 +849,95 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
     [refresh],
   );
 
+  /**
+   * 下载并应用单个云端书包（T-M4-B4）。
+   *
+   * - 双击 / 并发点击：`downloadingPackIdRef` 同步判重，第二次直接返回；
+   * - 会话失效：回落 `unbound` 并安抚「本地数据零丢失」，绝不删任何 SQLite 数据；
+   * - 其它失败：温和 toast（离线不崩页），不改动本地书架；
+   * - 成功：按 upsert 三态给出文案 → 刷新本地 books → 通知今日 / 训练场 →
+   *   再拉一次清单，让该条目立即变成 `installed`。
+   */
+  const downloadCloudPack = useCallback(
+    async (packId: string): Promise<void> => {
+      const trimmedPackId = typeof packId === 'string' ? packId.trim() : '';
+      if (trimmedPackId.length === 0) {
+        return;
+      }
+      if (downloadingPackIdRef.current !== null) {
+        return;
+      }
+      downloadingPackIdRef.current = trimmedPackId;
+      if (mountedRef.current) {
+        setDownloadingPackId(trimmedPackId);
+      }
+
+      try {
+        let driver: SqliteDriver | null = driverRef.current ?? getMobileDatabase();
+        if (driver === null) {
+          try {
+            const init = await initMobileLocalDatabase();
+            driver = init.ok ? init.driver : null;
+            if (driver !== null) {
+              driverRef.current = driver;
+            }
+          } catch {
+            driver = null;
+          }
+        }
+        if (driver === null) {
+          showPillToast({ message: LOCAL_SHELF_NOT_READY_MESSAGE, kind: 'poke' });
+          return;
+        }
+
+        const result = await downloadAndApplyCloudPack(
+          driver,
+          expoSecureSecretStore,
+          trimmedPackId,
+          { nowMs: Date.now() },
+        );
+
+        if (!result.ok) {
+          if (result.kind === 'unauthorized' || result.errorCode === 'auth.not_bound') {
+            // 服务层已清 Token；本地书籍 / 进度 / 批注一行不动。
+            if (mountedRef.current) {
+              setHasClubSession(false);
+              setCloudPacks([]);
+              setCloudPacksStatus('unbound');
+              setCloudPacksError(null);
+            }
+            showPillToast({ message: CLUB_SESSION_EXPIRED_MESSAGE, kind: 'poke' });
+            return;
+          }
+          showPillToast({ message: describeClubApiError(result, Date.now()), kind: 'poke' });
+          return;
+        }
+
+        showPillToast({
+          message: describeCloudPackApplyToast({
+            action: result.action,
+            title: result.title,
+            packVersion: result.packVersion,
+          }),
+          kind: 'checkin',
+        });
+        await refresh();
+        notifyCatalogChanged();
+        await refreshCloudPacks();
+      } catch {
+        showPillToast({ message: '这次下载没有完成，稍后再试一次', kind: 'poke' });
+      } finally {
+        if (downloadingPackIdRef.current === trimmedPackId) {
+          downloadingPackIdRef.current = null;
+        }
+        if (mountedRef.current) {
+          setDownloadingPackId((previous) => (previous === trimmedPackId ? null : previous));
+        }
+      }
+    },
+    [notifyCatalogChanged, refresh, refreshCloudPacks],
+  );
+
   return useMemo<LibraryController>(
     () => ({
       status,
@@ -689,13 +956,26 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
       bindPendingPackTo,
       dismissPendingBinding,
       saveCheckin,
+      cloudPacks,
+      cloudPacksStatus,
+      cloudPacksError,
+      downloadingPackId,
+      hasClubSession,
+      refreshCloudPacks,
+      downloadCloudPack,
     }),
     [
       bindPendingPackTo,
       books,
       cancelImport,
+      cloudPacks,
+      cloudPacksError,
+      cloudPacksStatus,
       dismissPendingBinding,
+      downloadCloudPack,
+      downloadingPackId,
       errorMessage,
+      hasClubSession,
       importArticle,
       importEpubBytes,
       importJob,
@@ -705,6 +985,7 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
       pendingBinding,
       readBookDetail,
       refresh,
+      refreshCloudPacks,
       saveCheckin,
       status,
     ],

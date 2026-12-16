@@ -1,19 +1,23 @@
 /**
- * 设置页覆盖层（VAN-247）：AI 伴读与简评 / 每日学习提醒 / 单机与书院同步状态。
+ * 设置页覆盖层（VAN-247 / T-M4-B4）：AI 伴读与简评 / 每日学习提醒 / 书院与同步。
  *
  * 结构：`SheetLedScreen`（白纸 + 顶栏返回圆键）+ 单个 `ScrollView`；
  * 键盘弹起时按 `keyboardDidShow` 的 `endCoordinates.height` 抬高内容底部内边距，
  * 收起后回到 `insets.bottom + 24`，保证输入框与底部按钮永不被键盘遮挡。
  *
+ * 第三节为书院连接与会话中心：未绑定时提供 服务地址 + 三种加入方式
+ * （邀请码 / 换机码 / 建院密钥），已绑定时提供 立即同步 / 换机码 / 退出会话。
+ *
  * 红线：
- * - API Key 输入框初始值恒为空串，绝不预填明文；密钥只经 `saveAiSettings` 进入安全存储；
+ * - API Key / 建院密钥输入框初始值恒为空串，绝不预填明文；密钥只进安全存储；
  * - 衬线只用于时间数字与行标题，绝不给 `<SerifText>` 传 fontWeight / fontFamily / fontStyle；
  * - 零阴影、零渐变、零模糊；不嵌套 `Pressable`；
- * - 任何数据库 / 通知异常都收敛为温和文案与胶囊提示，绝不让设置页崩溃。
+ * - 换机码只存组件瞬态 state，绝不落库、绝不写日志；
+ * - 任何数据库 / 网络 / 通知异常都收敛为温和文案与胶囊提示，绝不让设置页崩溃。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactElement } from 'react';
-import { AppState, Keyboard, ScrollView, StyleSheet, TextInput, View } from 'react-native';
+import { Keyboard, ScrollView, StyleSheet, TextInput, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ArrowLeft } from 'lucide-react-native';
 
@@ -23,6 +27,7 @@ import {
   Chip,
   Hairline,
   KeyCapsule,
+  Portrait,
   QuietCapsule,
   RoundKey,
   SectionHead,
@@ -38,6 +43,33 @@ import type { SqliteDriver } from '../db/driver';
 import { getMobileDatabase, initMobileLocalDatabase } from '../db/init';
 import { readLocalSyncStatus } from '../db/today-store';
 import type { LocalSyncStatus } from '../db/today-store';
+import {
+  INLINE_CONFIRM_RESET_MS,
+  POSTER_HUE_CHOICES,
+  degreesToPosterHue,
+  describeClubApiError,
+  describeJoinQueueCopy,
+  describeLogoutAllLabel,
+  formatClubCode,
+  formatDeviceShortCode,
+  formatTransferCodeHint,
+  isClubCodeComplete,
+  normalizeAvatarHueDegrees,
+  normalizeClubCode,
+  posterHueToDegrees,
+} from '../club';
+import {
+  bootstrapNewClub,
+  generateMyTransferCode,
+  joinClubWithInvite,
+  logoutAllMyDevices,
+  logoutCurrentDevice,
+  readClubServerUrl,
+  readClubSyncStatus,
+  recoverClubWithTransferCode,
+  syncClubNow,
+} from '../sync';
+import type { ClubMemberProfile, ClubSyncStatus } from '../sync';
 import { createExpoNotificationScheduler } from './expo-notification-port';
 import {
   disableDailyReminder,
@@ -48,9 +80,12 @@ import {
 import {
   REMINDER_TIME_PRESETS,
   buildAiProviderChips,
+  describeClubRoleLabel,
+  describeClubSyncStatusLine,
   formatReminderTime,
   isReminderPresetSelected,
   maskStoredApiKey,
+  normalizeJoinCodeInput,
   permissionGuidanceCopy,
   placeholderBaseUrl,
   placeholderModel,
@@ -63,6 +98,12 @@ export interface SettingsOverlayProps {
   readonly onClose: () => void;
   /** 保存配置 / 清除密钥成功后回调当前 hasApiKey。 */
   readonly onAiSettingsChanged?: (hasApiKey: boolean) => void;
+  /** 新增：点击「书院管理」入口（院长专属）时通知宿主打开 ClubAdminOverlay。 */
+  readonly onOpenClubAdmin?: () => void;
+  /** 新增：书院绑定 / 登出 / 同步成功后回调宿主刷新今日页、书房、训练场。 */
+  readonly onClubStateChanged?: () => void;
+  /** 新增：宿主自增该数字时重新读取书院状态（例如院长转让后管理页关闭）。 */
+  readonly clubAdminVersion?: number;
 }
 
 /** 取得本机驱动：已有单例直接用，否则触发一次初始化并等待结果。 */
@@ -75,7 +116,7 @@ async function resolveDriver(): Promise<SqliteDriver | null> {
   return init.ok ? init.driver : null;
 }
 
-/** 单行输入框（标签 + 输入 + 说明），三处 AI 字段共用同一视觉口径。 */
+/** 单行输入框（标签 + 输入 + 自绘占位 + 说明），设置页各字段共用同一视觉口径。 */
 function SettingsField({
   label,
   hint,
@@ -84,6 +125,7 @@ function SettingsField({
   placeholder,
   accessibilityLabel,
   secureTextEntry = false,
+  autoCapitalize,
   editable,
 }: {
   readonly label: string;
@@ -93,6 +135,7 @@ function SettingsField({
   readonly placeholder: string;
   readonly accessibilityLabel: string;
   readonly secureTextEntry?: boolean;
+  readonly autoCapitalize?: 'none' | 'characters';
   readonly editable: boolean;
 }): ReactElement {
   const showPlaceholder = value.length === 0 && placeholder.length > 0;
@@ -105,7 +148,7 @@ function SettingsField({
         <TextInput
           value={value}
           onChangeText={onChangeText}
-          autoCapitalize="none"
+          autoCapitalize={autoCapitalize ?? 'none'}
           autoCorrect={false}
           multiline={false}
           numberOfLines={1}
@@ -137,9 +180,21 @@ function SettingsField({
   );
 }
 
+/** 未绑定态的三种加入方式。 */
+type ClubJoinMode = 'invite' | 'transfer' | 'bootstrap';
+
+/** 我的换机码瞬态展示（组件卸载即销毁，绝不持久化）。 */
+interface MyTransferCodeView {
+  readonly code: string;
+  readonly expiresAtMs: number;
+}
+
 export function SettingsOverlay({
   onClose,
   onAiSettingsChanged,
+  onOpenClubAdmin,
+  onClubStateChanged,
+  clubAdminVersion,
 }: SettingsOverlayProps): ReactElement {
   const insets = useSafeAreaInsets();
   const port = useMemo(() => createExpoNotificationScheduler(), []);
@@ -188,6 +243,8 @@ export function SettingsOverlay({
   const reminderEditedRef = useRef(false);
   /** 提醒开关的最新镜像：AppState 复查权限回调需要读实时值（不随订阅重建）。 */
   const reminderEnabledRef = useRef(false);
+  /** 用户动过服务地址输入后，书院状态回填不再覆盖该草稿。 */
+  const serverUrlEditedRef = useRef(false);
 
   /** 用户对某个 AI 字段的编辑：只标记该字段为脏输入（其余字段仍可回填）。 */
   const markAiFieldEdited = useCallback((field: 'provider' | 'baseUrl' | 'model') => {
@@ -196,6 +253,10 @@ export function SettingsOverlay({
   /** 用户对提醒控件的任意操作：标记脏输入。 */
   const markReminderEdited = useCallback(() => {
     reminderEditedRef.current = true;
+  }, []);
+  /** 用户动过服务地址输入。 */
+  const markServerUrlEdited = useCallback(() => {
+    serverUrlEditedRef.current = true;
   }, []);
   /**
    * 同时写状态与镜像的提醒开关更新。
@@ -222,7 +283,7 @@ export function SettingsOverlay({
     };
   }, []);
 
-  // 首屏加载：驱动 → AI 配置 → 提醒配置 → 同步状态。
+  // 首屏加载：驱动 → AI 配置 → 提醒配置 → 本机同步状态 → 书院状态与服务地址。
   useEffect(() => {
     void (async () => {
       let resolved: SqliteDriver | null = null;
@@ -303,46 +364,48 @@ export function SettingsOverlay({
       } catch {
         // 同步状态读失败：保留 null，渲染零计数兜底。
       }
+
+      // 书院状态（含 Token / 成员资料 / 待同步队列）：失败静默兜底为未绑定。
+      try {
+        const club = await readClubSyncStatus(resolved, expoSecureSecretStore);
+        if (mountedRef.current) {
+          setClubStatus(club);
+        }
+      } catch {
+        // 读失败保持 null：视为未绑定，不清空用户草稿。
+      }
+
+      // 服务地址仅回填未编辑的草稿，防脏输入覆盖。
+      try {
+        const url = await readClubServerUrl(resolved);
+        if (mountedRef.current && url !== null && !serverUrlEditedRef.current) {
+          setServerUrlDraft(url);
+        }
+      } catch {
+        // 读失败保持空串。
+      }
     })();
     return () => {
       mountedRef.current = false;
     };
   }, [port, updateReminderEnabled]);
 
-  /**
-   * M-17 / R-N03：从系统通知设置页切回前台时重查权限（双向同步）。
-   *
-   * - 系统已允许 → 引导块自动消失；
-   * - 提醒开关仍开着但系统权限被收回（用户去系统设置里关了通知）→ 同步把
-   *   `permissionDenied` 置真，绝不让界面假装提醒还在正常送达。
-   */
+  // clubAdminVersion 变化（如管理页关闭）时重读书院状态，角色变化即时反映。
   useEffect(() => {
-    const subscription = AppState.addEventListener('change', (next) => {
-      if (next !== 'active' || !mountedRef.current) {
-        return;
+    if (clubAdminVersion === undefined || driver === null) {
+      return;
+    }
+    void (async () => {
+      try {
+        const club = await readClubSyncStatus(driver, expoSecureSecretStore);
+        if (mountedRef.current) {
+          setClubStatus(club);
+        }
+      } catch {
+        // 读失败保持现状。
       }
-      void port
-        .getPermissionStatus()
-        .then((status) => {
-          if (!mountedRef.current) {
-            return;
-          }
-          if (status === 'granted') {
-            setPermissionDenied(false);
-            return;
-          }
-          if (reminderEnabledRef.current) {
-            setPermissionDenied(true);
-          }
-        })
-        .catch(() => {
-          // 查询失败保持现状：不清除引导，也绝不误判为已授权。
-        });
-    });
-    return () => {
-      subscription.remove();
-    };
-  }, [port]);
+    })();
+  }, [clubAdminVersion, driver]);
 
   const handleClose = useCallback(() => {
     onClose();
@@ -524,20 +587,661 @@ export function SettingsOverlay({
     [driver, markReminderEdited, port, reminderBusy, reminderEnabled, updateReminderEnabled],
   );
 
-  const handleOpenSystemSettings = useCallback(async () => {
-    const opened = await openReminderSystemSettings(port);
+  const handleOpenSystemSettings = useCallback(async () => {    const opened = await openReminderSystemSettings(port);
     if (!opened) {
       showPillToast({ message: '没能打开系统设置，请手动在系统设置中允许通知', kind: 'poke' });
     }
   }, [port]);
 
+  // ------------------------------------------------------------------
+  // 书院连接与会话（第三节）
+  // ------------------------------------------------------------------
+
+  const [clubStatus, setClubStatus] = useState<ClubSyncStatus | null>(null);
+  const [serverUrlDraft, setServerUrlDraft] = useState('');
+  const [joinMode, setJoinMode] = useState<ClubJoinMode>('invite');
+  const [inviteCodeDraft, setInviteCodeDraft] = useState('');
+  const [nameDraft, setNameDraft] = useState('');
+  const [selectedHue, setSelectedHue] = useState(POSTER_HUE_CHOICES[0]?.hue ?? 'leaf');
+  const [transferCodeDraft, setTransferCodeDraft] = useState('');
+  const [revokeOtherSessions, setRevokeOtherSessions] = useState(true);
+  const [bootstrapSecretDraft, setBootstrapSecretDraft] = useState('');
+  const [clubNameDraft, setClubNameDraft] = useState('');
+  const [adminNameDraft, setAdminNameDraft] = useState('');
+  /** 三态互斥的书院 busy 标记，防重复提交。 */
+  const [clubBusyKind, setClubBusyKind] = useState<
+    'none' | 'join' | 'transfer' | 'bootstrap' | 'sync' | 'code' | 'logout' | 'logoutAll'
+  >('none');
+  const [myTransferCode, setMyTransferCode] = useState<MyTransferCodeView | null>(null);
+  const [logoutAllConfirming, setLogoutAllConfirming] = useState(false);
+  const logoutAllConfirmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** 服务地址是否被用户编辑过（镜像 state，渲染判断用；ref 防闭包过期）。 */
+  const [serverUrlTouched, setServerUrlTouched] = useState(false);
+
+  /** 清空敏感草稿（密钥 / 码），绝不回显。 */
+  const clearSensitiveDrafts = useCallback(() => {
+    setInviteCodeDraft('');
+    setTransferCodeDraft('');
+    setBootstrapSecretDraft('');
+  }, []);
+
+  /** 重读书院状态；失败静默兜底为未绑定（不清空草稿）。 */
+  const refreshClubStatus = useCallback(async () => {
+    if (driver === null) {
+      return;
+    }
+    try {
+      const club = await readClubSyncStatus(driver, expoSecureSecretStore);
+      if (mountedRef.current) {
+        setClubStatus(club);
+      }
+    } catch {
+      // 读失败保持现状：绝不把设置页打崩。
+    }
+  }, [driver]);
+
+  /** 鉴权 / 登出成功的公共尾部：清敏感草稿 + 刷新 + 通知宿主。 */
+  const afterClubAuthChange = useCallback(() => {
+    clearSensitiveDrafts();
+    setMyTransferCode(null);
+    resetLogoutAllConfirm();
+    onClubStateChanged?.();
+    void refreshClubStatus();
+  }, [clearSensitiveDrafts, onClubStateChanged, refreshClubStatus]);
+
+  /** 清掉「退出全部设备」的行内确认定时器。 */
+  function resetLogoutAllConfirm(): void {
+    if (logoutAllConfirmTimerRef.current !== null) {
+      clearTimeout(logoutAllConfirmTimerRef.current);
+      logoutAllConfirmTimerRef.current = null;
+    }
+    setLogoutAllConfirming(false);
+  }
+
+  useEffect(() => {
+    return () => {
+      if (logoutAllConfirmTimerRef.current !== null) {
+        clearTimeout(logoutAllConfirmTimerRef.current);
+        logoutAllConfirmTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  /** 邀请码加入书院。 */
+  const handleJoinClub = useCallback(async () => {
+    if (driver === null || clubBusyKind !== 'none') {
+      return;
+    }
+    const normalized = normalizeClubCode(inviteCodeDraft);
+    if (normalized === null) {
+      showPillToast({ message: '请输入 8 位邀请码', kind: 'poke' });
+      return;
+    }
+    const displayName = nameDraft.trim();
+    if (displayName.length === 0) {
+      showPillToast({ message: '请填写昵称', kind: 'poke' });
+      return;
+    }
+    setClubBusyKind('join');
+    try {
+      const outcome = await joinClubWithInvite(driver, expoSecureSecretStore, {
+        serverUrl: serverUrlDraft.trim(),
+        code: normalized,
+        displayName,
+        avatarHue: posterHueToDegrees(selectedHue),
+      });
+      if (!mountedRef.current) {
+        return;
+      }
+      if (outcome.ok) {
+        afterClubAuthChange();
+        showPillToast({ message: '已加入书院，正在与云端对齐进度', kind: 'checkin' });
+      } else {
+        showPillToast({ message: describeClubApiError(outcome, Date.now()), kind: 'poke' });
+      }
+    } catch {
+      if (mountedRef.current) {
+        showPillToast({ message: '加入没有完成，请稍后再试', kind: 'poke' });
+      }
+    } finally {
+      if (mountedRef.current) {
+        setClubBusyKind('none');
+      }
+    }
+  }, [afterClubAuthChange, clubBusyKind, driver, inviteCodeDraft, nameDraft, selectedHue, serverUrlDraft]);
+
+  /** 换机码恢复账号。 */
+  const handleRecoverClub = useCallback(async () => {
+    if (driver === null || clubBusyKind !== 'none') {
+      return;
+    }
+    const normalized = normalizeClubCode(transferCodeDraft);
+    if (normalized === null) {
+      showPillToast({ message: '请输入 8 位换机码', kind: 'poke' });
+      return;
+    }
+    setClubBusyKind('transfer');
+    try {
+      const outcome = await recoverClubWithTransferCode(driver, expoSecureSecretStore, {
+        serverUrl: serverUrlDraft.trim(),
+        code: normalized,
+        revokeOtherSessions,
+      });
+      if (!mountedRef.current) {
+        return;
+      }
+      if (outcome.ok) {
+        afterClubAuthChange();
+        showPillToast({ message: '已恢复账号，正在与云端对齐进度', kind: 'checkin' });
+      } else {
+        showPillToast({ message: describeClubApiError(outcome, Date.now()), kind: 'poke' });
+      }
+    } catch {
+      if (mountedRef.current) {
+        showPillToast({ message: '恢复没有完成，请稍后再试', kind: 'poke' });
+      }
+    } finally {
+      if (mountedRef.current) {
+        setClubBusyKind('none');
+      }
+    }
+  }, [afterClubAuthChange, clubBusyKind, driver, revokeOtherSessions, serverUrlDraft, transferCodeDraft]);
+
+  /** 创建新书院（建院密钥绝不预填、绝不回显）。 */
+  const handleBootstrapClub = useCallback(async () => {
+    if (driver === null || clubBusyKind !== 'none') {
+      return;
+    }
+    const secret = bootstrapSecretDraft.trim();
+    if (secret.length === 0) {
+      showPillToast({ message: '请填写建院密钥', kind: 'poke' });
+      return;
+    }
+    const clubName = clubNameDraft.trim();
+    if (clubName.length === 0) {
+      showPillToast({ message: '请填写书院名称', kind: 'poke' });
+      return;
+    }
+    const adminName = adminNameDraft.trim();
+    if (adminName.length === 0) {
+      showPillToast({ message: '请填写院长昵称', kind: 'poke' });
+      return;
+    }
+    setClubBusyKind('bootstrap');
+    try {
+      const outcome = await bootstrapNewClub(driver, expoSecureSecretStore, {
+        serverUrl: serverUrlDraft.trim(),
+        bootstrapSecret: secret,
+        clubName,
+        adminDisplayName: adminName,
+        avatarHue: posterHueToDegrees(selectedHue),
+      });
+      if (!mountedRef.current) {
+        return;
+      }
+      if (outcome.ok) {
+        afterClubAuthChange();
+        showPillToast({ message: '书院已创建，正在与云端对齐进度', kind: 'checkin' });
+      } else {
+        showPillToast({ message: describeClubApiError(outcome, Date.now()), kind: 'poke' });
+      }
+    } catch {
+      if (mountedRef.current) {
+        showPillToast({ message: '创建没有完成，请稍后再试', kind: 'poke' });
+      }
+    } finally {
+      if (mountedRef.current) {
+        setClubBusyKind('none');
+      }
+    }
+  }, [
+    adminNameDraft,
+    afterClubAuthChange,
+    bootstrapSecretDraft,
+    clubBusyKind,
+    clubNameDraft,
+    driver,
+    selectedHue,
+    serverUrlDraft,
+  ]);
+
+  /** 立即同步。 */
+  const handleSyncNow = useCallback(async () => {
+    if (driver === null || clubBusyKind !== 'none') {
+      return;
+    }
+    setClubBusyKind('sync');
+    try {
+      const result = await syncClubNow(driver, expoSecureSecretStore);
+      if (!mountedRef.current) {
+        return;
+      }
+      if (result.status === 'synced') {
+        showPillToast({ message: '同步完成，本机与书院已对齐', kind: 'checkin' });
+        onClubStateChanged?.();
+        await refreshClubStatus();
+      } else if (result.status === 'unauthorized') {
+        await refreshClubStatus();
+        showPillToast({ message: '会话已失效，请重新加入书院', kind: 'poke' });
+        onClubStateChanged?.();
+      } else if (result.status === 'offline') {
+        showPillToast({ message: '网络未连上，稍后再试', kind: 'poke' });
+      } else {
+        await refreshClubStatus();
+      }
+    } catch {
+      if (mountedRef.current) {
+        showPillToast({ message: '同步没能完成，请稍后再试', kind: 'poke' });
+      }
+    } finally {
+      if (mountedRef.current) {
+        setClubBusyKind('none');
+      }
+    }
+  }, [clubBusyKind, driver, onClubStateChanged, refreshClubStatus]);
+
+  /** 生成我的换机码（瞬态展示，绝不落库）。 */
+  const handleGenerateTransferCode = useCallback(async () => {
+    if (driver === null || clubBusyKind !== 'none') {
+      return;
+    }
+    setClubBusyKind('code');
+    try {
+      const result = await generateMyTransferCode(driver, expoSecureSecretStore);
+      if (!mountedRef.current) {
+        return;
+      }
+      if (result.ok) {
+        setMyTransferCode({
+          code: result.data.code,
+          expiresAtMs: result.data.expiresAtMs,
+        });
+      } else if (result.kind === 'unauthorized') {
+        await refreshClubStatus();
+        showPillToast({ message: '会话已失效，请重新加入书院', kind: 'poke' });
+        onClubStateChanged?.();
+      } else {
+        showPillToast({ message: describeClubApiError(result, Date.now()), kind: 'poke' });
+      }
+    } catch {
+      if (mountedRef.current) {
+        showPillToast({ message: '换机码没能生成，请稍后再试', kind: 'poke' });
+      }
+    } finally {
+      if (mountedRef.current) {
+        setClubBusyKind('none');
+      }
+    }
+  }, [clubBusyKind, driver, onClubStateChanged, refreshClubStatus]);
+
+  /** 退出本机：无论服务端是否确认，本地均已尽力清 Token。 */
+  const handleLogoutCurrent = useCallback(async () => {
+    if (driver === null || clubBusyKind !== 'none') {
+      return;
+    }
+    setClubBusyKind('logout');
+    try {
+      const outcome = await logoutCurrentDevice(driver, expoSecureSecretStore);
+      if (!mountedRef.current) {
+        return;
+      }
+      resetLogoutAllConfirm();
+      setMyTransferCode(null);
+      onClubStateChanged?.();
+      await refreshClubStatus();
+      showPillToast({
+        message: outcome.localTokenCleared
+          ? '已退出本机，本机书籍与学习记录完整保留'
+          : '未能清除本机凭证，请稍后再试',
+        kind: outcome.localTokenCleared ? 'checkin' : 'poke',
+      });
+    } catch {
+      if (mountedRef.current) {
+        showPillToast({ message: '退出没有完成，请稍后再试', kind: 'poke' });
+      }
+    } finally {
+      if (mountedRef.current) {
+        setClubBusyKind('none');
+      }
+    }
+  }, [clubBusyKind, driver, onClubStateChanged, refreshClubStatus]);
+
+  /** 「退出我的全部设备」：首次点击进入确认态，再次点击才真正调用。 */
+  const handleLogoutAllTap = useCallback(async () => {
+    if (driver === null || clubBusyKind !== 'none') {
+      return;
+    }
+    if (!logoutAllConfirming) {
+      resetLogoutAllConfirm();
+      setLogoutAllConfirming(true);
+      logoutAllConfirmTimerRef.current = setTimeout(() => {
+        if (logoutAllConfirmTimerRef.current !== null) {
+          clearTimeout(logoutAllConfirmTimerRef.current);
+          logoutAllConfirmTimerRef.current = null;
+        }
+        setLogoutAllConfirming(false);
+      }, INLINE_CONFIRM_RESET_MS);
+      return;
+    }
+    resetLogoutAllConfirm();
+    setClubBusyKind('logoutAll');
+    try {
+      const outcome = await logoutAllMyDevices(driver, expoSecureSecretStore);
+      if (!mountedRef.current) {
+        return;
+      }
+      const serverConfirmed = outcome.ok === true || outcome.kind === 'unauthorized';
+      if (serverConfirmed && outcome.localTokenCleared) {
+        setMyTransferCode(null);
+        onClubStateChanged?.();
+        await refreshClubStatus();
+        showPillToast({ message: '已退出全部设备，本机所有书籍与学习记录完整保留', kind: 'checkin' });
+      } else if (serverConfirmed) {
+        showPillToast({ message: '未能清除本机凭证，请稍后再试', kind: 'poke' });
+      } else {
+        showPillToast({
+          message: '网络未连通，未能退出全部设备，请稍后重试',
+          kind: 'poke',
+        });
+      }
+    } catch {
+      if (mountedRef.current) {
+        showPillToast({ message: '退出全部设备没有完成，请稍后再试', kind: 'poke' });
+      }
+    } finally {
+      if (mountedRef.current) {
+        setClubBusyKind('none');
+      }
+    }
+  }, [clubBusyKind, driver, logoutAllConfirming, onClubStateChanged, refreshClubStatus]);
+
   const aiReady = driverReady && driver !== null && aiHydrated;
   const reminderReady = driverReady && driver !== null;
+  const clubReady = driverReady && driver !== null;
+  const clubBound = clubStatus !== null && clubStatus.hasToken && clubStatus.member !== null;
+  const member: ClubMemberProfile | null = clubBound ? clubStatus.member : null;
+  const clubPending = clubStatus?.pendingOutboxCount ?? syncStatus?.pendingOutboxCount ?? 0;
   const syncSummary = summarizeSyncStatus({
-    pendingOutboxCount: syncStatus?.pendingOutboxCount ?? 0,
+    pendingOutboxCount: clubBound ? clubPending : (syncStatus?.pendingOutboxCount ?? 0),
     ackedEventCount: syncStatus?.ackedEventCount ?? 0,
-    clientInstallId: syncStatus?.clientInstallId ?? '',
+    clientInstallId: clubStatus?.clientInstallId ?? syncStatus?.clientInstallId ?? '',
   });
+  const clubBusy = clubBusyKind !== 'none';
+  const clubInputsDisabled = clubBusy || driver === null;
+  const logoutAllLabel = logoutAllConfirming
+    ? describeLogoutAllLabel(true)
+    : describeLogoutAllLabel(false);
+
+  const renderUnboundClub = (): ReactElement => {
+    const queueCopy = describeJoinQueueCopy(clubPending);
+    return (
+      <>
+        <SansText variant="meta" style={styles.statusLine}>
+          {queueCopy}
+        </SansText>
+        <SettingsField
+          label="书院服务地址"
+          hint="由搭建者提供，形如 https://… 的书院服务地址。"
+          value={serverUrlDraft}
+          onChangeText={(text) => {
+            markServerUrlEdited();
+            setServerUrlDraft(text);
+            setServerUrlTouched(true);
+          }}
+          placeholder="https://你的书院服务地址"
+          accessibilityLabel="书院服务地址"
+          editable={!clubInputsDisabled}
+        />
+        <View style={styles.chipRow}>
+          <Chip
+            label="邀请码加入"
+            selected={joinMode === 'invite'}
+            onPress={() => {
+              setJoinMode('invite');
+            }}
+          />
+          <Chip
+            label="换机码恢复"
+            selected={joinMode === 'transfer'}
+            onPress={() => {
+              setJoinMode('transfer');
+            }}
+          />
+          <Chip
+            label="创建新书院"
+            selected={joinMode === 'bootstrap'}
+            onPress={() => {
+              setJoinMode('bootstrap');
+            }}
+          />
+        </View>
+        {joinMode === 'invite' ? (
+          <>
+            <SettingsField
+              label="邀请码"
+              hint="院长在管理页生成的 8 位邀请码，例如 ABCD-EFGH。"
+              value={inviteCodeDraft}
+              onChangeText={setInviteCodeDraft}
+              placeholder="例如 ABCD-EFGH"
+              accessibilityLabel="书院邀请码"
+              autoCapitalize="characters"
+              editable={!clubInputsDisabled}
+            />
+            {isClubCodeComplete(inviteCodeDraft) ? (
+              <SansText variant="meta" style={styles.codePreview}>
+                {normalizeJoinCodeInput(inviteCodeDraft) ?? ''}
+              </SansText>
+            ) : null}
+            <SettingsField
+              label="昵称"
+              hint="书院里怎么称呼你，加入后可被书友看到。"
+              value={nameDraft}
+              onChangeText={setNameDraft}
+              placeholder="书友怎么称呼"
+              accessibilityLabel="加入书院昵称"
+              editable={!clubInputsDisabled}
+            />
+            <SansText variant="meta" style={styles.fieldLabel}>
+              头像颜色
+            </SansText>
+            <View style={styles.chipRow}>
+              {POSTER_HUE_CHOICES.map((choice) => (
+                <Chip
+                  key={choice.hue}
+                  label={choice.label}
+                  selected={selectedHue === choice.hue}
+                  onPress={() => {
+                    setSelectedHue(choice.hue);
+                  }}
+                />
+              ))}
+            </View>
+            <KeyCapsule
+              label={clubBusyKind === 'join' ? '正在加入…' : '加入书院并同步'}
+              onPress={() => {
+                void handleJoinClub();
+              }}
+              disabled={clubBusy}
+            />
+          </>
+        ) : null}
+        {joinMode === 'transfer' ? (
+          <>
+            <SettingsField
+              label="换机码"
+              hint="旧设备「生成我的换机码」得到的 8 位码，例如 ABCD-EFGH。"
+              value={transferCodeDraft}
+              onChangeText={setTransferCodeDraft}
+              placeholder="例如 ABCD-EFGH"
+              accessibilityLabel="换机码"
+              autoCapitalize="characters"
+              editable={!clubInputsDisabled}
+            />
+            <View style={styles.chipRow}>
+              <Chip
+                label="兑换后下线旧设备"
+                selected={revokeOtherSessions}
+                onPress={() => {
+                  setRevokeOtherSessions((previous) => !previous);
+                }}
+              />
+            </View>
+            <KeyCapsule
+              label={clubBusyKind === 'transfer' ? '正在恢复…' : '恢复账号并同步'}
+              onPress={() => {
+                void handleRecoverClub();
+              }}
+              disabled={clubBusy}
+            />
+          </>
+        ) : null}
+        {joinMode === 'bootstrap' ? (
+          <>
+            <SettingsField
+              label="建院密钥"
+              hint="服务端部署时约定的建院密钥，只用于创建书院这一次。"
+              value={bootstrapSecretDraft}
+              onChangeText={setBootstrapSecretDraft}
+              placeholder="填写建院密钥"
+              accessibilityLabel="建院密钥"
+              secureTextEntry
+              editable={!clubInputsDisabled}
+            />
+            <SettingsField
+              label="书院名称"
+              hint="创建后展示在书院与成员列表里。"
+              value={clubNameDraft}
+              onChangeText={setClubNameDraft}
+              placeholder="给书院起个名字"
+              accessibilityLabel="书院名称"
+              editable={!clubInputsDisabled}
+            />
+            <SettingsField
+              label="院长昵称"
+              hint="书院里怎么称呼你，创建后你就是院长。"
+              value={adminNameDraft}
+              onChangeText={setAdminNameDraft}
+              placeholder="书友怎么称呼"
+              accessibilityLabel="院长昵称"
+              editable={!clubInputsDisabled}
+            />
+            <SansText variant="meta" style={styles.fieldLabel}>
+              头像颜色
+            </SansText>
+            <View style={styles.chipRow}>
+              {POSTER_HUE_CHOICES.map((choice) => (
+                <Chip
+                  key={choice.hue}
+                  label={choice.label}
+                  selected={selectedHue === choice.hue}
+                  onPress={() => {
+                    setSelectedHue(choice.hue);
+                  }}
+                />
+              ))}
+            </View>
+            <KeyCapsule
+              label={clubBusyKind === 'bootstrap' ? '正在创建…' : '创建书院'}
+              onPress={() => {
+                void handleBootstrapClub();
+              }}
+              disabled={clubBusy}
+            />
+          </>
+        ) : null}
+      </>
+    );
+  };
+
+  const renderBoundClub = (): ReactElement => {
+    if (member === null) {
+      return <></>;
+    }
+    const roleLabel = describeClubRoleLabel(member.role);
+    const hue = degreesToPosterHue(normalizeAvatarHueDegrees(member.avatarHue));
+    const deviceShortCode = formatDeviceShortCode(clubStatus?.clientInstallId ?? '');
+    return (
+      <>
+        <View style={styles.memberHead}>
+          <Portrait name={member.displayName} hue={hue} size={44} />
+          <View style={styles.memberMeta}>
+            <SerifText style={styles.memberName}>{member.displayName}</SerifText>
+            <SansText variant="meta" style={styles.memberSub}>
+              {member.clubName ?? '我的书院'} · {roleLabel}
+            </SansText>
+          </View>
+          <Chip label={roleLabel} selected={member.role === 'admin'} onPress={() => {}} />
+        </View>
+        <StateRow title="待同步队列" meta={syncSummary.queueLabel} />
+        <StateRow title="本机设备" meta={deviceShortCode} showDivider={false} />
+        {member.role === 'admin' && onOpenClubAdmin !== undefined ? (
+          <StateRow
+            title="书院管理"
+            meta="邀请码、成员、云端书架"
+            onPress={onOpenClubAdmin}
+            showDivider={false}
+            style={styles.adminRow}
+          />
+        ) : null}
+        <KeyCapsule
+          label={clubBusyKind === 'sync' ? '正在同步…' : '立即同步'}
+          onPress={() => {
+            void handleSyncNow();
+          }}
+          disabled={clubBusy}
+        />
+        <QuietCapsule
+          label={myTransferCode === null ? '生成我的换机码' : '关闭换机码'}
+          size="small"
+          style={styles.quietKey}
+          onPress={() => {
+            if (myTransferCode === null) {
+              void handleGenerateTransferCode();
+            } else {
+              setMyTransferCode(null);
+            }
+          }}
+          disabled={clubBusy}
+        />
+        {myTransferCode !== null ? (
+          <WashWell style={styles.transferWell}>
+            <SansText variant="meta" style={styles.transferLabel}>
+              我的换机码
+            </SansText>
+            <SerifText style={styles.transferCode}>
+              {formatClubCode(myTransferCode.code)}
+            </SerifText>
+            <SansText variant="caption" style={styles.transferHint}>
+              {formatTransferCodeHint(myTransferCode.expiresAtMs, Date.now())}
+            </SansText>
+          </WashWell>
+        ) : null}
+        <SansText variant="caption" style={styles.syncFootnote}>
+          仅断开云端同步，本机所有书籍与学习记录完整保留
+        </SansText>
+        <View style={styles.logoutRow}>
+          <QuietCapsule
+            label="退出本机"
+            size="small"
+            onPress={() => {
+              void handleLogoutCurrent();
+            }}
+            disabled={clubBusy}
+          />
+          <QuietCapsule
+            label={logoutAllLabel}
+            size="small"
+            accessibilityLabel="退出我的全部设备"
+            onPress={() => {
+              resetLogoutAllConfirm();
+              void handleLogoutAllTap();
+            }}
+            disabled={clubBusy}
+          />
+        </View>
+      </>
+    );
+  };
 
   return (
     <SheetLedScreen
@@ -733,9 +1437,19 @@ export function SettingsOverlay({
 
         <Hairline style={styles.sectionDivider} />
 
-        {/* 3. 单机与书院同步状态 */}
-        <SectionHead title="单机与书院同步状态" />
+        {/* 3. 书院与同步 */}
+        <SectionHead title="书院与同步" subtitle="绑定书院后进度跨设备同步；不绑定也能离线阅读。" />
         <View style={styles.sectionBody}>
+          <SansText variant="meta" style={styles.statusLine}>
+            {describeClubSyncStatusLine({
+              hasToken: clubStatus?.hasToken ?? false,
+              pendingOutboxCount: clubPending,
+              member:
+                clubStatus?.member === null || clubStatus?.member === undefined
+                  ? null
+                  : { role: clubStatus.member.role },
+            })}
+          </SansText>
           <StateRow title="同步模式" meta={syncSummary.modeLabel} />
           <StateRow title="待同步队列" meta={syncSummary.queueLabel} />
           <StateRow
@@ -743,9 +1457,22 @@ export function SettingsOverlay({
             meta={syncSummary.deviceShortId}
             showDivider={false}
           />
-          <SansText variant="caption" style={styles.syncFootnote}>
-            无需登录即可完整使用全部离线阅读与训练功能。
-          </SansText>
+          {clubReady ? (
+            clubBound ? (
+              renderBoundClub()
+            ) : (
+              renderUnboundClub()
+            )
+          ) : (
+            <SansText variant="meta" style={styles.placeholderCopy}>
+              {driverReady ? '本机数据库正在准备，请稍后再试' : '正在准备本机数据库…'}
+            </SansText>
+          )}
+          {!clubBound && !serverUrlTouched && serverUrlDraft.length === 0 && driverReady ? (
+            <SansText variant="caption" style={styles.syncFootnote}>
+              无需登录即可完整使用全部离线阅读与训练功能。
+            </SansText>
+          ) : null}
         </View>
       </ScrollView>
     </SheetLedScreen>
@@ -863,5 +1590,60 @@ const styles = StyleSheet.create({
   syncFootnote: {
     marginTop: 12,
     color: colors.ink3,
+  },
+  codePreview: {
+    marginTop: 6,
+    color: colors.ink2,
+  },
+  memberHead: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    columnGap: 12,
+    marginTop: 4,
+    marginBottom: 10,
+  },
+  memberMeta: {
+    flex: 1,
+    justifyContent: 'center',
+  },
+  memberName: {
+    fontSize: 18,
+    lineHeight: 24,
+    color: colors.ink,
+  },
+  memberSub: {
+    marginTop: 2,
+    color: colors.ink2,
+  },
+  adminRow: {
+    marginTop: 10,
+  },
+  quietKey: {
+    marginTop: 10,
+    alignSelf: 'flex-start',
+  },
+  transferWell: {
+    marginTop: 12,
+    padding: 14,
+  },
+  transferLabel: {
+    color: colors.ink2,
+  },
+  transferCode: {
+    marginTop: 8,
+    fontSize: 28,
+    lineHeight: 34,
+    color: colors.ink,
+  },
+  transferHint: {
+    marginTop: 6,
+    color: colors.ink3,
+  },
+  logoutRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    columnGap: 10,
+    rowGap: 8,
+    marginTop: 4,
   },
 });

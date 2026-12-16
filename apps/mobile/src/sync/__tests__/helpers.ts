@@ -15,6 +15,7 @@ export class MemorySecretStore implements SecretKeyValueStore {
   readonly map = new Map<string, string>();
   failReads = false;
   failWrites = false;
+  failDeletes = false;
   readCount = 0;
   writeCount = 0;
   deleteCount = 0;
@@ -37,6 +38,9 @@ export class MemorySecretStore implements SecretKeyValueStore {
 
   async deleteSecret(key: string): Promise<void> {
     this.deleteCount += 1;
+    if (this.failDeletes) {
+      throw new Error('Keystore 删除失败');
+    }
     this.map.delete(key);
   }
 }

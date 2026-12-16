@@ -26,6 +26,8 @@ export interface BackPriorityHandlers {
   readonly closeSettings?: () => void;
   /** 关闭收藏金句本覆盖层。 */
   readonly closeFavorites?: () => void;
+  /** 关闭书院管理页（设置页内的子页面），返回 true 表示确实关掉了东西。 */
+  readonly closeClubAdmin?: () => void;
   /** 关闭当前最上层抽屉 / 面板 / 欢迎层，返回 true 表示确实关掉了东西。 */
   readonly closeOverlayOrPanel: () => boolean;
   /** 退出阅读器并保存进度（必须同步触发保存编排）。 */
@@ -50,8 +52,12 @@ export interface BackPrioritySnapshot {
   readonly bookDetailOpen: boolean;
   readonly activeTab: BackTabKey;
   readonly clubWelcomeOpen: boolean;
+  /** 书院管理页（设置页内的子页面）是否展开。 */
+  readonly clubAdminOpen?: boolean;
   /** 关闭阅读器内部面板（目录 / 外观）的专用回调；缺省退回到 `closeOverlayOrPanel`。 */
   readonly closeReaderPanel?: () => boolean;
+  /** 关闭书院管理页的专用回调；缺省退回到 `closeOverlayOrPanel`。 */
+  readonly closeClubAdmin?: () => void;
 }
 
 /**
@@ -86,10 +92,19 @@ export function useBackPriority(
     switch (action.kind) {
       case 'close_overlay_or_panel': {
         // 第 1 级内部的关闭顺序（先关最上层）：
-        // 设置 > 金句本 > 新建抽屉 > 阅读器面板 > 书院欢迎。
-        // 依据：设置页 / 收藏金句本是用户主动进入的全屏阅读上下文，物理返回应先退出
-        // 该上下文，再处理下层；新建抽屉视觉上挂载点最靠后（最上层），但语义只是
-        // 草稿容器，而非阅读上下文，故排在设置 / 金句本之后（产品定稿顺序）。
+        // 书院管理页 > 设置 > 金句本 > 新建抽屉 > 阅读器面板 > 书院欢迎。
+        // 依据：书院管理页是设置页内的子页面，必须先于设置页关闭（先回到设置页，
+        // 再下一次返回关设置页）；设置页 / 收藏金句本是用户主动进入的全屏阅读上下文，
+        // 物理返回应先退出该上下文，再处理下层；新建抽屉语义只是草稿容器，
+        // 而非阅读上下文，故排在设置 / 金句本之后（产品定稿顺序）。
+        if (current.clubAdminOpen === true) {
+          if (h.closeClubAdmin !== undefined) {
+            h.closeClubAdmin();
+          } else {
+            h.closeOverlayOrPanel();
+          }
+          return true;
+        }
         if (current.settingsOpen) {
           if (h.closeSettings !== undefined) {
             h.closeSettings();
@@ -155,6 +170,7 @@ export function useBackPriority(
       state.activeTab !== 'today' ||
       state.readerOpen ||
       state.bookDetailOpen ||
+      state.clubAdminOpen === true ||
       state.settingsOpen ||
       state.favoritesOpen ||
       state.createSheetOpen ||
@@ -166,6 +182,7 @@ export function useBackPriority(
   }, [
     state.activeTab,
     state.bookDetailOpen,
+    state.clubAdminOpen,
     state.clubWelcomeOpen,
     state.createSheetOpen,
     state.favoritesOpen,

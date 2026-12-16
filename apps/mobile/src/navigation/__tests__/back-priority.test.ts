@@ -217,3 +217,68 @@ describe('新增顶层覆盖层：设置页 / 收藏金句本（VAN-241 追加�
     ).toEqual({ kind: 'exit_app' });
   });
 });
+
+describe('书院管理页优先级（T-M4-B4 追加）', () => {
+  it('clubAdminOpen: true（settingsOpen false）→ close_overlay_or_panel', () => {
+    expect(resolveBackAction(baseState({ clubAdminOpen: true }))).toEqual({
+      kind: 'close_overlay_or_panel',
+    });
+  });
+
+  it('clubAdminOpen: true 且 settingsOpen: true → 仍只关最上层（管理页）', () => {
+    // 管理页是设置页内的子页面，必须先关管理页回到设置页；
+    // 关闭顺序由 Hook 保证，纯决策只统一返回 close_overlay_or_panel。
+    expect(
+      resolveBackAction(baseState({ clubAdminOpen: true, settingsOpen: true })),
+    ).toEqual({ kind: 'close_overlay_or_panel' });
+  });
+
+  it('clubAdminOpen: true 且阅读器 / 面板 / 详情同开 → 压过全部下层', () => {
+    expect(
+      resolveBackAction(
+        baseState({
+          clubAdminOpen: true,
+          readerOpen: true,
+          readerPanelOpen: true,
+          bookDetailOpen: true,
+          activeTab: 'library',
+        }),
+      ),
+    ).toEqual({ kind: 'close_overlay_or_panel' });
+  });
+
+  it('clubAdminOpen: true 且处于双击窗口内 → 绝不 exit_app', () => {
+    expect(
+      resolveBackAction(
+        baseState({ clubAdminOpen: true, lastExitPromptAtMs: 5_000, nowMs: 5_400 }),
+      ),
+    ).toEqual({ kind: 'close_overlay_or_panel' });
+  });
+
+  it('clubAdminOpen: false / undefined → 回归既有行为', () => {
+    expect(resolveBackAction(baseState({ clubAdminOpen: false }))).toEqual({
+      kind: 'prompt_exit_again',
+      nextPromptAtMs: 10_000,
+    });
+    expect(resolveBackAction(baseState({}))).toEqual({
+      kind: 'prompt_exit_again',
+      nextPromptAtMs: 10_000,
+    });
+    expect(resolveBackAction(baseState({ clubAdminOpen: false, readerOpen: true }))).toEqual({
+      kind: 'exit_reader',
+    });
+    expect(resolveBackAction(baseState({ clubAdminOpen: undefined, settingsOpen: true }))).toEqual({
+      kind: 'close_overlay_or_panel',
+    });
+  });
+
+  it('管理页关闭后同一状态（归零）→ 下一次返回按既有层级走', () => {
+    expect(resolveBackAction(baseState({ settingsOpen: true }))).toEqual({
+      kind: 'close_overlay_or_panel',
+    });
+    expect(resolveBackAction(baseState({}))).toEqual({
+      kind: 'prompt_exit_again',
+      nextPromptAtMs: 10_000,
+    });
+  });
+});

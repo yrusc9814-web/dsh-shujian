@@ -60,6 +60,8 @@ import {
 import { TodayTab } from '../src/today';
 import { FavoriteQuotesOverlay } from '../src/favorites';
 import { SettingsOverlay } from '../src/settings';
+import { ClubAdminOverlay } from '../src/club';
+import type { CloudPackViewItem, CloudPacksStatus } from '../src/library/types';
 import { useBackPriority } from '../src/navigation/back-priority';
 import {
   toBookDetailItem,
@@ -199,17 +201,31 @@ function FriendRow(): React.JSX.Element {
   );
 }
 
-/** 书房页：真实藏书 3D 透视书架 + 海报架/详单形变 + 非阻塞导入进度卡。 */
+/** 书房页：真实藏书 3D 透视书架 + 海报架/详单形变 + 非阻塞导入进度卡 + 书院云端书包。 */
 function LibraryTab({
   books,
   onOpenBook,
   importJob,
   onCancelImport,
+  cloudPacks,
+  cloudPacksStatus,
+  cloudPacksError,
+  hasClubSession,
+  downloadingPackId,
+  onRefreshCloudPacks,
+  onDownloadCloudPack,
 }: {
   readonly books: readonly LibraryBookSummary[];
   readonly onOpenBook: (bookId: string) => void;
   readonly importJob: SheetImportJob | null;
   readonly onCancelImport: () => void;
+  readonly cloudPacks: readonly CloudPackViewItem[];
+  readonly cloudPacksStatus: CloudPacksStatus;
+  readonly cloudPacksError: string | null;
+  readonly hasClubSession: boolean;
+  readonly downloadingPackId: string | null;
+  readonly onRefreshCloudPacks: () => void;
+  readonly onDownloadCloudPack: (packId: string) => void;
 }): React.JSX.Element {
   const [focusedId, setFocusedId] = useState<string>(() => books[0]?.id ?? '');
   const focusedBook = books.find((b) => b.id === focusedId) ?? books[0];
@@ -256,6 +272,17 @@ function LibraryTab({
     [onOpenBook],
   );
 
+  /** 云书包下载 / 升级点按：下载中直接忽略，避免重复提交与并发冲突。 */
+  const handleCloudPackAction = useCallback(
+    (packId: string) => {
+      if (downloadingPackId !== null) {
+        return;
+      }
+      onDownloadCloudPack(packId);
+    },
+    [downloadingPackId, onDownloadCloudPack],
+  );
+
   return (
     <SheetLedScreen
       bottomGap={0}
@@ -297,6 +324,96 @@ function LibraryTab({
           )}
         </View>
         <Hairline style={styles.sectionDivider} />
+        {hasClubSession ? (
+          <>
+            {/* 已绑定书院：云端书包清单（未绑定时不渲染，书房保持原样）。 */}
+            <SectionHead
+              title="书院云端书包"
+              count={cloudPacksStatus === 'ready' ? `${cloudPacks.length} 本` : undefined}
+              action={<Chip label="刷新" onPress={onRefreshCloudPacks} />}
+            />
+            <View style={styles.cloudPacksSection}>
+              {cloudPacksStatus === 'error' ? (
+                <SansText variant="meta" style={styles.cloudPackError}>
+                  {cloudPacksError ?? '暂时没连上书院云端，稍后点刷新试试'}
+                </SansText>
+              ) : null}
+              {cloudPacksStatus === 'loading' && cloudPacks.length === 0 ? (
+                <SansText variant="meta" style={styles.cloudPackNotice}>
+                  正在获取书院云端书包清单…
+                </SansText>
+              ) : null}
+              {cloudPacksStatus === 'ready' && cloudPacks.length === 0 ? (
+                <SansText variant="meta" style={styles.cloudPackNotice}>
+                  书院云端还没有发布书包
+                </SansText>
+              ) : null}
+              {cloudPacks.map((item) => {
+                const packId = item.entry.packId;
+                const isDownloading = downloadingPackId === packId;
+                const metaParts = [item.entry.author, item.metaLabel];
+                if (
+                  item.status === 'update_available' &&
+                  item.versionTransitionLabel !== null &&
+                  item.versionTransitionLabel.length > 0
+                ) {
+                  metaParts.push(item.versionTransitionLabel);
+                }
+                const meta = metaParts.filter((part) => part.length > 0).join(' · ');
+                const cover = (
+                  <InsetCover bookId={packId} width={38} title={item.entry.title} />
+                );
+                const localBookId = item.localBookId;
+                if (item.status === 'installed') {
+                  return (
+                    <StateRow
+                      key={packId}
+                      title={item.entry.title}
+                      meta={meta}
+                      leading={cover}
+                      trailing={
+                        <Chip label={`已装 v${item.entry.packVersion}`} />
+                      }
+                      onPress={
+                        localBookId === null
+                          ? undefined
+                          : () => {
+                              onOpenBook(localBookId);
+                            }
+                      }
+                    />
+                  );
+                }
+                const isUpdate = item.status === 'update_available';
+                const actionLabel = isUpdate
+                  ? isDownloading
+                    ? '升级中…'
+                    : `升级 v${item.entry.packVersion}`
+                  : isDownloading
+                    ? '下载中…'
+                    : '下载';
+                return (
+                  <StateRow
+                    key={packId}
+                    title={item.entry.title}
+                    meta={meta}
+                    leading={cover}
+                    trailing={
+                      <Chip
+                        label={actionLabel}
+                        selected={isUpdate}
+                        onPress={() => {
+                          handleCloudPackAction(packId);
+                        }}
+                      />
+                    }
+                  />
+                );
+              })}
+            </View>
+            <Hairline style={styles.sectionDivider} />
+          </>
+        ) : null}
         <SectionHead title="全部藏书" count={`${books.length} 册`} />
         <View style={styles.sectionGap}>
           {books.length === 0 ? (
@@ -684,9 +801,11 @@ function ClubTab({
 function ClubWelcome({
   onBack,
   onLeave,
+  onOpenSettings,
 }: {
   readonly onBack: () => void;
   readonly onLeave: () => void;
+  readonly onOpenSettings: () => void;
 }): React.JSX.Element {
   const { width } = useWindowDimensions();
   const welcome = resolveResponsiveTypography(width).welcome;
@@ -725,6 +844,9 @@ function ClubWelcome({
         <KeyCapsule label="回到今日" surface="felt" onPress={onBack} />
         <View style={styles.welcomeLink}>
           <TextLink label="回到书院常态" surface="felt" onPress={onLeave} />
+        </View>
+        <View style={styles.welcomeLink}>
+          <TextLink label="加入书院" surface="felt" onPress={onOpenSettings} />
         </View>
       </View>
     </FullBaizeScreen>
@@ -832,6 +954,12 @@ export default function ShowcaseScreen(): React.JSX.Element {
   const practiceRef = useRef<PracticeTabHandle>(null);
   /** 今日页刷新令牌：收藏 / 打卡 / 阅读进度变化后递增，驱动 TodayTab 重读本机快照。 */
   const [todayRefreshToken, setTodayRefreshToken] = useState(0);
+  /** 设置页覆盖层（层级高于阅读器与单书详情，返回键只关它）。 */
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  /** 书院管理页覆盖层（设置页内的子页面，层级高于设置页、低于新建抽屉）。 */
+  const [clubAdminOpen, setClubAdminOpen] = useState(false);
+  /** 设置页重读书院状态的令牌：院长转让成功后递增，驱动设置页重取角色与同步状态。 */
+  const [clubAdminVersion, setClubAdminVersion] = useState(0);
   /**
    * M-15：书库内容真的变更（导入 / 升级 / 绑定题包 / 粘贴长文成功）后，立即让
    * 今日页重读快照、训练页重读目录 —— 新内容绝不等下次手动下拉才出现。
@@ -849,10 +977,52 @@ export default function ShowcaseScreen(): React.JSX.Element {
    * token 每次递增，保证同一本书重复进入也会重新对齐。
    */
   const [practiceLaunch, setPracticeLaunch] = useState<PracticeLaunchRequest | null>(null);
-  /** 设置页覆盖层（层级高于阅读器与单书详情，返回键只关它）。 */
-  const [settingsOpen, setSettingsOpen] = useState(false);
   /** 收藏金句本覆盖层（层级同上）。 */
   const [favoritesOpen, setFavoritesOpen] = useState(false);
+  /**
+   * 书院状态变化（加入 / 退出 / 转让院长 / 管理动作）：今日页、训练场、书架与云书包全部重读。
+   */
+  const handleClubStateChanged = useCallback(() => {
+    setTodayRefreshToken((previous) => previous + 1);
+    void practiceRef.current?.refreshCatalog();
+    void library.refresh();
+  }, [library]);
+  /** 书院管理页任意管理动作（上传书包 / 成员变化）后：立即刷新云书包与全书院状态。 */
+  const handleClubDataChanged = useCallback(() => {
+    void library.refreshCloudPacks();
+    handleClubStateChanged();
+  }, [handleClubStateChanged, library]);
+  /** 打开书院管理页（设置页内的二级全屏覆盖层）。 */
+  const handleOpenClubAdmin = useCallback(() => {
+    setClubAdminOpen(true);
+  }, []);
+  /** 关闭书院管理页：回到仍开着的设置页。 */
+  const handleCloseClubAdmin = useCallback(() => {
+    setClubAdminOpen(false);
+  }, []);
+  /** 院长转让成功：让设置页重读书院状态，并刷新今日 / 训练场 / 云书包。 */
+  const handleOwnershipTransferred = useCallback(() => {
+    setClubAdminVersion((previous) => previous + 1);
+    handleClubStateChanged();
+  }, [handleClubStateChanged]);
+  /**
+   * 宿主统一关闭设置页：同时收起书院管理页，避免 45 层在设置页关闭后孤立悬浮。
+   */
+  const closeSettingsLayer = useCallback(() => {
+    setClubAdminOpen(false);
+    setSettingsOpen(false);
+  }, []);
+  /** 书房「书院云端书包」刷新：手动重取云端清单，不阻塞页面。 */
+  const handleRefreshCloudPacks = useCallback(() => {
+    void library.refreshCloudPacks();
+  }, [library]);
+  /** 书房云书包下载 / 升级：交给统一编排（内部自带防重与 toast 反馈）。 */
+  const handleDownloadCloudPack = useCallback(
+    (packId: string) => {
+      void library.downloadCloudPack(packId);
+    },
+    [library],
+  );
   /** 阅读器伴读抽屉「去设置」承接：收起抽屉后顶层打开设置，返回即回到当前页。 */
   const handleOpenSettings = useCallback(() => {
     setSettingsOpen(true);
@@ -1180,6 +1350,12 @@ export default function ShowcaseScreen(): React.JSX.Element {
     setClubWelcome(false);
   }, []);
 
+  /** 书院欢迎态「加入书院」：收起欢迎层并把设置页打开到最上层（设置页里有加入书院入口）。 */
+  const handleOpenSettingsFromWelcome = useCallback(() => {
+    setClubWelcome(false);
+    setSettingsOpen(true);
+  }, []);
+
   const handleToggleReducedMotion = useCallback(() => {
     setForceReducedMotion((previous) => !previous);
   }, []);
@@ -1268,13 +1444,15 @@ export default function ShowcaseScreen(): React.JSX.Element {
   }, [boot]);
 
   // 物理返回键与覆盖层优先级：
-  // 设置 / 金句本（顶层覆盖层）→ 新建抽屉 / 阅读器面板 → 阅读器 → 单书详情 / 回今日 → 双击退出。
+  // 书院管理页 → 设置 → 金句本（顶层覆盖层）→ 新建抽屉 / 阅读器面板 → 阅读器 → 单书详情 / 回今日 → 双击退出。
   useBackPriority(
     {
       createSheetOpen,
       readerPanelOpen,
       clubWelcomeOpen: clubWelcome,
       settingsOpen,
+      // 书院管理页是设置页内的子页面：返回先回设置页，再下一次返回才关设置页。
+      clubAdminOpen,
       // 金句本可能通过「跳原文查阅」在其上方再叠一层阅读器：
       // 阅读器开着时它才是视觉最上层，返回先退阅读器、再关金句本（金句本保持挂载）。
       favoritesOpen: favoritesOpen && reader.session === null,
@@ -1299,8 +1477,12 @@ export default function ShowcaseScreen(): React.JSX.Element {
         }
         return false;
       },
+      closeClubAdmin: () => {
+        setClubAdminOpen(false);
+      },
       closeSettings: () => {
-        setSettingsOpen(false);
+        // 收起设置页时一并收起书院管理页，避免孤立的 45 层悬浮。
+        closeSettingsLayer();
       },
       closeFavorites: () => {
         setFavoritesOpen(false);
@@ -1429,6 +1611,13 @@ export default function ShowcaseScreen(): React.JSX.Element {
                 onOpenBook={handleOpenBook}
                 importJob={library.importJob}
                 onCancelImport={library.cancelImport}
+                cloudPacks={library.cloudPacks}
+                cloudPacksStatus={library.cloudPacksStatus}
+                cloudPacksError={library.cloudPacksError}
+                hasClubSession={library.hasClubSession}
+                downloadingPackId={library.downloadingPackId}
+                onRefreshCloudPacks={handleRefreshCloudPacks}
+                onDownloadCloudPack={handleDownloadCloudPack}
               />
             </TabPane>
           ) : null}
@@ -1464,7 +1653,11 @@ export default function ShowcaseScreen(): React.JSX.Element {
               />
               {clubWelcome ? (
                 <View style={StyleSheet.absoluteFill}>
-                  <ClubWelcome onBack={handleBackToday} onLeave={handleCloseWelcome} />
+                  <ClubWelcome
+                    onBack={handleBackToday}
+                    onLeave={handleCloseWelcome}
+                    onOpenSettings={handleOpenSettingsFromWelcome}
+                  />
                 </View>
               ) : null}
             </TabPane>
@@ -1527,8 +1720,8 @@ export default function ShowcaseScreen(): React.JSX.Element {
               session={reader.session}
               request={reader.request}
               mode={readerMode}
-              // 设置页 / 新建抽屉盖住阅读器时暂停前台计时（进入暂停瞬间会 flush 已攒秒数）。
-              paused={settingsOpen || createSheetOpen}
+              // 设置页 / 书院管理页 / 新建抽屉盖住阅读器时暂停前台计时（进入暂停瞬间会 flush 已攒秒数）。
+              paused={settingsOpen || createSheetOpen || clubAdminOpen}
               onClose={reader.close}
               onPaperThemeChange={handleReaderPaperThemeChange}
               onPanelChange={setReaderPanelOpen}
@@ -1542,9 +1735,22 @@ export default function ShowcaseScreen(): React.JSX.Element {
           <View collapsable={false} style={[StyleSheet.absoluteFill, styles.settingsLayer]}>
             <SettingsOverlay
               onClose={() => {
-                setSettingsOpen(false);
+                closeSettingsLayer();
               }}
               onAiSettingsChanged={handleAiSettingsChanged}
+              onOpenClubAdmin={handleOpenClubAdmin}
+              onClubStateChanged={handleClubStateChanged}
+              clubAdminVersion={clubAdminVersion}
+            />
+          </View>
+        ) : null}
+        {/* 书院管理页：设置页内的二级全屏覆盖层（45 层，高于设置页、低于新建抽屉）。 */}
+        {clubAdminOpen ? (
+          <View collapsable={false} style={[StyleSheet.absoluteFill, styles.clubAdminLayer]}>
+            <ClubAdminOverlay
+              onClose={handleCloseClubAdmin}
+              onOwnershipTransferred={handleOwnershipTransferred}
+              onClubDataChanged={handleClubDataChanged}
             />
           </View>
         ) : null}
@@ -1598,6 +1804,10 @@ const styles = StyleSheet.create({
     zIndex: 40,
     backgroundColor: colors.baize,
   },
+  clubAdminLayer: {
+    zIndex: 45,
+    backgroundColor: colors.baize,
+  },
   createSheetLayer: {
     zIndex: 50,
   },
@@ -1620,6 +1830,19 @@ const styles = StyleSheet.create({
   },
   shelfSectionGap: {
     paddingTop: 6,
+  },
+  cloudPacksSection: {
+    paddingTop: 4,
+  },
+  cloudPackNotice: {
+    paddingHorizontal: 4,
+    paddingVertical: 10,
+    color: colors.ink3,
+  },
+  cloudPackError: {
+    paddingHorizontal: 4,
+    paddingVertical: 6,
+    color: colors.warning,
   },
   sectionDivider: {
     marginVertical: 14,

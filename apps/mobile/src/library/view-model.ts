@@ -12,6 +12,14 @@ import type {
   VinylShelfBook,
 } from '../components';
 import type { LibraryBookDetail, LibraryBookSummary } from '../db/library-store';
+import {
+  diffCloudPacksWithLibrary,
+  formatCloudPackMeta,
+  type CloudPackDiffItem,
+  type CloudPackLocalBook,
+  type CloudPackManifestEntry,
+} from '../sync';
+import type { CloudPackViewItem } from './types';
 
 /** 生成一句话状态：纯题包看掌握题，有正文看阅读进度。 */
 function captionFor(book: LibraryBookSummary): string {
@@ -115,4 +123,49 @@ export function toShelfMorphBook(book: LibraryBookSummary): ShelfMorphBook {
     hue: book.hue,
     motif: book.motif,
   };
+}
+
+// ---------------------------------------------------------------------------
+// 书院云端书包（T-M4-B4）
+// ---------------------------------------------------------------------------
+
+/** 三态对应的操作按钮文案（`installed` 不提供重复下载入口）。 */
+function cloudPackActionLabel(item: CloudPackDiffItem): string {
+  if (item.status === 'not_installed') {
+    return '下载';
+  }
+  if (item.status === 'update_available') {
+    return `升级 v${item.entry.packVersion}`;
+  }
+  return `已装 v${item.entry.packVersion}`;
+}
+
+/**
+ * diff 结果 → 渲染视图：只补 `metaLabel` / `actionLabel` 两段文案。
+ *
+ * 三态文案严格对应：`下载` / `升级 v2` / `已装 v2`，绝不把未装说成已装。
+ */
+export function toCloudPackViewItem(item: CloudPackDiffItem): CloudPackViewItem {
+  return {
+    entry: item.entry,
+    status: item.status,
+    localBookId: item.localBookId,
+    localPackVersion: item.localPackVersion,
+    versionTransitionLabel: item.versionTransitionLabel,
+    metaLabel: formatCloudPackMeta(item.entry),
+    actionLabel: cloudPackActionLabel(item),
+  };
+}
+
+/**
+ * 云端 manifest + 本地藏书 → 云端书包区块列表（保持 manifest 原顺序）。
+ *
+ * 本地 `packId` 为 null 的书（纯本地导入）不参与对比，由
+ * `diffCloudPacksWithLibrary` 统一忽略。
+ */
+export function buildCloudPackViewItems(
+  manifestPacks: readonly CloudPackManifestEntry[],
+  localBooks: readonly CloudPackLocalBook[],
+): CloudPackViewItem[] {
+  return diffCloudPacksWithLibrary(manifestPacks, localBooks).map(toCloudPackViewItem);
 }
