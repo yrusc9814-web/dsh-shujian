@@ -399,7 +399,61 @@ const V2_STATEMENTS: readonly string[] = [
     WHERE deleted_at_ms IS NULL;`,
 ];
 
-/** 本地 SQLite 迁移表（VAN-239 起，V1 为离线闭环全量 Schema，V2 为持久账本）。 */
+/**
+ * V3：书院只读缓存 + 延迟落表缓冲（T-M4-B3 / VAN-251 / VAN-252）。
+ *
+ * 两张物理隔离的缓存表供书院页离线秒开；`sync_deferred_book_states`
+ * 暂存远端拉回但本机尚未下载对应书包的外键依赖事件（阅读进度 / 划线 /
+ * 双槽批注）。等 `upsertBookPack` 入库对应书包后，同事务内按
+ * `server_seq ASC` 自动重放并清空该书包的暂存行。
+ */
+const V3_STATEMENTS: readonly string[] = [
+  /* ---------- 延迟落表缓冲（外键依赖事件） ---------- */
+  `CREATE TABLE sync_deferred_book_states (
+    server_seq INTEGER PRIMARY KEY NOT NULL,
+    client_event_id TEXT NOT NULL UNIQUE,
+    pack_key TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    local_date TEXT NOT NULL,
+    historical INTEGER NOT NULL DEFAULT 0 CHECK (historical IN (0, 1)),
+    payload_json TEXT NOT NULL,
+    scoring_date TEXT NOT NULL,
+    received_at_ms INTEGER NOT NULL
+  );`,
+  `CREATE INDEX idx_sync_deferred_pack_seq ON sync_deferred_book_states(pack_key, server_seq ASC);`,
+
+  /* ---------- 书院只读缓存（与个人账本物理隔离） ---------- */
+  `CREATE TABLE club_overview_cache (
+    week_start TEXT PRIMARY KEY NOT NULL,
+    club_name TEXT,
+    is_frozen INTEGER NOT NULL DEFAULT 0 CHECK (is_frozen IN (0, 1)),
+    server_now_ms INTEGER NOT NULL,
+    shanghai_date TEXT NOT NULL,
+    leaderboard_json TEXT NOT NULL DEFAULT '[]',
+    feed_json TEXT NOT NULL DEFAULT '[]',
+    unread_pokes_json TEXT NOT NULL DEFAULT '[]',
+    unread_poke_count INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms INTEGER NOT NULL
+  );`,
+  `CREATE TABLE club_peer_highlights_cache (
+    pack_id TEXT NOT NULL,
+    highlight_id TEXT NOT NULL,
+    member_id TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    avatar_hue INTEGER NOT NULL,
+    pack_version INTEGER,
+    chapter_index INTEGER NOT NULL,
+    paragraph_index INTEGER NOT NULL,
+    chapter_content_hash TEXT NOT NULL,
+    quote TEXT NOT NULL,
+    user_note TEXT,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (pack_id, highlight_id)
+  );`,
+  `CREATE INDEX idx_club_peer_highlights_pack_chapter ON club_peer_highlights_cache(pack_id, chapter_index);`,
+];
+
+/** 本地 SQLite 迁移表（VAN-239 起，V1 离线闭环，V2 持久账本，V3 书院缓存与延迟同步）。 */
 export const LOCAL_SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
   {
     version: 1,
@@ -411,10 +465,22 @@ export const LOCAL_SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
     name: 'v2_persistent_sync_event_ledger',
     statements: V2_STATEMENTS,
   },
+  {
+    version: 3,
+    name: 'v3_club_cache_and_deferred_sync',
+    statements: V3_STATEMENTS,
+  },
 ];
 
-/** 当前客户端支持的最高 schema 版本（V2）。 */
-export const LOCAL_SQLITE_SCHEMA_VERSION = 2;
+/** 当前客户端支持的最高 schema 版本（V3）。 */
+export const LOCAL_SQLITE_SCHEMA_VERSION = 3;
+
+/** V3 新增表（测试与诊断共用）。 */
+export const LOCAL_V3_TABLES: readonly string[] = [
+  'sync_deferred_book_states',
+  'club_overview_cache',
+  'club_peer_highlights_cache',
+];
 
 /**
  * `@glint/core` 迁移执行器的 SQLite 适配器。

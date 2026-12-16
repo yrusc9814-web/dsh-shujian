@@ -87,7 +87,7 @@ describe('initMobileLocalDatabase', () => {
         throw new Error(`初始化失败：${a.error}`);
       }
       expect(a.snapshot.seededBookCount).toBe(3);
-      expect(a.snapshot.schemaVersion).toBe(2);
+      expect(a.snapshot.schemaVersion).toBe(3);
       expect(getMobileDatabase()).toBe(driver);
       expect(getMobileDatabaseInitResult()).toBe(a);
       const boot = getBootstrapResult();

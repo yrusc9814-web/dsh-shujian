@@ -42,6 +42,7 @@ import {
 } from '@glint/core';
 
 import { upsertBookPack } from './book-pack-store';
+import { replayDeferredBookStates } from '../sync/pull-projector';
 import type { SqliteDriver, SqliteTransactionExecutor } from './driver';
 import {
   getBookDetail,
@@ -884,6 +885,9 @@ export async function bindQuestionPackToLocalBook(
         localBookId,
       ],
     );
+    // T-M4-B3：本地导入书绑定题包后，在同一事务内重放暂存的外键依赖事件，
+    // 并把先前以 packId 落库的五表 book_id 归一为本地 bookId。
+    await replayDeferredBookStates(tx, localBookId, pack.packId, nowMs);
   });
 
   progressReporter?.({

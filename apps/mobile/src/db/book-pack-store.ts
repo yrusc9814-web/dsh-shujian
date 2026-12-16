@@ -23,6 +23,7 @@ import {
   type BookPackUpgradePlan,
 } from '@glint/core';
 
+import { replayDeferredBookStates } from '../sync/pull-projector';
 import type { SqliteDriver, SqliteTransactionExecutor } from './driver';
 
 /** 书包来源：内置示范包或用户导入的书包。 */
@@ -1075,6 +1076,7 @@ export async function upsertBookPack(
       const bookId = pack.packId;
       await insertBook(tx, pack, bookId, sourceType, nowMs, counts);
       await insertPackContent(tx, pack, bookId);
+      await replayDeferredBookStates(tx, bookId, pack.packId, nowMs);
       return {
         bookId,
         packId: pack.packId,
@@ -1138,6 +1140,7 @@ export async function upsertBookPack(
         existingScenarios,
       )
     ) {
+      await replayDeferredBookStates(tx, bookId, pack.packId, nowMs);
       return {
         bookId,
         packId: pack.packId,
@@ -1352,6 +1355,8 @@ export async function upsertBookPack(
         bookId,
       ],
     );
+
+    await replayDeferredBookStates(tx, bookId, pack.packId, nowMs);
 
     return {
       bookId,

@@ -41,8 +41,8 @@ describe('V1 迁移：建表 / 幂等 / 降级防护', () => {
     const driver = await openNodeSqliteTestDriver();
     try {
       const result = await runLocalMigrations(driver);
-      expect(result).toEqual({ fromVersion: 0, toVersion: 2, appliedVersions: [1, 2] });
-      await expectSchemaVersion(driver, 2);
+      expect(result).toEqual({ fromVersion: 0, toVersion: 3, appliedVersions: [1, 2, 3] });
+      await expectSchemaVersion(driver, 3);
 
       const names = await sqliteMasterTables(driver);
       for (const table of LOCAL_V1_TABLES) {
@@ -68,8 +68,8 @@ describe('V1 迁移：建表 / 幂等 / 降级防护', () => {
     try {
       await runLocalMigrations(driver);
       const second = await runLocalMigrations(driver);
-      expect(second).toEqual({ fromVersion: 2, toVersion: 2, appliedVersions: [] });
-      await expectSchemaVersion(driver, 2);
+      expect(second).toEqual({ fromVersion: 3, toVersion: 3, appliedVersions: [] });
+      await expectSchemaVersion(driver, 3);
     } finally {
       await driver.close();
     }
@@ -112,7 +112,7 @@ describe('V1 迁移：建表 / 幂等 / 降级防护', () => {
       const mode = await driver.getFirst<{ journal_mode: string }>('PRAGMA journal_mode;');
       expect(mode?.journal_mode.toLowerCase()).toBe('wal');
       const first = await runLocalMigrations(driver);
-      expect(first.appliedVersions).toEqual([1, 2]);
+      expect(first.appliedVersions).toEqual([1, 2, 3]);
       const second = await runLocalMigrations(driver);
       expect(second.appliedVersions).toEqual([]);
     } finally {
@@ -155,8 +155,8 @@ describe('V2 迁移：持久同步事件账本', () => {
       );
 
       const result = await runLocalMigrations(driver);
-      expect(result).toEqual({ fromVersion: 1, toVersion: 2, appliedVersions: [2] });
-      await expectSchemaVersion(driver, 2);
+      expect(result).toEqual({ fromVersion: 1, toVersion: 3, appliedVersions: [2, 3] });
+      await expectSchemaVersion(driver, 3);
 
       const rows = await driver.getAll<{
         readonly client_event_id: string;
@@ -232,8 +232,8 @@ describe('V2 迁移：持久同步事件账本', () => {
       );
 
       const result = await runLocalMigrations(driver);
-      expect(result).toEqual({ fromVersion: 1, toVersion: 2, appliedVersions: [2] });
-      await expectSchemaVersion(driver, 2);
+      expect(result).toEqual({ fromVersion: 1, toVersion: 3, appliedVersions: [2, 3] });
+      await expectSchemaVersion(driver, 3);
 
       // 保留「最后更新」的一条，旧行只软删，正文完整保留。
       const notes = await driver.getAll<{
@@ -318,7 +318,7 @@ describe('冷启 bootstrapLocalDatabase：全链路 / 耗时 / 幂等', () => {
     const driver = await openNodeSqliteTestDriver();
     try {
       const snapshot = await bootstrapLocalDatabase(driver);
-      expect(snapshot.schemaVersion).toBe(2);
+      expect(snapshot.schemaVersion).toBe(3);
       expect(snapshot.seededBookCount).toBe(3);
       expect(snapshot.seedRan).toBe(true);
       expect(snapshot.clientInstallId).toMatch(
@@ -374,7 +374,7 @@ describe('冷启 bootstrapLocalDatabase：全链路 / 耗时 / 幂等', () => {
       expect(second.clientInstallId).toBe(first.clientInstallId);
       expect(second.seededBookCount).toBe(0);
       expect(second.seedRan).toBe(false);
-      expect(second.schemaVersion).toBe(2);
+      expect(second.schemaVersion).toBe(3);
       expect(await countRows(driver, 'books')).toBe(3);
       expect(await countRows(driver, 'chapters')).toBeGreaterThanOrEqual(9);
       expect(await countRows(driver, 'questions')).toBeGreaterThanOrEqual(26);

@@ -40,6 +40,12 @@ export const APP_META_KEYS = {
   // 只存 `{ enabled, hour, minute, scheduledNotificationId }` 非敏感配置：
   // 零 API Key、零推送 token、零 FCM；通知权限本身仍由系统管理。
   dailyReminderConfig: 'daily_reminder_config',
+  // ---- 书院同步非敏感元数据（T-M4-B3 / VAN-251 / VAN-252）----
+  // 90 天 Bearer Token 绝不写这里（只进 SecretKeyValueStore）；
+  // 这里只存书院基址、脱敏成员资料与 Bootstrap 封印状态。
+  clubServerUrl: 'club_server_url',
+  clubMemberProfile: 'club_member_profile',
+  clubBootstrapState: 'club_bootstrap_state',
 } as const;
 
 /** 阅读器纸色档位（与阅读器三档护眼纸色一一对应：纯白 / 暖米 / 夜读墨绿）。 */
