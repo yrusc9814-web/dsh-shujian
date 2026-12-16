@@ -1,5 +1,6 @@
 /**
- * Glint Cloud Worker — 私有书院鉴权 / 换机 / 管理 API（T-M4-B1）。
+ * Glint Cloud Worker — 私有书院鉴权 / 换机 / 管理 API（T-M4-B1）
+ * 与同步 / 书包 / 书院聚合 API（T-M4-B2）。
  *
  * 安全铁律：
  * - 库内只保存 90 天 Bearer Token、8 位邀请码、8 位转移码的 SHA-256 hex（64 位小写），
@@ -11,9 +12,28 @@
  * 架构红线：文案只从 `@glint/core/copy` 引用；积分规则不得在本应用内重复定义。
  */
 
-import { EMPTY_STATE_COPY_MAP, ERROR_COPY_MAP, getErrorCopy } from '@glint/core/copy';
+import { EMPTY_STATE_COPY_MAP, ERROR_COPY_MAP } from '@glint/core/copy';
 import { Hono } from 'hono';
-import type { MiddlewareHandler } from 'hono';
+
+import { createClubRoutes } from './club';
+import {
+  errorResponse,
+  generateTokenHex,
+  isValidAvatarHue,
+  isValidText,
+  normalizeDeviceLabel,
+  readJsonBody,
+  requireAdmin,
+  requireAuth,
+  SESSION_TTL_MS,
+  sha256Hex,
+} from './http';
+import { createAdminPackRoutes, createPackRoutes } from './packs';
+import { createSyncRoutes } from './sync';
+import type { AppEnv, CloudAppOptions } from './types';
+
+// T-M4-B2：保持既有 `import type { CloudEnv } from '../src/index.ts'` 兼容。
+export type { CloudAppOptions, CloudEnv } from './types';
 
 // ---------------------------------------------------------------------------
 // 常量
@@ -23,8 +43,6 @@ import type { MiddlewareHandler } from 'hono';
 const CODE_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 /** 8 位码长度。 */
 const CODE_LENGTH = 8;
-/** 90 天会话有效期（毫秒）。 */
-const SESSION_TTL_MS = 90 * 86_400_000;
 /** 转移码有效期：10 分钟。 */
 const TRANSFER_CODE_TTL_MS = 600_000;
 /** 邀请码有效期：24 小时。 */
@@ -39,110 +57,10 @@ const MEMBER_ID_MAX_LENGTH = 64;
 const DISPLAY_NAME_MAX_LENGTH = 40;
 const CLUB_NAME_MAX_LENGTH = 40;
 const NOTE_MAX_LENGTH = 120;
-const DEVICE_LABEL_MAX_LENGTH = 60;
-/** 文案：会话失效。 */
-const SESSION_ENDED_COPY = ERROR_COPY_MAP['auth.session_ended'];
 
 // ---------------------------------------------------------------------------
-// 类型
+// 8 位 Crockford Base32 码
 // ---------------------------------------------------------------------------
-
-/** Worker 绑定环境。 */
-export interface CloudEnv {
-  DB: D1Database;
-  /** 书包对象存储（后续任务使用，本任务不触碰）。 */
-  BOOK_PACKS?: R2Bucket;
-  /** 建院密钥；未配置 / 为空时 bootstrap 一律 403。 */
-  BOOTSTRAP_ADMIN_SECRET?: string;
-}
-
-/** createCloudApp 可注入的运行时依赖。 */
-export interface CloudAppOptions {
-  /** 返回当前毫秒时间戳，默认 Date.now（测试注入固定时钟）。 */
-  now?: () => number;
-}
-
-/** invite_codes 行（不含明文码与哈希）。 */
-interface InviteCodeMetaRow {
-  id: string;
-  note: string | null;
-  created_by_member_id: string;
-  expires_at_ms: number;
-  created_at_ms: number;
-}
-
-/** Hono 环境：Bindings 为 CloudEnv，Variables 存放时钟与鉴权中间件注入的会话信息。 */
-type AppEnv = {
-  Bindings: CloudEnv;
-  Variables: {
-    now: () => number;
-    authMemberId: string;
-    authSessionId: string;
-    authRole: 'admin' | 'member';
-  };
-};
-
-/** 统一错误响应体。 */
-interface ErrorBody {
-  ok: false;
-  errorCode: string;
-  message: string;
-  lockedUntilMs?: number;
-}
-
-// ---------------------------------------------------------------------------
-// 统一错误响应
-// ---------------------------------------------------------------------------
-
-/**
- * 统一错误 JSON：`{ ok: false, errorCode, message, lockedUntilMs? }`。
- * `errorCode` 必须是文案总表中的码（bootstrap 场景的 `auth.bootstrap_forbidden` 除外），
- * message 取自 `@glint/core/copy` 的中文文案。
- */
-function errorResponse(status: number, errorCode: string, lockedUntilMs?: number): Response {
-  const knownCopy = errorCode in ERROR_COPY_MAP ? getErrorCopy(errorCode as keyof typeof ERROR_COPY_MAP) : null;
-  const body: ErrorBody = {
-    ok: false,
-    errorCode,
-    // bootstrap_forbidden 不在文案总表，回退到会话失效文案。
-    message: knownCopy !== null ? knownCopy.message : SESSION_ENDED_COPY.message,
-  };
-  if (lockedUntilMs !== undefined) body.lockedUntilMs = lockedUntilMs;
-  return Response.json(body, { status });
-}
-
-// ---------------------------------------------------------------------------
-// 哈希与 8 位 Crockford Base32 码
-// ---------------------------------------------------------------------------
-
-/** 字节转小写 hex。 */
-function bytesToHex(bytes: Uint8Array): string {
-  let hex = '';
-  for (const byte of bytes) {
-    hex += byte.toString(16).padStart(2, '0');
-  }
-  return hex;
-}
-
-/** hex 转 Uint8Array（要求合法偶数长度 hex）。 */
-function hexToBytes(hex: string): Uint8Array {
-  const out = new Uint8Array(hex.length / 2);
-  for (let i = 0; i < out.length; i++) {
-    out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16)!;
-  }
-  return out;
-}
-
-/** SHA-256 hex（64 位小写），Node 与 Workers 均可用全局 crypto.subtle。 */
-async function sha256Hex(input: string): Promise<string> {
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input));
-  return bytesToHex(new Uint8Array(digest));
-}
-
-/** 64 位 hex 随机 Token（32 字节 = 256 bit 熵）。 */
-function generateTokenHex(): string {
-  return bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
-}
 
 /**
  * 8 位 Crockford Base32 码：每字节 `& 31` 直接映射到字母表。
@@ -180,87 +98,6 @@ function normalizeCode(input: string): string | null {
     if (!CODE_ALPHABET.includes(char)) return null;
   }
   return cleaned;
-}
-
-// ---------------------------------------------------------------------------
-// 输入校验
-// ---------------------------------------------------------------------------
-
-/** 非空且长度合理的文本（按 UTF-16 code unit 计）。 */
-function isValidText(value: unknown, maxLength: number): value is string {
-  return typeof value === 'string' && value.trim().length > 0 && value.length <= maxLength;
-}
-
-/** avatarHue 必须是 0-360 的有限数字。 */
-function isValidAvatarHue(value: unknown): value is number {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 360;
-}
-
-/** Bearer Token 提取；只接受可见 ASCII 且长度 32-128。 */
-function extractBearerToken(headerValue: string | undefined): string | null {
-  if (headerValue === undefined) return null;
-  const match = /^Bearer\s+([\x21-\x7e]{32,128})$/.exec(headerValue);
-  return match?.[1] ?? null;
-}
-
-/** 读取并解析 JSON 请求体；失败或非对象返回 null。 */
-async function readJsonBody(req: { json: () => Promise<unknown> }): Promise<Record<string, unknown> | null> {
-  let parsed: unknown;
-  try {
-    parsed = await req.json();
-  } catch {
-    return null;
-  }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null;
-  return parsed as Record<string, unknown>;
-}
-
-// ---------------------------------------------------------------------------
-// 鉴权中间件
-// ---------------------------------------------------------------------------
-
-function requireAuth(): MiddlewareHandler<AppEnv> {
-  return async (c, next) => {
-    const token = extractBearerToken(c.req.header('Authorization'));
-    const now = c.var.now();
-    if (token === null) {
-      return errorResponse(401, 'auth.session_ended');
-    }
-    const tokenHash = await sha256Hex(token);
-    const session = await c.env.DB.prepare(
-      'SELECT s.id AS session_id, s.member_id AS member_id, s.expires_at_ms AS expires_at_ms, '
-        + 'm.status AS member_status, m.role AS member_role '
-        + 'FROM sessions AS s INNER JOIN members AS m ON m.id = s.member_id WHERE s.token_hash = ?',
-    )
-      .bind(tokenHash)
-      .first<{ session_id: string; member_id: string; expires_at_ms: number; member_status: string; member_role: string }>();
-    if (
-      session === null ||
-      session.expires_at_ms <= now ||
-      session.member_status !== 'active' ||
-      (session.member_role !== 'admin' && session.member_role !== 'member')
-    ) {
-      return errorResponse(401, 'auth.session_ended');
-    }
-    // 滑动续期：每次成功鉴权都会把会话续到 90 天后。
-    await c.env.DB.prepare('UPDATE sessions SET expires_at_ms = ?, last_seen_at_ms = ? WHERE id = ?')
-      .bind(now + SESSION_TTL_MS, now, session.session_id)
-      .run();
-    c.set('authMemberId', session.member_id);
-    c.set('authSessionId', session.session_id);
-    c.set('authRole', session.member_role === 'admin' ? 'admin' : 'member');
-    await next();
-  };
-}
-
-function requireAdmin(): MiddlewareHandler<AppEnv> {
-  return async (c, next) => {
-    if (c.get('authRole') !== 'admin') {
-      // 权限边界复用会话失效文案（文案总表中无单独的权限错误码）。
-      return errorResponse(403, 'auth.session_ended');
-    }
-    await next();
-  };
 }
 
 // ---------------------------------------------------------------------------
@@ -314,17 +151,12 @@ async function recordRedeemFailure(db: D1Database, now: number): Promise<Respons
   return null;
 }
 
-/** 设备标签：字符串则截断保存，否则 null。 */
-function normalizeDeviceLabel(value: unknown): string | null {
-  return typeof value === 'string' && value.length > 0 ? value.slice(0, DEVICE_LABEL_MAX_LENGTH) : null;
-}
-
 // ---------------------------------------------------------------------------
 // 应用工厂
 // ---------------------------------------------------------------------------
 
 /**
- * 创建书院鉴权应用。`now` 可注入固定时钟（测试用），默认 Date.now。
+ * 创建书院鉴权 / 同步 / 书院应用。`now` 可注入固定时钟（测试用），默认 Date.now。
  * 默认导出 `createCloudApp()` 的 Hono 实例即 Worker `fetch` 入口。
  */
 export function createCloudApp(options: CloudAppOptions = {}) {
@@ -656,10 +488,12 @@ export function createCloudApp(options: CloudAppOptions = {}) {
       updated_at_ms: number;
       removed_at_ms: number | null;
     }>();
-    const sessionCounts = await c.env.DB.prepare('SELECT member_id, COUNT(*) AS active_sessions FROM sessions GROUP BY member_id').all<{
-      member_id: string;
-      active_sessions: number;
-    }>();
+    // 只统计未过期的会话，避免已过期会话虚增 activeSessions。
+    const sessionCounts = await c.env.DB.prepare(
+      'SELECT member_id, COUNT(*) AS active_sessions FROM sessions WHERE expires_at_ms > ? GROUP BY member_id',
+    )
+      .bind(nowMs)
+      .all<{ member_id: string; active_sessions: number }>();
     const sessionCountByMember = new Map<string, number>();
     for (const row of sessionCounts.results) {
       sessionCountByMember.set(row.member_id, row.active_sessions);
@@ -670,7 +504,7 @@ export function createCloudApp(options: CloudAppOptions = {}) {
         + 'WHERE used_at_ms IS NULL AND revoked_at_ms IS NULL AND expires_at_ms > ? ORDER BY created_at_ms DESC',
     )
       .bind(nowMs)
-      .all<InviteCodeMetaRow>();
+      .all<{ id: string; note: string | null; created_by_member_id: string; expires_at_ms: number; created_at_ms: number }>();
     const meta = await c.env.DB.prepare('SELECT redeem_locked_until_ms FROM club_meta WHERE id = 1').first<{ redeem_locked_until_ms: number }>();
     const recentFailures = await c.env.DB.prepare('SELECT COUNT(*) AS failures FROM rate_limit_failures WHERE failed_at_ms > ?')
       .bind(nowMs - RATE_LIMIT_WINDOW_MS)
@@ -830,10 +664,40 @@ export function createCloudApp(options: CloudAppOptions = {}) {
     return c.json({ ok: true });
   });
 
+  // 管理员书包上传（挂在 admin 子应用上，requireAuth + requireAdmin 已就位）。
+  admin.route('/packs', createAdminPackRoutes());
+
+  // -- T-M4-B2：同步 / 书包 / 书院聚合 ------------------------------------------
+  // 三组路由统一挂在带 requireAuth() 的子应用上：鉴权中间件先于任何 handler
+  // （含 503 存储未配置分支）执行，未带 / 失效 Token 一律 401 auth.session_ended。
+  const syncApp = new Hono<AppEnv>();
+  syncApp.use('*', requireAuth());
+  syncApp.route('/', createSyncRoutes());
+  app.route('/api/v1/sync', syncApp);
+
+  const packsApp = new Hono<AppEnv>();
+  packsApp.use('*', requireAuth());
+  packsApp.route('/', createPackRoutes());
+  app.route('/api/v1/packs', packsApp);
+
+  const clubApp = new Hono<AppEnv>();
+  clubApp.use('*', requireAuth());
+  clubApp.route('/', createClubRoutes());
+  app.route('/api/v1/club', clubApp);
+
   app.route('/api/v1/auth', authed);
   app.route('/api/v1/admin', admin);
 
   return app;
+}
+
+/** hex 转 Uint8Array（要求合法偶数长度 hex）。 */
+function hexToBytes(hex: string): Uint8Array {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16)!;
+  }
+  return out;
 }
 
 /** Worker 默认实例（wrangler 入口约定：default export 需带 fetch）。 */

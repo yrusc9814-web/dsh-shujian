@@ -2,7 +2,7 @@
  * Shared helpers for the cloud auth test suite (T-M4-B1).
  */
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,17 +16,24 @@ export const REPO_ROOT = resolve(CLOUD_DIR, '..', '..');
 /** apps/cloud/src/index.ts (the Worker source) */
 const INDEX_TS = join(CLOUD_DIR, 'src', 'index.ts');
 
-/** Full schema of migrations/0001_club_auth.sql as a string. */
+/**
+ * Full schema of migrations/*.sql (all migration files, applied in filename order)
+ * as a single SQL string.
+ */
 export function readMigrationSql() {
-  return readFileSync(join(CLOUD_DIR, 'migrations', '0001_club_auth.sql'), 'utf8');
+  const migrationsDir = join(CLOUD_DIR, 'migrations');
+  const files = readdirSync(migrationsDir)
+    .filter((name) => name.endsWith('.sql'))
+    .sort();
+  return files.map((name) => readFileSync(join(migrationsDir, name), 'utf8')).join('\n');
 }
 
 /**
  * Create an isolated environment: a fresh temp dir holding a SQLite file
- * seeded with the full 0001 migration, plus a `createCloudApp` bound to it.
+ * seeded with the full migration set, plus a `createCloudApp` bound to it.
  *
  * @param {(ms: number) => number} now injected clock
- * @param {{ bootstrapSecret?: string }} [options]
+ * @param {{ bootstrapSecret?: string, bookPacks?: unknown }} [options]
  */
 export function createTestEnv(now, options = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'glint-cloud-test-'));
@@ -47,7 +54,12 @@ export function createTestEnv(now, options = {}) {
     db,
     /** Promise<Hono app> */
     app: loadApp,
-    env: { DB: db, BOOTSTRAP_ADMIN_SECRET: options.bootstrapSecret ?? '' },
+    env: {
+      DB: db,
+      BOOTSTRAP_ADMIN_SECRET: options.bootstrapSecret ?? '',
+      // 仅在显式传入书包存储时绑定 BOOK_PACKS（未传入时保持 503 场景可测）。
+      ...(options.bookPacks !== undefined ? { BOOK_PACKS: options.bookPacks } : {}),
+    },
     close() {
       db.close();
       rmSync(dir, { recursive: true, force: true });
@@ -188,7 +200,6 @@ export function findSqliteFiles(dir) {
   return out;
 }
 
-import { readdirSync } from 'node:fs';
 function readdir(dir) {
   return readdirSync(dir, { withFileTypes: true });
 }

@@ -3,6 +3,11 @@ main = "src/index.ts"
 compatibility_date = "2025-11-01"
 compatibility_flags = ["nodejs_compat"]
 
+# Worker 产物瘦身：minify 压缩 + 把 `zod` 根入口 alias 到本地瘦身门面，
+# 规避 zod v4 根入口 `export * as locales` 带来的 64 个 locale（约 600KB）。
+minify = true
+alias = { "zod" = "./src/zod-lite.ts" }
+
 [observability]
 enabled = true
 
