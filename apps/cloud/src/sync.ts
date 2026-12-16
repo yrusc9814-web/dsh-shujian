@@ -24,6 +24,7 @@ import {
 import { Hono } from 'hono';
 
 import { errorResponse, readJsonBody } from './http';
+import { settleEndedSprints, sumSprintBonusForWeek } from './sprints';
 import type { AppEnv } from './types';
 
 /** sync.migration_interrupted 的服务端约定文案（覆盖 @glint/core/copy 默认文案）。 */
@@ -74,6 +75,29 @@ export async function computeMemberWeekSummary(
 }
 
 /**
+ * 统一周分入口（VAN-255）：日常分 + 已结算冲榜名次奖。
+ *
+ * 调用前应先确保 `settleEndedSprints` 已执行（幂等），保证
+ * `sync.ts` 冻结与 `club.ts` 实时榜口径 100% 一致。
+ */
+export async function computeUnifiedMemberWeekScore(
+  db: D1Database,
+  memberId: string,
+  weekStart: string,
+  nowMs: number,
+): Promise<{ dailyPoints: number; sprintBonusPoints: number; totalPoints: number; studyDayCount: number }> {
+  await settleEndedSprints(db, nowMs);
+  const summary = await computeMemberWeekSummary(db, memberId, weekStart);
+  const sprintBonusPoints = await sumSprintBonusForWeek(db, memberId, weekStart);
+  return {
+    dailyPoints: summary.dailyPoints,
+    sprintBonusPoints,
+    totalPoints: summary.dailyPoints + sprintBonusPoints,
+    studyDayCount: summary.studyDayCount,
+  };
+}
+
+/**
  * 归档任意早于当前周的过去周：对全部 active 成员计算并 INSERT OR IGNORE 冻结快照。
  * `weekStart >= currentWeekStart` 时是当前周 / 未来周，不做任何事。
  */
@@ -101,6 +125,8 @@ export async function ensureFrozenWeeks(db: D1Database, nowMs: number): Promise<
  * 只查询尚无该周快照的成员：已有快照的成员绝不重算覆盖，归档中断后可续跑补齐。
  */
 async function freezeWeekForAllMembers(db: D1Database, weekStart: string, nowMs: number): Promise<void> {
+  // VAN-255：冻结前统一幂等结算所有已结束赛事的冲榜名次奖。
+  await settleEndedSprints(db, nowMs);
   const members = await db
     .prepare(
       "SELECT m.id FROM members m WHERE m.status = 'active' "
@@ -110,12 +136,14 @@ async function freezeWeekForAllMembers(db: D1Database, weekStart: string, nowMs:
     .all<{ id: string }>();
   for (const member of members.results) {
     const summary = await computeMemberWeekSummary(db, member.id, weekStart);
+    const sprintBonusPoints = await sumSprintBonusForWeek(db, member.id, weekStart);
+    const totalPoints = summary.dailyPoints + sprintBonusPoints;
     await db
       .prepare(
         'INSERT OR IGNORE INTO frozen_weekly_scores (week_start, member_id, daily_points, sprint_bonus_points, total_points, study_day_count, frozen_at_ms) '
-          + 'VALUES (?, ?, ?, 0, ?, ?, ?)',
+          + 'VALUES (?, ?, ?, ?, ?, ?, ?)',
       )
-      .bind(weekStart, member.id, summary.dailyPoints, summary.dailyPoints, summary.studyDayCount, nowMs)
+      .bind(weekStart, member.id, summary.dailyPoints, sprintBonusPoints, totalPoints, summary.studyDayCount, nowMs)
       .run();
   }
 }

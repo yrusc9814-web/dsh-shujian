@@ -1,0 +1,62 @@
+/**
+ * 个人打卡日历纯视图模型（T-M4-B5a / VAN-254）。
+ *
+ * 零 React / RN / DB 依赖：把本机真实 `action_checkins` 日期集合
+ * 按上海自然月折算为 `CalendarWeekMonthMorph` 所需的 `monthLabel / daysInMonth /
+ * today / checkedDays`。
+ */
+import { toShanghaiDate } from '@glint/core';
+
+/** 中文月份标签。 */
+const CHINESE_MONTHS: readonly string[] = [
+  '一月',
+  '二月',
+  '三月',
+  '四月',
+  '五月',
+  '六月',
+  '七月',
+  '八月',
+  '九月',
+  '十月',
+  '十一月',
+  '十二月',
+];
+
+/** 个人日历视图模型。 */
+export interface ClubCalendarModel {
+  readonly monthLabel: string;
+  readonly daysInMonth: number;
+  readonly today: number;
+  readonly checkedDays: readonly number[];
+}
+
+/** 构建个人日历视图模型（上海自然月口径）。 */
+export function buildCalendarModel(
+  dates: readonly string[],
+  nowMs: number,
+): ClubCalendarModel {
+  const todayStr = toShanghaiDate(nowMs);
+  const [yearText = '1970', monthText = '1', dayText = '1'] = todayStr.split('-');
+  const year = Number(yearText);
+  const month = Number(monthText);
+  const day = Number(dayText);
+  const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  const prefix = `${yearText}-${monthText}-`;
+  const checked = new Set<number>();
+  for (const date of dates) {
+    if (!date.startsWith(prefix)) {
+      continue;
+    }
+    const dayNumber = Number(date.slice(8, 10));
+    if (Number.isInteger(dayNumber) && dayNumber >= 1 && dayNumber <= daysInMonth) {
+      checked.add(dayNumber);
+    }
+  }
+  return {
+    monthLabel: CHINESE_MONTHS[month - 1] ?? `${month} 月`,
+    daysInMonth,
+    today: day,
+    checkedDays: [...checked].sort((a, b) => a - b),
+  };
+}

@@ -24,18 +24,7 @@ import {
   useWindowDimensions,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import {
-  Activity,
-  Bell,
-  BookOpen,
-  Clock,
-  Compass,
-  Feather,
-  HandHeart,
-  NotebookPen,
-  Users,
-} from 'lucide-react-native';
-import type { PosterHue } from '@glint/core';
+import { Compass } from 'lucide-react-native';
 import Animated, {
   runOnJS,
   useSharedValue,
@@ -60,7 +49,10 @@ import {
 import { TodayTab } from '../src/today';
 import { FavoriteQuotesOverlay } from '../src/favorites';
 import { SettingsOverlay } from '../src/settings';
-import { ClubAdminOverlay } from '../src/club';
+import { ClubAdminOverlay, ClubTabView, SprintQuizOverlay } from '../src/club';
+import { expoSecureSecretStore } from '../src/ai';
+import { getMobileDatabase } from '../src/db/init';
+import { syncClubNow } from '../src/sync';
 import type { CloudPackViewItem, CloudPacksStatus } from '../src/library/types';
 import { useBackPriority } from '../src/navigation/back-priority';
 import {
@@ -74,34 +66,23 @@ import type { LibraryBookSummary } from '../src/db/library-store';
 import {
   BaizeTabBar,
   BookDetailContent,
-  DateTile,
   DynamicPillToast,
-  FeltTitleBlock,
-  FigureTrio,
   FullBaizeScreen,
   GridToListLayoutMorph,
-  GlyphTile,
   Hairline,
   ImportProgressCard,
   Chip,
   InsetCover,
   KeyCapsule,
   MultiDetentSpringSheet,
-  Portrait,
   ReducedMotionOverrideProvider,
   RoundKey,
   SectionHead,
   SheetBar,
   SheetLedScreen,
-  SplitScreen,
   StateRow,
   TextLink,
-  CalendarWeekMonthMorph,
   Vinyl3dPerspectiveShelf,
-  AnimatedLeaderboardScoreText,
-  HeartParticleSprayBurst,
-  MotionBlurRollingCounter,
-  ObsidianMilestoneBadge3D,
   preloadSkiaSerifTypeface,
   showPillToast,
 } from '../src/components';
@@ -125,32 +106,6 @@ import type { ReaderPaperKey } from '../src/theme';
 /** 模拟经典三键导航时的底部安全区高度（dp）。 */
 const THREE_KEY_NAV_INSET = 48;
 
-/** 亲友夹具：名字首字即头像上的衬线字。 */
-const FRIENDS: readonly { readonly name: string; readonly meta: string; readonly hue: PosterHue }[] = [
-  { name: '王岚', meta: '本周 3 条', hue: 'orange' },
-  { name: '李满', meta: '本周 5 条', hue: 'cobalt' },
-  { name: '陈禾', meta: '本周 2 条', hue: 'plum' },
-  { name: '周宁', meta: '本周 1 条', hue: 'leaf' },
-];
-
-/** 本周共读积分榜的一行：首行为「我」，其余为亲友。 */
-interface LeaderboardRow {
-  readonly name: string;
-  readonly meta: string;
-  readonly score: number;
-  readonly hue: PosterHue;
-}
-
-/** 六位亲友的积分榜夹具：分值可现场加分，首位的「我」单独用滚轮总分。 */
-const LEADERBOARD_ROWS: readonly LeaderboardRow[] = [
-  { name: '我', meta: '本周共读 4 次', score: 128, hue: 'yellow' },
-  { name: '李满', meta: '本周共读 5 次', score: 121, hue: 'cobalt' },
-  { name: '王岚', meta: '本周共读 3 次', score: 116, hue: 'orange' },
-  { name: '陈禾', meta: '本周共读 3 次', score: 108, hue: 'plum' },
-  { name: '周宁', meta: '本周共读 2 次', score: 97, hue: 'leaf' },
-  { name: '许知', meta: '本周共读 2 次', score: 91, hue: 'rose' },
-  { name: '沈岸', meta: '本周共读 1 次', score: 84, hue: 'mint' },
-];
 
 /** 探针入口：保留 M0-4 的三个专项页。 */
 interface ProbeEntry {
@@ -182,24 +137,6 @@ const PROBE_ENTRIES: readonly ProbeEntry[] = [
 ];
 
 
-/** 亲友头像行：44dp 圆形海报色头像 + 衬线名字 + 无衬线副行。 */
-function FriendRow(): React.JSX.Element {
-  return (
-    <View style={styles.friendRow}>
-      {FRIENDS.map((friend) => (
-        <View key={friend.name} style={styles.friendCell}>
-          <Portrait name={friend.name} hue={friend.hue} />
-          <SerifText variant="shelfTitle" numberOfLines={1} style={styles.friendName}>
-            {friend.name}
-          </SerifText>
-          <SansText variant="caption" numberOfLines={1} style={styles.friendMeta}>
-            {friend.meta}
-          </SansText>
-        </View>
-      ))}
-    </View>
-  );
-}
 
 /** 书房页：真实藏书 3D 透视书架 + 海报架/详单形变 + 非阻塞导入进度卡 + 书院云端书包。 */
 function LibraryTab({
@@ -432,102 +369,6 @@ function LibraryTab({
   );
 }
 
-/** 本周共读积分榜的一行：头像 + 衬线名字 + 副行 + 零 Skia 行内分数 + 点赞。 */
-function LeaderboardRowItem({
-  row,
-  liked,
-  onLike,
-}: {
-  readonly row: LeaderboardRow;
-  readonly liked: boolean;
-  readonly onLike: (nextActive: boolean) => void;
-}): React.JSX.Element {
-  return (
-    <View style={styles.leaderboardRow}>
-      <Portrait name={row.name} hue={row.hue} size={34} />
-      <View style={styles.leaderboardBody}>
-        <SerifText variant="name" numberOfLines={1} style={styles.leaderboardName}>
-          {row.name}
-        </SerifText>
-        <SansText variant="caption" numberOfLines={1} style={styles.leaderboardMeta}>
-          {row.meta}
-        </SansText>
-      </View>
-      {/* 铁律：列表行分数是纯 RN 文本，这一行没有任何 Skia 画布 */}
-      <AnimatedLeaderboardScoreText value={row.score} />
-      <HeartParticleSprayBurst
-        active={liked}
-        label={liked ? `收回给${row.name}的点赞` : `给${row.name}点一颗心`}
-        onToggle={onLike}
-      />
-    </View>
-  );
-}
-
-/**
- * 积分榜面板：顶部一行大号滚轮总分（唯一 Canvas）+ 加分小键，
- * 下方六行亲友榜每行用零 Skia 的行内数字；不再包 FreeCard，直接贴在纸面上。
- */
-function LeaderboardPanel({
-  rows,
-  likedNames,
-  onAddScore,
-  onLike,
-  active,
-}: {
-  readonly rows: readonly LeaderboardRow[];
-  readonly likedNames: readonly string[];
-  readonly onAddScore: () => void;
-  readonly onLike: (name: string, nextActive: boolean) => void;
-  readonly active: boolean;
-}): React.JSX.Element {
-  const me = rows[0];
-  return (
-    <View>
-      <View style={styles.summaryRow}>
-        <View style={styles.summaryLeft}>
-          <SansText variant="caption" style={styles.summaryCaption}>我的本周总分</SansText>
-          <MotionBlurRollingCounter
-            value={me?.score ?? 0}
-            unitLabel="分"
-            fontSize={28}
-            active={active}
-          />
-        </View>
-        <KeyCapsule
-          size="small"
-          label="+5 分"
-          onPress={onAddScore}
-          accessibilityLabel="记一次共读加五分"
-        />
-      </View>
-      <Hairline style={styles.summaryDivider} />
-      <View style={styles.leaderboardList}>
-        {rows.slice(1).map((row, index) => (
-          <View key={row.name}>
-            {index === 0 ? null : <Hairline />}
-            <LeaderboardRowItem
-              row={row}
-              liked={likedNames.includes(row.name)}
-              onLike={(nextActive) => {
-                onLike(row.name, nextActive);
-              }}
-            />
-          </View>
-        ))}
-      </View>
-    </View>
-  );
-}
-
-/** 里程碑面板：一枚深森绿烫金折面徽章（唯一 Canvas），无外卡无附注。 */
-function MilestonePanel({ active }: { readonly active: boolean }): React.JSX.Element {
-  return (
-    <View style={styles.milestonePanel}>
-      <ObsidianMilestoneBadge3D size={116} surface="paper" active={active} />
-    </View>
-  );
-}
 
 /** 探针入口行：整行可点，右侧只放 eyebrow 文案，不放箭头。 */
 function ProbeLinks(): React.JSX.Element {
@@ -558,244 +399,6 @@ function ProbeLinks(): React.JSX.Element {
   );
 }
 
-/** 书院常态：SplitScreen + 亲友 + 共读打卡日历 + 调试与探针折叠收纳。 */
-function ClubTab({
-  active,
-  clubUnread,
-  onToggleUnread,
-  threeKeyNav,
-  onToggleThreeKey,
-  onOpenWelcome,
-  forceReducedMotion,
-  onToggleReducedMotion,
-  onPoke,
-  bottomInset,
-  bootValue,
-  sqliteValue,
-}: {
-  readonly active: boolean;
-  readonly clubUnread: boolean;
-  readonly onToggleUnread: () => void;
-  readonly threeKeyNav: boolean;
-  readonly onToggleThreeKey: () => void;
-  readonly onOpenWelcome: () => void;
-  readonly forceReducedMotion: boolean;
-  readonly onToggleReducedMotion: () => void;
-  readonly onPoke: () => void;
-  readonly bottomInset: number;
-  readonly bootValue: string;
-  readonly sqliteValue: string;
-}): React.JSX.Element {
-  /** 点按日期打卡：联动灵动胶囊，已打卡取消也不扣分。 */
-  const handleToggleDay = useCallback((day: number, checked: boolean) => {
-    showPillToast({
-      message: checked ? `已记下十二月${day}日的共读打卡` : `已取消十二月${day}日的打卡`,
-      kind: 'checkin',
-      points: checked ? '+5' : undefined,
-    });
-  }, []);
-
-  // 积分榜：首位是「我」，其余是亲友夹具，分值可现场加分。
-  const [myScore, setMyScore] = useState(128);
-  // 展台调试与探针默认折叠：书院首屏只留共读内容，调试行按需展开。
-  const [devToolsOpen, setDevToolsOpen] = useState(false);
-  const [friendScores] = useState<readonly number[]>(() =>
-    LEADERBOARD_ROWS.slice(1).map((row) => row.score),
-  );
-  const [likedNames, setLikedNames] = useState<readonly string[]>([]);
-
-  // 六行亲友榜：首行「我」用滚动总分，其余行用零 Skia 的行内数字。
-  const leaderboard = useMemo<readonly LeaderboardRow[]>(
-    () =>
-      LEADERBOARD_ROWS.map((row, index) =>
-        index === 0 ? { ...row, score: myScore } : { ...row, score: friendScores[index - 1] ?? row.score },
-      ),
-    [friendScores, myScore],
-  );
-
-  /** 现场加一次共读分：顶部总分滚轮滚动并带纵向动态模糊。 */
-  const handleAddScore = useCallback(() => {
-    setMyScore((previous) => previous + 5);
-    showPillToast({ message: '已记下一次共读，本周总分加五分', kind: 'score', points: '+5' });
-  }, []);
-
-  /** 亲友互相点赞：迸发 600ms 橙黄粒子并给出胶囊回执。 */
-  const handleLike = useCallback((name: string, nextActive: boolean) => {
-    setLikedNames((previous) =>
-      nextActive ? [...previous, name] : previous.filter((item) => item !== name),
-    );
-    showPillToast({
-      message: nextActive ? `已给${name}的这一周点了一颗心` : `已收回给${name}的点赞`,
-      kind: 'score',
-    });
-  }, []);
-
-  return (
-    <SplitScreen
-      bottomGap={0}
-      contentPadding="feed"
-      statusBarStyle={null}
-      title={
-        <FeltTitleBlock
-          title="书院"
-          subtitle="亲友共读 · 每周一次线上夜谈"
-          trailing={<Chip label="六人" surface="felt" selected />}
-        />
-      }
-      figures={
-        <FigureTrio
-          items={[
-            { value: '6', unit: '人', label: '共读亲友' },
-            { value: '12', unit: '条', label: '本周发言' },
-            { value: '3', unit: '本', label: '本月共读' },
-          ]}
-        />
-      }
-    >
-      <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollBody}>
-        <SectionHead
-          title="共读打卡日历"
-          subtitle="点按任意日期即可打卡。"
-        />
-        <View style={styles.sectionGap}>
-          <CalendarWeekMonthMorph onToggleDay={handleToggleDay} />
-        </View>
-        <Hairline style={styles.sectionDivider} />
-        <SectionHead
-          title="本周共读积分榜"
-          count="六位亲友"
-          subtitle="加分后总分即时滚动。"
-        />
-        <View style={styles.sectionGap}>
-          <LeaderboardPanel
-            rows={leaderboard}
-            likedNames={likedNames}
-            onAddScore={handleAddScore}
-            onLike={handleLike}
-            active={active}
-          />
-        </View>
-        <Hairline style={styles.sectionDivider} />
-        <SectionHead
-          title="共读里程碑徽章"
-          count="十二日"
-          subtitle="十二日连读，一次未断。"
-        />
-        <View style={styles.sectionGap}>
-          <MilestonePanel active={active} />
-        </View>
-        <Hairline style={styles.sectionDivider} />
-        <SectionHead title="亲友" count="四人在线" />
-        <View style={styles.sectionGap}>
-          <FriendRow />
-        </View>
-        <Hairline style={styles.sectionDivider} />
-        <SectionHead title="近况" count="三条" />
-        <View style={styles.rowGroup}>
-          <StateRow
-            title="今晚八点共读《边城》"
-            meta="六人 · 线上"
-            leading={<DateTile weekday="周五" day="11" />}
-            trailing={<SansText variant="meta" style={styles.trailingMeta}>今晚</SansText>}
-          />
-          <StateRow
-            title="李满分享了读书笔记"
-            meta="十分钟前 · 书院"
-            leading={<GlyphTile icon={NotebookPen} />}
-            trailing={<Portrait name="李满" hue="cobalt" size={26} />}
-          />
-          <StateRow
-            title="本月共读选书已定"
-            meta="《人间草木》· 下周开读"
-            leading={<GlyphTile icon={BookOpen} />}
-            trailing={<SansText variant="meta" style={styles.trailingMeta}>已定</SansText>}
-          />
-        </View>
-        <Hairline style={styles.sectionDivider} />
-        <SectionHead
-          title="展台调试与探针"
-          action={
-            <Chip
-              label={devToolsOpen ? '收起' : '展开'}
-              selected={devToolsOpen}
-              onPress={() => {
-                setDevToolsOpen((previous) => !previous);
-              }}
-            />
-          }
-        />
-        {devToolsOpen ? (
-          <>
-            <SectionHead title="展台开关" subtitle="验证底栏未读点、安全区与全台呢姿态。" />
-            <View style={styles.rowGroup}>
-              <StateRow
-                title="书院未读圆点"
-                meta="关闭后底栏不再显示 indigo 圆点。"
-                leading={<GlyphTile icon={Bell} />}
-                onPress={onToggleUnread}
-                trailing={
-                  <Chip label={clubUnread ? '已开' : '已关'} selected={clubUnread} />
-                }
-              />
-              <StateRow
-                title="模拟经典三键导航"
-                meta={`底部安全区 ${bottomInset}dp · 一键切换 48dp。`}
-                leading={<GlyphTile icon={Compass} />}
-                onPress={onToggleThreeKey}
-                trailing={<Chip label={threeKeyNav ? '三键 48dp' : '手势条'} selected={threeKeyNav} />}
-              />
-              <StateRow
-                title="全台呢欢迎态预览"
-                meta="切到 FullBaizeScreen：台呢铺满、无白纸。"
-                leading={<GlyphTile icon={Feather} />}
-                onPress={onOpenWelcome}
-                trailing={<Chip label="预览" />}
-              />
-              <StateRow
-                title="减弱动态效果（150ms 降级）"
-                meta="打开展台覆盖：十一处动效统一走 150ms 平稳降级。"
-                leading={<GlyphTile icon={Activity} />}
-                onPress={onToggleReducedMotion}
-                trailing={
-                  <Chip
-                    label={forceReducedMotion ? '已开' : '已关'}
-                    selected={forceReducedMotion}
-                  />
-                }
-              />
-              <StateRow
-                title="模拟亲友拍一拍提示"
-                meta="点一下就在顶部弹出深墨灵动胶囊。"
-                leading={<GlyphTile icon={HandHeart} />}
-                onPress={onPoke}
-                trailing={<Chip label="触发" />}
-              />
-            </View>
-            <Hairline style={styles.sectionDivider} />
-            <SectionHead title="M0-4 自检" subtitle="冷启动与 SQLite 读数沿用探针结果。" />
-            <View style={styles.rowGroup}>
-              <StateRow
-                title="冷启动耗时"
-                meta="模块顶层到首帧 onLayout"
-                leading={<GlyphTile icon={Clock} />}
-                trailing={<SansText variant="meta" style={styles.trailingMeta}>{bootValue}</SansText>}
-              />
-              <StateRow
-                title="SQLite WAL"
-                meta="PRAGMA journal_mode · 中文读回"
-                leading={<GlyphTile icon={Users} />}
-                trailing={<SansText variant="meta" style={styles.trailingMeta}>{sqliteValue}</SansText>}
-              />
-            </View>
-            <Hairline style={styles.sectionDivider} />
-            <SectionHead title="探针入口" subtitle="专项页保持原样，仅作为跳转入口。" />
-            <ProbeLinks />
-          </>
-        ) : null}
-      </ScrollView>
-    </SplitScreen>
-  );
-}
 
 /** 书院欢迎态：全台呢铺满，唯一实心键反转为白底墨字。 */
 function ClubWelcome({
@@ -958,6 +561,10 @@ export default function ShowcaseScreen(): React.JSX.Element {
   const [settingsOpen, setSettingsOpen] = useState(false);
   /** 书院管理页覆盖层（设置页内的子页面，层级高于设置页、低于新建抽屉）。 */
   const [clubAdminOpen, setClubAdminOpen] = useState(false);
+  /** 周末限时冲榜赛全屏答题层：保存当前 sprintId（null = 关闭）。 */
+  const [sprintQuizId, setSprintQuizId] = useState<string | null>(null);
+  /** 书院页数据刷新令牌（加入 / 登出 / 管理动作后递增）。 */
+  const [clubRefreshToken, setClubRefreshToken] = useState(0);
   /** 设置页重读书院状态的令牌：院长转让成功后递增，驱动设置页重取角色与同步状态。 */
   const [clubAdminVersion, setClubAdminVersion] = useState(0);
   /**
@@ -984,9 +591,22 @@ export default function ShowcaseScreen(): React.JSX.Element {
    */
   const handleClubStateChanged = useCallback(() => {
     setTodayRefreshToken((previous) => previous + 1);
+    setClubRefreshToken((previous) => previous + 1);
     void practiceRef.current?.refreshCatalog();
     void library.refresh();
   }, [library]);
+  /** 打开周末冲榜赛答题层。 */
+  const handleOpenSprintQuiz = useCallback((sprintId: string) => {
+    setSprintQuizId(sprintId);
+  }, []);
+  /** 收起周末冲榜赛答题层。 */
+  const handleCloseSprintQuiz = useCallback(() => {
+    setSprintQuizId(null);
+  }, []);
+  /** 冲榜赛完成 / 刷新后：书院页刷新令牌递增。 */
+  const handleSprintOverviewChanged = useCallback(() => {
+    setClubRefreshToken((previous) => previous + 1);
+  }, []);
   /** 书院管理页任意管理动作（上传书包 / 成员变化）后：立即刷新云书包与全书院状态。 */
   const handleClubDataChanged = useCallback(() => {
     void library.refreshCloudPacks();
@@ -1106,6 +726,15 @@ export default function ShowcaseScreen(): React.JSX.Element {
       });
     });
   }, [library]);
+
+  /** 共享划线保存后：非阻塞触发一次后台同步（绝不阻塞阅读器交互）。 */
+  const handleReaderSharedToClubChanged = useCallback(() => {
+    const driver = getMobileDatabase();
+    if (driver === null) {
+      return;
+    }
+    void syncClubNow(driver, expoSecureSecretStore).catch(() => undefined);
+  }, []);
 
   /** 训练页作答 / 卡进度落库后：刷新书架与详情统计，并让今日页重算积分与轻行动。 */
   const handlePracticeDataChanged = useCallback(() => {
@@ -1375,8 +1004,8 @@ export default function ShowcaseScreen(): React.JSX.Element {
    * 就读库，读到旧的打卡数与旧得分，界面表现成「刚打完卡数字没变」。
    */
   const handleCheckinNote = useCallback(
-    async (note: string) => {
-      await library.saveCheckin(note);
+    async (note: string, sharedToClub?: boolean) => {
+      await library.saveCheckin(note, sharedToClub === true);
       setTodayRefreshToken((previous) => previous + 1);
     },
     [library],
@@ -1459,10 +1088,15 @@ export default function ShowcaseScreen(): React.JSX.Element {
       readerOpen: reader.session !== null,
       bookDetailOpen: detailBook !== null,
       activeTab,
+      sprintQuizOpen: sprintQuizId !== null,
       closeReaderPanel: () => readerRef.current?.closePanel() ?? false,
     },
     {
       closeOverlayOrPanel: () => {
+        if (sprintQuizId !== null) {
+          setSprintQuizId(null);
+          return true;
+        }
         if (createSheetOpen) {
           sheetRef.current?.close();
           return true;
@@ -1479,6 +1113,9 @@ export default function ShowcaseScreen(): React.JSX.Element {
       },
       closeClubAdmin: () => {
         setClubAdminOpen(false);
+      },
+      closeSprintQuiz: () => {
+        setSprintQuizId(null);
       },
       closeSettings: () => {
         // 收起设置页时一并收起书院管理页，避免孤立的 45 层悬浮。
@@ -1505,7 +1142,8 @@ export default function ShowcaseScreen(): React.JSX.Element {
     },
   );
 
-  const clubActive = activeTab === 'club' && !clubWelcome && detailBook === null;
+  const clubActive =
+    activeTab === 'club' && !clubWelcome && detailBook === null && sprintQuizId === null;
 
   /** 阅读器「继续 / 章首」进站：今日页与主线卡共用同一入口。 */
   const handleOpenReaderFromToday = useCallback(
@@ -1636,10 +1274,11 @@ export default function ShowcaseScreen(): React.JSX.Element {
           ) : null}
           {visitedTabs.has('club') ? (
             <TabPane active={activeTab === 'club'}>
-              {/* ClubTab 在欢迎态也保持常驻挂载，欢迎页以 absoluteFill 覆盖层出现，保状态。 */}
-              <ClubTab
+              {/* ClubTabView 在欢迎态也保持常驻挂载，欢迎页以 absoluteFill 覆盖层出现，保状态。 */}
+              <ClubTabView
                 active={clubActive}
                 clubUnread={clubUnread}
+                onClubUnreadChange={setClubUnread}
                 onToggleUnread={handleToggleUnread}
                 threeKeyNav={threeKeyNav}
                 onToggleThreeKey={handleToggleThreeKey}
@@ -1650,6 +1289,14 @@ export default function ShowcaseScreen(): React.JSX.Element {
                 bottomInset={bottomInset}
                 bootValue={bootValue}
                 sqliteValue={sqliteValue}
+                onOpenSettings={handleOpenSettings}
+                onOpenClubAdmin={handleOpenClubAdmin}
+                onOpenFavorites={handleOpenFavorites}
+                onOpenSprintQuiz={handleOpenSprintQuiz}
+                refreshToken={clubRefreshToken}
+                probeLinks={<ProbeLinks />}
+                onClubDataChanged={handleClubStateChanged}
+                onClubOverviewChanged={handleSprintOverviewChanged}
               />
               {clubWelcome ? (
                 <View style={StyleSheet.absoluteFill}>
@@ -1720,12 +1367,13 @@ export default function ShowcaseScreen(): React.JSX.Element {
               session={reader.session}
               request={reader.request}
               mode={readerMode}
-              // 设置页 / 书院管理页 / 新建抽屉盖住阅读器时暂停前台计时（进入暂停瞬间会 flush 已攒秒数）。
-              paused={settingsOpen || createSheetOpen || clubAdminOpen}
+              // 设置页 / 书院管理页 / 新建抽屉 / 冲榜赛答题层盖住阅读器时暂停前台计时（进入暂停瞬间会 flush 已攒秒数）。
+              paused={settingsOpen || createSheetOpen || clubAdminOpen || sprintQuizId !== null}
               onClose={reader.close}
               onPaperThemeChange={handleReaderPaperThemeChange}
               onPanelChange={setReaderPanelOpen}
               onHighlightsChanged={handleHighlightsChanged}
+              onSharedToClubChanged={handleReaderSharedToClubChanged}
               onNavigateToSettings={handleNavigateToAiSettings}
             />
           </View>
@@ -1754,10 +1402,21 @@ export default function ShowcaseScreen(): React.JSX.Element {
             />
           </View>
         ) : null}
+        {/* 周末限时冲榜赛全屏答题层（46 层：高于书院管理页、低于新建抽屉）。 */}
+        {sprintQuizId !== null ? (
+          <View collapsable={false} style={[StyleSheet.absoluteFill, styles.sprintLayer]}>
+            <SprintQuizOverlay
+              sprintId={sprintQuizId}
+              onClose={handleCloseSprintQuiz}
+              onSubmitted={handleSprintOverviewChanged}
+            />
+          </View>
+        ) : null}
         {/* 抽屉挂在底栏之后：打开时遮罩盖住整页含底栏，关闭时 box-none 不挡触摸。 */}
         <MultiDetentSpringSheet
           ref={sheetRef}
           style={styles.createSheetLayer}
+          hasClubSession={library.hasClubSession}
           onCheckinNote={handleCheckinNote}
           onImportItemPress={handleImportItemPress}
           onPasteArticle={handlePasteArticle}
@@ -1806,6 +1465,10 @@ const styles = StyleSheet.create({
   },
   clubAdminLayer: {
     zIndex: 45,
+    backgroundColor: colors.baize,
+  },
+  sprintLayer: {
+    zIndex: 46,
     backgroundColor: colors.baize,
   },
   createSheetLayer: {

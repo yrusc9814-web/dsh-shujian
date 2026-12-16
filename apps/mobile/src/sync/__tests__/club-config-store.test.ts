@@ -100,11 +100,20 @@ describe('两段式书院凭证存储', () => {
       });
       expect((await readClubBootstrapState(driver))?.sealed).toBe(true);
 
-      // 切换成员：重置 clubBootstrapState。
+      // 切换成员：F-01 默认拦截，需显式确认；确认后重置 clubBootstrapState。
+      await expect(
+        bindClubSession(driver, secrets, {
+          serverUrl: 'https://club.example.com',
+          token: TEST_TOKEN,
+          member: { ...PROFILE, memberId: 'member-2', displayName: '成员乙' },
+          nowMs: 3000,
+        }),
+      ).rejects.toThrowError('本机已绑定旧书友身份');
       await bindClubSession(driver, secrets, {
         serverUrl: 'https://club.example.com',
         token: TEST_TOKEN,
         member: { ...PROFILE, memberId: 'member-2', displayName: '成员乙' },
+        allowAccountSwitch: true,
         nowMs: 3000,
       });
       expect(await readClubBootstrapState(driver)).toBeNull();

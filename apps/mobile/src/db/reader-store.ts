@@ -62,6 +62,10 @@ export interface ReaderSession {
   readonly bookId: string;
   readonly title: string;
   readonly author: string;
+  /** 书关联的书包 id（纯本地导入为 null）；用于亲友划线版本隔离。 */
+  readonly packId: string | null;
+  /** 书关联的书包版本（纯本地导入为 null）；用于亲友划线版本隔离。 */
+  readonly packVersion: number | null;
   readonly chapters: readonly ReaderChapterContent[];
   readonly progress: ReaderProgressState;
   readonly preferences: ReaderPreferences;
@@ -135,6 +139,8 @@ interface BookMetaRow {
   readonly id: string;
   readonly title: string;
   readonly author: string;
+  readonly pack_id: string | null;
+  readonly pack_version: number | null;
 }
 
 interface ChapterContentRow {
@@ -335,7 +341,7 @@ export async function loadReaderSession(
   bookId: string,
 ): Promise<ReaderSession | null> {
   const book = await driver.getFirst<BookMetaRow>(
-    'SELECT id, title, author FROM books WHERE id = ? AND archived = 0',
+    'SELECT id, title, author, pack_id, pack_version FROM books WHERE id = ? AND archived = 0',
     [bookId],
   );
   if (book === null) {
@@ -367,6 +373,8 @@ export async function loadReaderSession(
     bookId: book.id,
     title: book.title,
     author: book.author,
+    packId: book.pack_id,
+    packVersion: book.pack_version,
     chapters,
     progress: toProgressState(progressRow),
     preferences,

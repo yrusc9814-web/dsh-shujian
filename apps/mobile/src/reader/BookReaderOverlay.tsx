@@ -70,6 +70,11 @@ import {
   readPublicAiSettings,
   type AiCompanionOutcome,
 } from '../ai';
+import { bucketPeerChapterHighlights, describePeerHighlightNote } from '../club/peer-highlights';
+import { readClubMemberProfile } from '../sync/club-config-store';
+import { readClubPeerHighlightsCache } from '../sync/club-cache';
+import { fetchBookPeerHighlights } from '../sync/club-session-service';
+import type { ClubPeerHighlight } from '../sync/club-api-client';
 import { AiCompanionSheet } from './AiCompanionSheet';
 import {
   REDUCED_MOTION_DURATION_MS,
@@ -111,6 +116,7 @@ import {
   ChapterNotesPanel,
   ParagraphActionsPanel,
   type ReaderParagraphTarget,
+  type ReaderPeerNoteItem,
 } from './reader-panels';
 import { reconcileParagraphTargetAfterReload } from './reader-note-draft';
 import { shouldFlushReadingSeconds, listPendingSecondsBuckets, shouldRolloverReadingDate } from './reader-timer';
@@ -163,6 +169,8 @@ export interface BookReaderOverlayProps {
   readonly onPanelChange?: (open: boolean) => void;
   /** 划线 / 想法变更后回调（宿主刷新单书主页「划线数」）。 */
   readonly onHighlightsChanged?: () => void;
+  /** 共享到书院亲友圈保存后回调（宿主非阻塞触发一次后台同步）。 */
+  readonly onSharedToClubChanged?: () => void;
   /**
    * VAN-243：伴读抽屉「去设置」的宿主承接口。
    *
@@ -314,6 +322,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       onPaperThemeChange,
       onPanelChange,
       onHighlightsChanged,
+      onSharedToClubChanged,
       onNavigateToSettings,
       paused = false,
     },
@@ -372,6 +381,9 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
     const [highlightBusy, setHighlightBusy] = useState(false);
     /** 只看「更新前的历史批注」提示卡是否已手动收起。 */
     const [summaryHintDismissed, setSummaryHintDismissed] = useState(false);
+    /** 亲友共享划线（仅同书院可见；离线读缓存、在线刷新）。 */
+    const [peerHighlights, setPeerHighlights] = useState<readonly ClubPeerHighlight[]>([]);
+    const [selfMemberId, setSelfMemberId] = useState<string | null>(null);
     /** AI 伴读目标（段落面板点「问 AI 伴读」后接管，独立于段落面板状态）。 */
     const [companionTarget, setCompanionTarget] = useState<CompanionTarget | null>(null);
     /** 是否已配置 AI Key（`null` = 正在异步读取）。 */
@@ -528,6 +540,84 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       }
     }, [applyChapterNotesStatus, chapters, session.bookId]);
 
+    /**
+     * 读取亲友共享划线（VAN-254）：只按 packId 拉取，离线读缓存；
+     * 绝不全文搜索，版本隔离分桶交给纯函数 `bucketPeerChapterHighlights`。
+     */
+    const peerReloadTokenRef = useRef(0);
+    const reloadPeerHighlights = useCallback(async (): Promise<void> => {
+      if (modeRef.current === 'evidence_preview') {
+        return;
+      }
+      if (session.packId === null) {
+        if (mountedRef.current) {
+          setPeerHighlights([]);
+        }
+        return;
+      }
+      const driver = getMobileDatabase();
+      if (driver === null) {
+        return;
+      }
+      const token = peerReloadTokenRef.current + 1;
+      peerReloadTokenRef.current = token;
+      try {
+        const result = await fetchBookPeerHighlights(driver, expoSecureSecretStore, session.packId);
+        if (!mountedRef.current || token !== peerReloadTokenRef.current) {
+          return;
+        }
+        if (result.ok) {
+          setPeerHighlights(result.data.highlights);
+          return;
+        }
+        const cached = await readClubPeerHighlightsCache(driver, session.packId);
+        if (mountedRef.current && token === peerReloadTokenRef.current) {
+          setPeerHighlights(
+            cached.map((row) => ({
+              highlightId: row.highlightId,
+              memberId: row.memberId,
+              displayName: row.displayName,
+              avatarHue: row.avatarHue,
+              packId: row.packId,
+              packVersion: row.packVersion,
+              chapterIndex: row.chapterIndex,
+              paragraphIndex: row.paragraphIndex,
+              chapterContentHash: row.chapterContentHash,
+              quote: row.quote,
+              userNote: row.userNote,
+              updatedAtMs: row.updatedAtMs,
+            })),
+          );
+        }
+      } catch {
+        // 亲友划线读取失败静默降级，不影响本地阅读与个人批注。
+      }
+    }, [session.packId]);
+
+    useEffect(() => {
+      let cancelled = false;
+      const driver = getMobileDatabase();
+      if (driver === null) {
+        return undefined;
+      }
+      void readClubMemberProfile(driver)
+        .then((profile) => {
+          if (!cancelled) {
+            setSelfMemberId(profile?.memberId ?? null);
+          }
+        })
+        .catch(() => {
+          // 忽略。
+        });
+      return () => {
+        cancelled = true;
+      };
+    }, []);
+
+    useEffect(() => {
+      void reloadPeerHighlights();
+    }, [chapterSlot, reloadPeerHighlights]);
+
     useEffect(() => {
       setChapterNotes(null);
       applyChapterNotesStatus('loading');
@@ -557,6 +647,46 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       }
       return [...chapterNotes.anchored, ...chapterNotes.summary];
     }, [chapterNotes, notesScope]);
+
+    /** 亲友同章批注版本隔离分桶（同版精确落段 + 异版进汇总，零全文搜索）。 */
+    const peerBuckets = useMemo(() => {
+      const chapterMeta = chapterNotes?.chapter ?? null;
+      if (chapterMeta === null) {
+        return {
+          anchoredByParagraph: new Map<number, readonly ClubPeerHighlight[]>(),
+          summary: [] as readonly ClubPeerHighlight[],
+        };
+      }
+      return bucketPeerChapterHighlights({
+        selfMemberId: selfMemberId ?? '',
+        packId: session.packId,
+        packVersion: session.packVersion,
+        chapterIndex: chapter?.chapterIndex ?? 0,
+        chapterContentHash: chapterMeta.contentHash,
+        paragraphCount: chapterMeta.paragraphCount,
+        items: peerHighlights,
+      });
+    }, [
+      chapter?.chapterIndex,
+      chapterNotes?.chapter,
+      peerHighlights,
+      selfMemberId,
+      session.packId,
+      session.packVersion,
+    ]);
+
+    /** 汇总面板的亲友异版 / 哈希变更批注项。 */
+    const notesPanelPeerRecords = useMemo<readonly ReaderPeerNoteItem[]>(
+      () =>
+        peerBuckets.summary.map((item) => ({
+          highlightId: item.highlightId,
+          displayName: item.displayName,
+          paragraphIndex: item.paragraphIndex,
+          quote: item.quote,
+          userNote: item.userNote,
+        })),
+      [peerBuckets],
+    );
 
     /* ---------------- 面板开合（段落 / 批注面板同属一个状态机） ---------------- */
     const updatePanel = useCallback(
@@ -629,6 +759,10 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
             nowMs: Date.now(),
           });
           await reloadChapterNotes();
+          if (input.sharedToClub) {
+            onSharedToClubChanged?.();
+            void reloadPeerHighlights();
+          }
           onHighlightsChanged?.();
           return true;
         } catch {
@@ -640,7 +774,18 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
           }
         }
       },
-      [chapterNotes, guardChapterNotesNotReady, highlightBusy, isPreview, onHighlightsChanged, paragraphTarget, reloadChapterNotes, session.bookId],
+      [
+        chapterNotes,
+        guardChapterNotesNotReady,
+        highlightBusy,
+        isPreview,
+        onHighlightsChanged,
+        onSharedToClubChanged,
+        paragraphTarget,
+        reloadChapterNotes,
+        reloadPeerHighlights,
+        session.bookId,
+      ],
     );
 
     /** 收藏金句：未划线时立即原子创建 `isFavorite = 1`，已有则只翻收藏位。 */
@@ -1732,6 +1877,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
         // 只读查阅只呈现「原书依据」目标段，绝不把个人划线叠进依据视图。
         // 目标章比对一律用真实章号（`chapters[slot].chapterIndex`），绝不拿数组槽位比对。
         const highlight = isPreview ? null : (anchoredByParagraph.get(item.index) ?? null);
+        const peerNotes = isPreview ? [] : (peerBuckets.anchoredByParagraph.get(item.index) ?? []);
         const isEvidenceTarget =
           isPreview &&
           evidenceChapterIndex !== null &&
@@ -1817,6 +1963,23 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
                 </SansText>
               </Pressable>
             )}
+            {peerNotes.map((peer) => (
+              <View
+                key={`peer-note-${peer.highlightId}`}
+                accessibilityLabel={`书友${peer.displayName}在第 ${item.index + 1} 段的批注`}
+                style={[styles.peerNoteBubble, { borderColor: paperTheme.hairline }]}
+              >
+                <SansText style={[styles.noteEyebrow, { color: paperTheme.ink2 }]}>
+                  {`${peer.displayName} 的亲友批注`}
+                </SansText>
+                <SansText
+                  style={[styles.noteText, { color: paperTheme.ink2 }]}
+                  numberOfLines={3}
+                >
+                  {describePeerHighlightNote(peer)}
+                </SansText>
+              </View>
+            ))}
           </View>
         );
 
@@ -2430,6 +2593,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
                 records={notesPanelRecords}
                 readOnly={isPreview}
                 onDelete={handleDeleteHighlight}
+                peerRecords={notesPanelPeerRecords}
               />
             )}
           </View>
@@ -2716,6 +2880,14 @@ const styles = StyleSheet.create({
     borderRadius: radii.well,
     paddingHorizontal: 12,
     paddingVertical: 9,
+    rowGap: 3,
+  },
+  peerNoteBubble: {
+    marginTop: 6,
+    borderWidth: 1,
+    borderRadius: radii.well,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
     rowGap: 3,
   },
   noteEyebrow: {

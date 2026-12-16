@@ -45,6 +45,28 @@ export interface BindClubSessionInput {
   readonly token: string;
   readonly member: ClubMemberProfile;
   readonly nowMs?: number;
+  /**
+   * F-01 轻量防呆：本机已绑定旧身份时是否允许换绑为新 memberId。
+   *
+   * 缺省 `false`：若 `previousProfile.memberId !== profile.memberId` 且本机已有
+   * 旧成员资料，则拦截并抛出 `ClubAccountSwitchRequiredError`，避免亲友登出后
+   * 误用邀请码建新号而非换机码恢复。显式确认后传 `true` 才允许换绑，
+   * 并在同一事务内归零同步游标与书院缓存（绝不删除本机书籍 / 笔记 / outbox）。
+   */
+  readonly allowAccountSwitch?: boolean;
+}
+
+/** F-01：换绑新成员需要二次确认时抛出的受控错误。 */
+export class ClubAccountSwitchRequiredError extends Error {
+  readonly errorCode = 'auth.member_mismatch' as const;
+  readonly previousMemberId: string;
+  readonly nextMemberId: string;
+  constructor(previousMemberId: string, nextMemberId: string) {
+    super('本机已绑定旧书友身份，找回老号请用换机码；确需换新身份请再次确认。');
+    this.name = 'ClubAccountSwitchRequiredError';
+    this.previousMemberId = previousMemberId;
+    this.nextMemberId = nextMemberId;
+  }
 }
 
 /** 同步连接状态摘要（供设置页 / 诊断消费，不含明文 Token）。 */
@@ -262,6 +284,18 @@ export async function bindClubSession(
     clubName: input.member.clubName,
     expiresAtMs: input.member.expiresAtMs,
   };
+  // F-01 轻量防呆：在写安全存储之前先做身份预检，被拦截时零副作用。
+  const preexistingProfile = await readClubMemberProfile(driver);
+  const preexistingServerUrl = await readClubServerUrl(driver);
+  const accountChanged =
+    preexistingProfile !== null && preexistingProfile.memberId !== profile.memberId;
+  if (accountChanged && input.allowAccountSwitch !== true) {
+    throw new ClubAccountSwitchRequiredError(preexistingProfile.memberId, profile.memberId);
+  }
+  const serverChanged =
+    preexistingServerUrl !== null && preexistingServerUrl !== serverUrl;
+  const shouldResetCursorAndCache =
+    accountChanged || serverChanged || input.allowAccountSwitch === true;
   const key = assertSecureStoreKey(CLUB_SESSION_TOKEN_SECRET);
   let previousToken: string | null = null;
   try {
@@ -273,14 +307,20 @@ export async function bindClubSession(
 
   try {
     await driver.withTransaction(async (tx) => {
-      const previousProfile = parseMemberProfile(await readMetaString(tx, META_MEMBER_PROFILE));
       await writeMetaString(tx, META_SERVER_URL, serverUrl, nowMs);
       await writeMetaString(tx, META_MEMBER_PROFILE, JSON.stringify(profile), nowMs);
-      if (
-        previousProfile !== null &&
-        previousProfile.memberId !== profile.memberId
-      ) {
+      if (shouldResetCursorAndCache) {
+        // 换服 / 显式确认换绑新成员：同一事务内清封印状态、归零同步游标并清书院缓存。
+        // 绝不删除本机书籍、章节、划线、错题或 sync_outbox / sync_acked_events 学习记录。
         await tx.run('DELETE FROM app_meta WHERE key = ?', [META_BOOTSTRAP_STATE]);
+        await tx.run(
+          'INSERT INTO sync_cursor (id, last_server_seq, updated_at_ms) VALUES (1, 0, ?) '
+            + 'ON CONFLICT(id) DO UPDATE SET last_server_seq = 0, updated_at_ms = excluded.updated_at_ms',
+          [nowMs],
+        );
+        await tx.run('DELETE FROM club_overview_cache');
+        await tx.run('DELETE FROM club_peer_highlights_cache');
+        await tx.run('DELETE FROM sync_deferred_book_states');
       }
     });
   } catch (error) {

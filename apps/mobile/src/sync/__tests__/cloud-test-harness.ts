@@ -103,7 +103,7 @@ function readCloudMigrationSql(): string {
   const url = loadBuiltin<NodeUrlModule>('node:url');
   const here = url.fileURLToPath(import.meta.url);
   const migrationsDir = path.resolve(path.dirname(here), '../../../../cloud/migrations');
-  return ['0001_club_auth.sql', '0002_sync_club_packs.sql']
+  return ['0001_club_auth.sql', '0002_sync_club_packs.sql', '0003_sprints.sql']
     .map((file) => fs.readFileSync(path.resolve(migrationsDir, file), 'utf8'))
     .join('\n');
 }

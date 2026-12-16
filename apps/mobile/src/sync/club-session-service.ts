@@ -15,9 +15,11 @@ import type { SqliteDriver } from '../db/driver';
 import {
   bindClubSession,
   clearClubSessionToken,
+  ClubAccountSwitchRequiredError,
   readClubMemberProfile,
   readClubServerUrl,
   readClubSessionToken,
+  readClubSyncStatus,
   updateClubMemberProfileRole,
   type ClubMemberProfile,
 } from './club-config-store';
@@ -27,8 +29,25 @@ import {
   type ClubApiError,
   type ClubApiResult,
   type CloudPackManifestEntry,
+  type ClubFeedItem,
+  type ClubLeaderboardEntry,
+  type ClubOverviewData,
+  type ClubPeerHighlight,
+  type ClubUnreadPoke,
+  type CreateAdminSprintInput,
+  type SprintAnswerInput,
+  type SprintCurrentResponse,
+  type SprintEventSummary,
+  type SprintStartResponse,
+  type SprintSubmitResponse,
   type TransferCodeResponse,
 } from './club-api-client';
+import {
+  readClubOverviewCache,
+  readClubPeerHighlightsCache,
+  saveClubOverviewCache,
+  saveClubPeerHighlightsCache,
+} from './club-cache';
 import { SyncEngine, type SyncNowResult } from './sync-engine';
 
 /** 服务层可注入选项。 */
@@ -48,6 +67,21 @@ export interface ClubAuthSuccess {
 
 /** 鉴权编排结果。 */
 export type ClubAuthOutcome = ClubAuthSuccess | ClubApiError;
+
+/** F-01：把换绑拦截错误收敛为温和 ClubApiError（`auth.member_mismatch`）。 */
+function accountSwitchError(error: unknown): ClubApiError | null {
+  if (error instanceof ClubAccountSwitchRequiredError) {
+    return {
+      ok: false,
+      kind: 'http',
+      status: 409,
+      errorCode: 'auth.member_mismatch',
+      message: '本机已绑定旧书友身份，找回老号请用换机码；确需换新身份请再次确认。',
+      lockedUntilMs: null,
+    };
+  }
+  return null;
+}
 
 /** 本机登出成功。 */
 export interface LogoutSuccess {
@@ -185,7 +219,7 @@ async function resolveClubName(
 async function finalizeAuth(
   driver: SqliteDriver,
   secretStore: SecretKeyValueStore,
-  input: { readonly serverUrl: string },
+  input: { readonly serverUrl: string; readonly allowAccountSwitch?: boolean },
   token: string,
   expiresAtMs: number,
   member: { readonly id: string; readonly displayName: string; readonly role: string; readonly avatarHue: number },
@@ -205,9 +239,14 @@ async function finalizeAuth(
         clubName,
         expiresAtMs,
       },
+      ...(input.allowAccountSwitch !== undefined ? { allowAccountSwitch: input.allowAccountSwitch } : {}),
       ...(options?.now !== undefined ? { nowMs: options.now() } : {}),
     });
-  } catch {
+  } catch (error) {
+    const mismatch = accountSwitchError(error);
+    if (mismatch !== null) {
+      return mismatch;
+    }
     // 绑定失败（极端：安全存储不可用）收敛为温和错误，绝不把 Token 写进错误文本。
     return internalError('书院会话绑定失败，请稍后重试');
   }
@@ -229,9 +268,30 @@ export async function joinClubWithInvite(
     displayName: string;
     avatarHue?: number;
     deviceLabel?: string;
+    /** F-01：本机已有旧身份时，显式确认后才允许换绑为新成员。 */
+    allowAccountSwitch?: boolean;
   },
   options?: ClubServiceOptions,
 ): Promise<ClubAuthOutcome> {
+  // F-01 预检：邀请码永远创建新身份；本机已绑定旧身份且未显式确认时，
+  // 在调用云端之前就拦截，绝不白烧邀请码、零副作用。
+  if (input.allowAccountSwitch !== true) {
+    try {
+      const previous = await readClubMemberProfile(driver);
+      if (previous !== null) {
+        return {
+          ok: false,
+          kind: 'http',
+          status: 409,
+          errorCode: 'auth.member_mismatch',
+          message: '本机已绑定旧书友身份，找回老号请用换机码；确需换新身份请再次确认。',
+          lockedUntilMs: null,
+        };
+      }
+    } catch {
+      // 读取失败不拦截，交给后续 bindClubSession 的权威校验兜底。
+    }
+  }
   let client: ClubApiClient;
   try {
     client = new ClubApiClient({
@@ -256,7 +316,10 @@ export async function joinClubWithInvite(
   return finalizeAuth(
     driver,
     secretStore,
-    { serverUrl: input.serverUrl },
+    {
+      serverUrl: input.serverUrl,
+      ...(input.allowAccountSwitch !== undefined ? { allowAccountSwitch: input.allowAccountSwitch } : {}),
+    },
     redeem.data.token,
     redeem.data.expiresAtMs,
     redeem.data.member,
@@ -278,6 +341,8 @@ export async function recoverClubWithTransferCode(
     code: string;
     revokeOtherSessions?: boolean;
     deviceLabel?: string;
+    /** F-01：本机已有旧身份时，显式确认后才允许换绑为新成员。 */
+    allowAccountSwitch?: boolean;
   },
   options?: ClubServiceOptions,
 ): Promise<ClubAuthOutcome> {
@@ -304,7 +369,10 @@ export async function recoverClubWithTransferCode(
   return finalizeAuth(
     driver,
     secretStore,
-    { serverUrl: input.serverUrl },
+    {
+      serverUrl: input.serverUrl,
+      ...(input.allowAccountSwitch !== undefined ? { allowAccountSwitch: input.allowAccountSwitch } : {}),
+    },
     redeem.data.token,
     redeem.data.expiresAtMs,
     redeem.data.member,
@@ -328,9 +396,29 @@ export async function bootstrapNewClub(
     adminDisplayName: string;
     avatarHue?: number;
     deviceLabel?: string;
+    /** F-01：本机已有旧身份时，显式确认后才允许换绑为新成员。 */
+    allowAccountSwitch?: boolean;
   },
   options?: ClubServiceOptions,
 ): Promise<ClubAuthOutcome> {
+  // F-01 预检：建院永远创建新院长身份；本机已绑定旧身份且未显式确认时直接拦截。
+  if (input.allowAccountSwitch !== true) {
+    try {
+      const previous = await readClubMemberProfile(driver);
+      if (previous !== null) {
+        return {
+          ok: false,
+          kind: 'http',
+          status: 409,
+          errorCode: 'auth.member_mismatch',
+          message: '本机已绑定旧书友身份，找回老号请用换机码；确需换新身份请再次确认。',
+          lockedUntilMs: null,
+        };
+      }
+    } catch {
+      // 读取失败不拦截，交给后续 bindClubSession 的权威校验兜底。
+    }
+  }
   let client: ClubApiClient;
   try {
     client = new ClubApiClient({
@@ -355,7 +443,10 @@ export async function bootstrapNewClub(
   return finalizeAuth(
     driver,
     secretStore,
-    { serverUrl: input.serverUrl },
+    {
+      serverUrl: input.serverUrl,
+      ...(input.allowAccountSwitch !== undefined ? { allowAccountSwitch: input.allowAccountSwitch } : {}),
+    },
     bootstrap.data.token,
     bootstrap.data.expiresAtMs,
     bootstrap.data.member,
@@ -590,6 +681,312 @@ export async function uploadPackToClub(
 ): Promise<ClubApiResult<{ ok: true; entry: CloudPackManifestEntry }>> {
   const outcome = await withAuthedClient(driver, secretStore, options, (client, token) =>
     client.uploadPack(token, input.packId, input.rawText),
+  );
+  if (outcome === null) {
+    return notBoundError();
+  }
+  return outcome;
+}
+
+/* ------------------------------------------------------------------ */
+/* 书院总览 / 拍一拍 / 点赞 / 亲友划线（T-M4-B5a）                          */
+/* ------------------------------------------------------------------ */
+
+/** 书院总览结果（成功时附带数据来源：online 或 offline 缓存）。 */
+export interface ClubOverviewOutcome {
+  readonly ok: true;
+  readonly status: number;
+  readonly source: 'online' | 'cache';
+  readonly data: ClubOverviewData;
+}
+
+/** 读取当前周书院总览：在线写穿缓存，断网回退 `club_overview_cache`。 */
+export async function fetchClubOverview(
+  driver: SqliteDriver,
+  secretStore: SecretKeyValueStore,
+  options?: ClubServiceOptions & { readonly weekStart?: string },
+): Promise<ClubOverviewOutcome | ClubApiError> {
+  const weekStartInput = options?.weekStart;
+  const outcome = await withAuthedClient(driver, secretStore, options, (client, token) =>
+    client.clubOverview(token, weekStartInput),
+  );
+  if (outcome !== null && outcome.ok) {
+    const data = outcome.data;
+    try {
+      const weekStart = data.weekStart.length > 0 ? data.weekStart : (weekStartInput ?? '');
+      if (weekStart.length > 0) {
+        await saveClubOverviewCache(driver, {
+          weekStart,
+          clubName: data.clubName,
+          isFrozen: data.isFrozen,
+          serverNowMs: data.serverNowMs,
+          shanghaiDate: data.shanghaiDate,
+          leaderboard: data.leaderboard,
+          feed: data.feed,
+          unreadPokes: data.unreadPokes,
+          unreadPokeCount: data.unreadPokeCount,
+          updatedAtMs: options?.now?.() ?? Date.now(),
+        });
+      }
+    } catch {
+      // 缓存写失败不影响在线结果。
+    }
+    return { ok: true, status: outcome.status, source: 'online', data };
+  }
+  // 在线失败：断网 / 超时 / 5xx 回退缓存（401 不回退）。
+  if (outcome !== null && outcome.kind !== 'network' && outcome.kind !== 'timeout' && outcome.kind !== 'http') {
+    return outcome;
+  }
+  const cached = await readFallbackOverviewCache(driver, secretStore, weekStartInput);
+  if (cached !== null) {
+    return { ok: true, status: 200, source: 'cache', data: cached };
+  }
+  if (outcome !== null) {
+    return outcome;
+  }
+  return notBoundError();
+}
+
+/** 断网回退：读取 `club_overview_cache`（按指定 weekStart 或最新一周）。 */
+async function readFallbackOverviewCache(
+  driver: SqliteDriver,
+  secretStore: SecretKeyValueStore,
+  weekStartInput?: string,
+): Promise<ClubOverviewData | null> {
+  try {
+    const status = await readClubSyncStatus(driver, secretStore);
+    if (status.member === null) {
+      return null;
+    }
+    const record = await readOverviewCacheByWeek(driver, weekStartInput);
+    if (record === null) {
+      return null;
+    }
+    const leaderboard = record.leaderboard as readonly ClubLeaderboardEntry[];
+    const feed = record.feed as readonly ClubFeedItem[];
+    const unreadPokes = record.unreadPokes as readonly ClubUnreadPoke[];
+    return {
+      ok: true,
+      clubName: record.clubName,
+      weekStart: record.weekStart,
+      isFrozen: record.isFrozen,
+      serverNowMs: record.serverNowMs,
+      shanghaiDate: record.shanghaiDate,
+      leaderboard,
+      feed,
+      unreadPokes,
+      unreadPokeCount: record.unreadPokeCount,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** 读某周缓存；未指定周时取最新一条。 */
+async function readOverviewCacheByWeek(
+  driver: SqliteDriver,
+  weekStartInput?: string,
+) {
+  if (weekStartInput !== undefined && weekStartInput.length > 0) {
+    return readClubOverviewCache(driver, weekStartInput);
+  }
+  const row = await driver.getFirst<{ readonly week_start: string }>(
+    'SELECT week_start FROM club_overview_cache ORDER BY updated_at_ms DESC LIMIT 1',
+  );
+  if (row === null) {
+    return null;
+  }
+  return readClubOverviewCache(driver, row.week_start);
+}
+
+/** 发送一次拍一拍（409 club.poke_daily_limit 已由客户端归一为 ClubApiError）。 */
+export async function pokeClubMember(
+  driver: SqliteDriver,
+  secretStore: SecretKeyValueStore,
+  toMemberId: string,
+  options?: ClubServiceOptions,
+): Promise<ClubApiResult<{ ok: true; pokeId: string; pokeDate: string }>> {
+  const outcome = await withAuthedClient(driver, secretStore, options, (client, token) =>
+    client.sendPoke(token, toMemberId),
+  );
+  if (outcome === null) {
+    return notBoundError();
+  }
+  return outcome;
+}
+
+/** 标记未读拍一拍为已读。 */
+export async function markClubPokesRead(
+  driver: SqliteDriver,
+  secretStore: SecretKeyValueStore,
+  upToCreatedAtMs?: number,
+  options?: ClubServiceOptions,
+): Promise<ClubApiResult<{ ok: true; markedCount: number }>> {
+  const outcome = await withAuthedClient(driver, secretStore, options, (client, token) =>
+    client.markPokesRead(token, upToCreatedAtMs),
+  );
+  if (outcome === null) {
+    return notBoundError();
+  }
+  return outcome;
+}
+
+/** 点赞 / 取消点赞一条书院打卡。 */
+export async function toggleClubCheckinLike(
+  driver: SqliteDriver,
+  secretStore: SecretKeyValueStore,
+  checkinId: string,
+  liked: boolean,
+  options?: ClubServiceOptions,
+): Promise<ClubApiResult<{ ok: true; checkinId: string; liked: boolean; likeCount: number }>> {
+  const outcome = await withAuthedClient(driver, secretStore, options, (client, token) =>
+    client.toggleCheckinLike(token, checkinId, liked),
+  );
+  if (outcome === null) {
+    return notBoundError();
+  }
+  return outcome;
+}
+
+/** 读取某书包的同书院亲友共享划线（在线写穿缓存，断网回退缓存）。 */
+export async function fetchBookPeerHighlights(
+  driver: SqliteDriver,
+  secretStore: SecretKeyValueStore,
+  packId: string,
+  options?: ClubServiceOptions,
+): Promise<
+  ClubApiResult<{ ok: true; packId: string; highlights: readonly ClubPeerHighlight[]; source: 'online' | 'cache' }>
+> {
+  const outcome = await withAuthedClient(driver, secretStore, options, (client, token) =>
+    client.bookPeerHighlights(token, packId),
+  );
+  if (outcome !== null && outcome.ok) {
+    const highlights = outcome.data.highlights;
+    try {
+      await saveClubPeerHighlightsCache(
+        driver,
+        packId,
+        highlights.map((item) => ({
+          packId: item.packId.length > 0 ? item.packId : packId,
+          highlightId: item.highlightId,
+          memberId: item.memberId,
+          displayName: item.displayName,
+          avatarHue: item.avatarHue,
+          packVersion: item.packVersion,
+          chapterIndex: item.chapterIndex,
+          paragraphIndex: item.paragraphIndex,
+          chapterContentHash: item.chapterContentHash,
+          quote: item.quote,
+          userNote: item.userNote,
+          updatedAtMs: item.updatedAtMs,
+        })),
+      );
+    } catch {
+      // 缓存写失败不影响在线结果。
+    }
+    return {
+      ok: true,
+      status: outcome.status,
+      data: { ok: true, packId: outcome.data.packId, highlights, source: 'online' },
+    };
+  }
+  if (outcome !== null && outcome.kind !== 'network' && outcome.kind !== 'timeout' && outcome.kind !== 'http') {
+    return outcome;
+  }
+  try {
+    const cached = await readClubPeerHighlightsCache(driver, packId);
+    return {
+      ok: true,
+      status: 200,
+      data: {
+        ok: true,
+        packId,
+        highlights: cached.map((row) => ({
+          highlightId: row.highlightId,
+          memberId: row.memberId,
+          displayName: row.displayName,
+          avatarHue: row.avatarHue,
+          packId: row.packId,
+          packVersion: row.packVersion,
+          chapterIndex: row.chapterIndex,
+          paragraphIndex: row.paragraphIndex,
+          chapterContentHash: row.chapterContentHash,
+          quote: row.quote,
+          userNote: row.userNote,
+          updatedAtMs: row.updatedAtMs,
+        })),
+        source: 'cache',
+      },
+    };
+  } catch {
+    if (outcome !== null) {
+      return outcome;
+    }
+    return notBoundError();
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* 周末限时冲榜赛（VAN-255）                                             */
+/* ------------------------------------------------------------------ */
+
+/** 院长发起周末冲榜赛。 */
+export async function createClubSprint(
+  driver: SqliteDriver,
+  secretStore: SecretKeyValueStore,
+  input: CreateAdminSprintInput,
+  options?: ClubServiceOptions,
+): Promise<ClubApiResult<{ ok: true; sprint: SprintEventSummary }>> {
+  const outcome = await withAuthedClient(driver, secretStore, options, (client, token) =>
+    client.createAdminSprint(token, input),
+  );
+  if (outcome === null) {
+    return notBoundError();
+  }
+  return outcome;
+}
+
+/** 读取当前 / 最近一期冲榜赛。 */
+export async function fetchCurrentSprint(
+  driver: SqliteDriver,
+  secretStore: SecretKeyValueStore,
+  options?: ClubServiceOptions,
+): Promise<ClubApiResult<SprintCurrentResponse>> {
+  const outcome = await withAuthedClient(driver, secretStore, options, (client, token) =>
+    client.currentSprint(token),
+  );
+  if (outcome === null) {
+    return notBoundError();
+  }
+  return outcome;
+}
+
+/** 开启 / 续答冲榜赛（幂等返回服务端权威计时）。 */
+export async function startClubSprint(
+  driver: SqliteDriver,
+  secretStore: SecretKeyValueStore,
+  sprintId: string,
+  options?: ClubServiceOptions,
+): Promise<ClubApiResult<SprintStartResponse>> {
+  const outcome = await withAuthedClient(driver, secretStore, options, (client, token) =>
+    client.startSprint(token, sprintId),
+  );
+  if (outcome === null) {
+    return notBoundError();
+  }
+  return outcome;
+}
+
+/** 交卷冲榜赛（每人每期仅首次有效）。 */
+export async function submitClubSprint(
+  driver: SqliteDriver,
+  secretStore: SecretKeyValueStore,
+  sprintId: string,
+  input: { readonly answers: readonly SprintAnswerInput[]; readonly clientElapsedSeconds?: number },
+  options?: ClubServiceOptions,
+): Promise<ClubApiResult<SprintSubmitResponse>> {
+  const outcome = await withAuthedClient(driver, secretStore, options, (client, token) =>
+    client.submitSprint(token, sprintId, input),
   );
   if (outcome === null) {
     return notBoundError();

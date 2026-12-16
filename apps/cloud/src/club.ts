@@ -8,7 +8,8 @@ import { toShanghaiDate, toShanghaiWeekStart as weekStartOf } from '@glint/core/
 import { Hono } from 'hono';
 
 import { errorResponse, readJsonBody } from './http';
-import { computeMemberWeekSummary, ensureFrozenWeeks, ensureWeekFrozen } from './sync';
+import { settleEndedSprints } from './sprints';
+import { computeUnifiedMemberWeekScore, ensureFrozenWeeks, ensureWeekFrozen } from './sync';
 import type { AppEnv } from './types';
 
 /** weekStart 查询参数：严格 YYYY-MM-DD 形态（真实性由 toShanghaiWeekStart 校验）。 */
@@ -74,6 +75,8 @@ export function createClubRoutes() {
       return errorResponse(400, 'sync.failed_retry');
     }
 
+    // VAN-255：先幂等结算所有已结束冲榜赛，保证实时榜与冻结口径一致。
+    await settleEndedSprints(db, nowMs);
     // 幂等归档上周；请求历史周时确保该周已冻结。
     await ensureFrozenWeeks(db, nowMs);
     if (weekStart < currentWeekStart) {
@@ -104,23 +107,24 @@ export function createClubRoutes() {
           sprintBonusPoints = frozen.sprint_bonus_points;
           studyDayCount = frozen.study_day_count;
         } else {
-          // 后来加入的新成员没有快照：补算并落冻结行。
-          const summary = await computeMemberWeekSummary(db, member.id, weekStart);
-          dailyPoints = summary.dailyPoints;
-          studyDayCount = summary.studyDayCount;
-          sprintBonusPoints = 0;
+          // 后来加入的新成员没有快照：补算并落冻结行（含该周已结算冲榜加分）。
+          const unified = await computeUnifiedMemberWeekScore(db, member.id, weekStart, nowMs);
+          dailyPoints = unified.dailyPoints;
+          studyDayCount = unified.studyDayCount;
+          sprintBonusPoints = unified.sprintBonusPoints;
           await db
             .prepare(
               'INSERT OR IGNORE INTO frozen_weekly_scores (week_start, member_id, daily_points, sprint_bonus_points, total_points, study_day_count, frozen_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)',
             )
-            .bind(weekStart, member.id, dailyPoints, sprintBonusPoints, dailyPoints + sprintBonusPoints, studyDayCount, nowMs)
+            .bind(weekStart, member.id, dailyPoints, sprintBonusPoints, unified.totalPoints, studyDayCount, nowMs)
             .run();
         }
       } else {
-        const summary = await computeMemberWeekSummary(db, member.id, weekStart);
-        dailyPoints = summary.dailyPoints;
-        studyDayCount = summary.studyDayCount;
-        sprintBonusPoints = 0;
+        // 当前周实时榜：日常分 + 已结算冲榜加分（统一入口）。
+        const unified = await computeUnifiedMemberWeekScore(db, member.id, weekStart, nowMs);
+        dailyPoints = unified.dailyPoints;
+        studyDayCount = unified.studyDayCount;
+        sprintBonusPoints = unified.sprintBonusPoints;
       }
 
       const latestReadingRow = await db

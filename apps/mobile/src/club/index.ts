@@ -60,3 +60,34 @@ export type {
 
 export { ClubAdminOverlay } from './ClubAdminOverlay';
 export type { ClubAdminOverlayProps } from './ClubAdminOverlay';
+
+// T-M4-B5a：真实书院页 / 周末冲榜赛 / 亲友划线分桶。
+export { ClubTabView } from './ClubTabView';
+export type { ClubTabViewProps } from './ClubTabView';
+export { useClubTab, readLocalCheckinDates, resolveClubDriver } from './use-club-tab';
+export { buildCalendarModel } from './calendar-view-model';
+export type { ClubCalendarModel } from './calendar-view-model';
+export type {
+  ClubTabController,
+  UseClubTabOptions,
+} from './use-club-tab';
+export { SprintQuizOverlay } from './SprintQuizOverlay';
+export type { SprintQuizOverlayProps } from './SprintQuizOverlay';
+export {
+  buildSprintCardView,
+  buildSprintQuestionOptions,
+  computeSprintRemainingSeconds,
+  countAnsweredQuestions,
+  describeSprintWindow,
+  formatShanghaiDateTime,
+  formatSprintCountdown,
+  readMonotonicNowMs,
+  isSprintOptionSelected,
+  isSprintTimerExpired,
+  shouldShowSprintBadge,
+  sprintScoreLabel,
+  SPRINT_UI_MS,
+} from './sprint-view-model';
+export type { SprintCardView, SprintPhase, SprintQuizOptionView } from './sprint-view-model';
+export { bucketPeerChapterHighlights, describePeerHighlightNote } from './peer-highlights';
+export type { PeerHighlightBucketInput, PeerHighlightBuckets } from './peer-highlights';

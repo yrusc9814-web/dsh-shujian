@@ -124,6 +124,12 @@ export function describeClubApiError(error: ClubErrorLike, nowMs: number): strin
   if (code === 'auth.not_bound' || error.kind === 'not_bound') {
     return '当前尚未加入书院';
   }
+  if (code === 'auth.member_mismatch') {
+    return '本机已绑定旧书友身份，找回老号请用换机码；确需换新身份请再次确认。';
+  }
+  if (code === 'club.poke_daily_limit') {
+    return '今天已经拍过这位书友啦，明天再来打招呼吧。';
+  }
   if (code === 'import.pack_version_downgrade') {
     return '云端已有更高版本的书包，不能降级上传';
   }

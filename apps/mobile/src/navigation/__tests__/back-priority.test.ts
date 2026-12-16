@@ -3,6 +3,7 @@
  *
  * `resolveBackAction` 是纯函数，这里逐级覆盖全部优先级与 2 秒双击窗口边界。
  */
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -280,5 +281,73 @@ describe('书院管理页优先级（T-M4-B4 追加）', () => {
       kind: 'prompt_exit_again',
       nextPromptAtMs: 10_000,
     });
+  });
+});
+
+describe('冲榜赛答题层优先级（T-M4-B5a-round2 追加）', () => {
+  it('activeTab: club + sprintQuizOpen: true → close_overlay_or_panel，而不是切回今日 Tab', () => {
+    expect(
+      resolveBackAction(baseState({ activeTab: 'club', sprintQuizOpen: true })),
+    ).toEqual({ kind: 'close_overlay_or_panel' });
+  });
+
+  it('sprintQuizOpen 高于 clubAdminOpen / settingsOpen / 阅读器 / 单书详情与 back_to_today_tab', () => {
+    expect(
+      resolveBackAction(
+        baseState({
+          activeTab: 'club',
+          sprintQuizOpen: true,
+          clubAdminOpen: true,
+          settingsOpen: true,
+          readerOpen: true,
+          readerPanelOpen: true,
+          favoritesOpen: true,
+          createSheetOpen: true,
+          clubWelcomeOpen: true,
+          bookDetailOpen: true,
+        }),
+      ),
+    ).toEqual({ kind: 'close_overlay_or_panel' });
+  });
+
+  it('sprintQuizOpen: true 且处于双击窗口内 → 绝不 exit_app', () => {
+    expect(
+      resolveBackAction(
+        baseState({
+          sprintQuizOpen: true,
+          lastExitPromptAtMs: 5_000,
+          nowMs: 5_400,
+        }),
+      ),
+    ).toEqual({ kind: 'close_overlay_or_panel' });
+  });
+
+  it('sprintQuizOpen: false / undefined → 回归既有行为', () => {
+    expect(
+      resolveBackAction(baseState({ activeTab: 'club', sprintQuizOpen: false })),
+    ).toEqual({ kind: 'back_to_today_tab' });
+    expect(resolveBackAction(baseState({ activeTab: 'club' }))).toEqual({
+      kind: 'back_to_today_tab',
+    });
+  });
+
+  it('Hook 分发：close_overlay_or_panel 下 closeSprintQuiz 先于 closeClubAdmin / closeSettings 被触发', () => {
+    const hookUrl = new URL('../back-priority.ts', import.meta.url);
+    const hookPath = decodeURIComponent(hookUrl.pathname).replace(/^\/([A-Za-z]:)/, '$1');
+    const hookSource = readFileSync(hookPath, 'utf8');
+    const order = [
+      hookSource.indexOf('if (current.sprintQuizOpen === true)'),
+      hookSource.indexOf('if (current.clubAdminOpen === true)'),
+      hookSource.indexOf('if (current.settingsOpen)'),
+      hookSource.indexOf('if (current.favoritesOpen)'),
+      hookSource.indexOf('if (current.createSheetOpen)'),
+    ];
+    expect(order.every((index) => index >= 0)).toBe(true);
+    expect([...order].sort((left, right) => left - right)).toEqual(order);
+    // 分支内先调用 closeSprintQuiz，缺省时退回 closeOverlayOrPanel 并消费事件。
+    const sprintBranch = hookSource.slice(order[0], order[1]);
+    expect(sprintBranch).toContain('h.closeSprintQuiz()');
+    expect(sprintBranch).toContain('h.closeOverlayOrPanel()');
+    expect(sprintBranch).toContain('return true;');
   });
 });

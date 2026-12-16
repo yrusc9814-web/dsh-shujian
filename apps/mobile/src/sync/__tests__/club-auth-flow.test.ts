@@ -391,6 +391,7 @@ describe('场景 1：书院鉴权闭环与 401 零丢数', () => {
           clubName: '离线书院',
           expiresAtMs: env.clock.nowMs + 86_400_000,
         },
+        allowAccountSwitch: true,
         nowMs: env.clock.nowMs,
       });
       const tokenRestored = await readClubSessionToken(deviceA.secrets);

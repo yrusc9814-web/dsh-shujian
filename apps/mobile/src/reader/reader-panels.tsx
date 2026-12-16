@@ -351,6 +351,15 @@ export function ParagraphActionsPanel({
   );
 }
 
+/** 亲友共享批注汇总项（异版 / 哈希变更 / 段落越界）。 */
+export interface ReaderPeerNoteItem {
+  readonly highlightId: string;
+  readonly displayName: string;
+  readonly paragraphIndex: number;
+  readonly quote: string;
+  readonly userNote: string | null;
+}
+
 /** 本章批注面板 props。 */
 export interface ChapterNotesPanelProps {
   readonly theme: ReaderPaperTheme;
@@ -360,6 +369,8 @@ export interface ChapterNotesPanelProps {
   readonly records: readonly ChapterHighlightRecord[];
   readonly readOnly: boolean;
   readonly onDelete: (highlightId: string) => void;
+  /** 亲友同章批注汇总（异版 / 哈希变更 / 段落越界），只读展示。 */
+  readonly peerRecords?: readonly ReaderPeerNoteItem[];
 }
 
 /** 本章批注汇总面板。 */
@@ -370,8 +381,10 @@ export function ChapterNotesPanel({
   records,
   readOnly,
   onDelete,
+  peerRecords = [],
 }: ChapterNotesPanelProps): ReactElement {
   const keyboardHeight = 0;
+  const totalCount = records.length + peerRecords.length;
   return (
     <ReaderSheet
       theme={theme}
@@ -381,11 +394,11 @@ export function ChapterNotesPanel({
     >
       <View style={styles.headRow}>
         <SansText style={[styles.eyebrow, { color: theme.ink2 }]}>
-          {`${records.length} 条批注`}
+          {`${totalCount} 条批注`}
         </SansText>
         <SansText style={[styles.eyebrow, { color: theme.ink2 }]}>{title}</SansText>
       </View>
-      {records.length === 0 ? (
+      {totalCount === 0 ? (
         <SansText style={[styles.empty, { color: theme.ink2 }]}>
           这一章还没有历史批注。
         </SansText>
@@ -441,6 +454,29 @@ export function ChapterNotesPanel({
                       </SansText>
                     </Pressable>
                   )}
+                </View>
+              </View>
+            );
+          })}
+          {peerRecords.map((item) => {
+            const note = (item.userNote ?? '').trim();
+            return (
+              <View key={`peer-${item.highlightId}`} style={[styles.noteCard, { borderColor: theme.hairline }]}>
+                <SansText style={[styles.eyebrow, { color: theme.ink2 }]}>
+                  {`第 ${item.paragraphIndex + 1} 段 · ${item.displayName} 的亲友批注（旧版本）`}
+                </SansText>
+                <SansText style={[styles.noteQuote, { color: theme.ink }]}>
+                  {item.quote}
+                </SansText>
+                {note.length > 0 ? (
+                  <SansText style={[styles.noteBody, { color: theme.ink }]}>
+                    {`书友想法：${note}`}
+                  </SansText>
+                ) : null}
+                <View style={styles.noteFoot}>
+                  <SansText style={[styles.eyebrow, { color: theme.ink2 }]}>
+                    版本不同 · 仅收进汇总
+                  </SansText>
                 </View>
               </View>
             );

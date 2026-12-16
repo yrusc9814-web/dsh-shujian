@@ -88,8 +88,10 @@ export interface SheetImportJob {
 
 /** MultiDetentSpringSheet 的 props。 */
 export interface MultiDetentSpringSheetProps {
-  /** 保存打卡（已 trim，可能为空字符串）。 */
-  readonly onCheckinNote?: (note: string) => void;
+  /** 保存打卡（已 trim，可能为空字符串）。`sharedToClub` 表示是否同步分享到书院动态。 */
+  readonly onCheckinNote?: (note: string, sharedToClub?: boolean) => void;
+  /** 本机是否已绑定书院：绑定时才展示「同步分享到书院动态」开关。 */
+  readonly hasClubSession?: boolean;
   /** 选中导入条目。 */
   readonly onImportItemPress?: (kind: SheetImportKind, label: string) => void;
   /** 粘贴长文「收入书房」。返回 true 表示成功（抽屉切回列表）。 */
@@ -236,6 +238,7 @@ export const MultiDetentSpringSheet = forwardRef<
 >(function MultiDetentSpringSheet(
   {
     onCheckinNote,
+    hasClubSession = false,
     onImportItemPress,
     onPasteArticle,
     importJob,
@@ -254,6 +257,8 @@ export const MultiDetentSpringSheet = forwardRef<
   const [sheetIndex, setSheetIndex] = useState(-1);
   const [mode, setMode] = useState<SheetComposeMode>('checkin');
   const [note, setNote] = useState('');
+  // 绑定书院时默认开启「同步分享到书院动态」；未绑定不打扰。
+  const [shareToClub, setShareToClub] = useState(true);
   const [pasteOpen, setPasteOpen] = useState(false);
   const [pasteTitle, setPasteTitle] = useState('');
   const [pasteBody, setPasteBody] = useState('');
@@ -354,10 +359,10 @@ export const MultiDetentSpringSheet = forwardRef<
   /** 保存打卡：先回调再清空并收起；空串不拦截，提示文案由调用方决定。 */
   const handleSaveCheckin = useCallback(() => {
     const trimmed = note.trim();
-    onCheckinNote?.(trimmed);
+    onCheckinNote?.(trimmed, hasClubSession && shareToClub);
     setNote('');
     sheetRef.current?.close();
-  }, [note, onCheckinNote]);
+  }, [hasClubSession, note, onCheckinNote, shareToClub]);
 
   /** 导入条目点击：进入粘贴表单或回调 UI 层选文件（抽屉保持打开以便看进度）。 */
   const handleImportPress = useCallback(
@@ -568,6 +573,23 @@ export const MultiDetentSpringSheet = forwardRef<
                   marginTop: 10,
                 }}
               />
+              {hasClubSession ? (
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    flexWrap: 'wrap',
+                    marginTop: 10,
+                  }}
+                >
+                  <Chip
+                    label="同步分享到书院动态"
+                    selected={shareToClub}
+                    onPress={() => {
+                      setShareToClub((previous) => !previous);
+                    }}
+                  />
+                </View>
+              ) : null}
               <KeyCapsule
                 label="保存打卡"
                 onPress={handleSaveCheckin}

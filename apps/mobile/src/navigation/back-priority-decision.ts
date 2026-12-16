@@ -36,6 +36,8 @@ export interface BackPriorityState {
   readonly clubWelcomeOpen: boolean;
   /** 书院管理页（设置页内的子页面）是否展开。 */
   readonly clubAdminOpen?: boolean;
+  /** 周末限时冲榜赛全屏答题层是否展开（最高优先收起）。 */
+  readonly sprintQuizOpen?: boolean;
   /** 全屏阅读器是否打开。 */
   readonly readerOpen: boolean;
   /** 单书详情覆盖层是否打开。 */
@@ -70,7 +72,8 @@ export function resolveBackAction(state: BackPriorityState): BackAction {
     state.createSheetOpen ||
     state.readerPanelOpen ||
     state.clubWelcomeOpen ||
-    state.clubAdminOpen === true
+    state.clubAdminOpen === true ||
+    state.sprintQuizOpen === true
   ) {
     return { kind: 'close_overlay_or_panel' };
   }

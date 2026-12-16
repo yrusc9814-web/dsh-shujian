@@ -29,6 +29,7 @@ import {
   sha256Hex,
 } from './http';
 import { createAdminPackRoutes, createPackRoutes } from './packs';
+import { createAdminSprintRoutes, createSprintRoutes } from './sprints';
 import { createSyncRoutes } from './sync';
 import type { AppEnv, CloudAppOptions } from './types';
 
@@ -666,6 +667,8 @@ export function createCloudApp(options: CloudAppOptions = {}) {
 
   // 管理员书包上传（挂在 admin 子应用上，requireAuth + requireAdmin 已就位）。
   admin.route('/packs', createAdminPackRoutes());
+  // VAN-255：管理员发起周末限时冲榜赛（requireAuth + requireAdmin 已就位）。
+  admin.route('/sprints', createAdminSprintRoutes());
 
   // -- T-M4-B2：同步 / 书包 / 书院聚合 ------------------------------------------
   // 三组路由统一挂在带 requireAuth() 的子应用上：鉴权中间件先于任何 handler
@@ -684,6 +687,12 @@ export function createCloudApp(options: CloudAppOptions = {}) {
   clubApp.use('*', requireAuth());
   clubApp.route('/', createClubRoutes());
   app.route('/api/v1/club', clubApp);
+
+  // VAN-255：周末限时 10 题冲榜赛（全部路由 requireAuth 之下）。
+  const sprintApp = new Hono<AppEnv>();
+  sprintApp.use('*', requireAuth());
+  sprintApp.route('/', createSprintRoutes());
+  app.route('/api/v1/sprints', sprintApp);
 
   app.route('/api/v1/auth', authed);
   app.route('/api/v1/admin', admin);

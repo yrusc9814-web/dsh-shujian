@@ -615,6 +615,10 @@ export function SettingsOverlay({
   const [myTransferCode, setMyTransferCode] = useState<MyTransferCodeView | null>(null);
   const [logoutAllConfirming, setLogoutAllConfirming] = useState(false);
   const logoutAllConfirmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** F-01：换绑新成员时的行内二次确认态（`auth.member_mismatch` 后展示）。 */
+  const [accountSwitchConfirming, setAccountSwitchConfirming] = useState<
+    'none' | 'join' | 'transfer' | 'bootstrap'
+  >('none');
   /** 服务地址是否被用户编辑过（镜像 state，渲染判断用；ref 防闭包过期）。 */
   const [serverUrlTouched, setServerUrlTouched] = useState(false);
 
@@ -684,18 +688,24 @@ export function SettingsOverlay({
     }
     setClubBusyKind('join');
     try {
+      const attemptingSwitch = accountSwitchConfirming === 'join';
       const outcome = await joinClubWithInvite(driver, expoSecureSecretStore, {
         serverUrl: serverUrlDraft.trim(),
         code: normalized,
         displayName,
         avatarHue: posterHueToDegrees(selectedHue),
+        ...(attemptingSwitch ? { allowAccountSwitch: true } : {}),
       });
       if (!mountedRef.current) {
         return;
       }
       if (outcome.ok) {
+        setAccountSwitchConfirming('none');
         afterClubAuthChange();
         showPillToast({ message: '已加入书院，正在与云端对齐进度', kind: 'checkin' });
+      } else if (outcome.errorCode === 'auth.member_mismatch') {
+        setAccountSwitchConfirming('join');
+        showPillToast({ message: describeClubApiError(outcome, Date.now()), kind: 'poke' });
       } else {
         showPillToast({ message: describeClubApiError(outcome, Date.now()), kind: 'poke' });
       }
@@ -708,7 +718,7 @@ export function SettingsOverlay({
         setClubBusyKind('none');
       }
     }
-  }, [afterClubAuthChange, clubBusyKind, driver, inviteCodeDraft, nameDraft, selectedHue, serverUrlDraft]);
+  }, [accountSwitchConfirming, afterClubAuthChange, clubBusyKind, driver, inviteCodeDraft, nameDraft, selectedHue, serverUrlDraft]);
 
   /** 换机码恢复账号。 */
   const handleRecoverClub = useCallback(async () => {
@@ -722,17 +732,23 @@ export function SettingsOverlay({
     }
     setClubBusyKind('transfer');
     try {
+      const attemptingSwitch = accountSwitchConfirming === 'transfer';
       const outcome = await recoverClubWithTransferCode(driver, expoSecureSecretStore, {
         serverUrl: serverUrlDraft.trim(),
         code: normalized,
         revokeOtherSessions,
+        ...(attemptingSwitch ? { allowAccountSwitch: true } : {}),
       });
       if (!mountedRef.current) {
         return;
       }
       if (outcome.ok) {
+        setAccountSwitchConfirming('none');
         afterClubAuthChange();
         showPillToast({ message: '已恢复账号，正在与云端对齐进度', kind: 'checkin' });
+      } else if (outcome.errorCode === 'auth.member_mismatch') {
+        setAccountSwitchConfirming('transfer');
+        showPillToast({ message: describeClubApiError(outcome, Date.now()), kind: 'poke' });
       } else {
         showPillToast({ message: describeClubApiError(outcome, Date.now()), kind: 'poke' });
       }
@@ -745,7 +761,7 @@ export function SettingsOverlay({
         setClubBusyKind('none');
       }
     }
-  }, [afterClubAuthChange, clubBusyKind, driver, revokeOtherSessions, serverUrlDraft, transferCodeDraft]);
+  }, [accountSwitchConfirming, afterClubAuthChange, clubBusyKind, driver, revokeOtherSessions, serverUrlDraft, transferCodeDraft]);
 
   /** 创建新书院（建院密钥绝不预填、绝不回显）。 */
   const handleBootstrapClub = useCallback(async () => {
@@ -769,19 +785,25 @@ export function SettingsOverlay({
     }
     setClubBusyKind('bootstrap');
     try {
+      const attemptingSwitch = accountSwitchConfirming === 'bootstrap';
       const outcome = await bootstrapNewClub(driver, expoSecureSecretStore, {
         serverUrl: serverUrlDraft.trim(),
         bootstrapSecret: secret,
         clubName,
         adminDisplayName: adminName,
         avatarHue: posterHueToDegrees(selectedHue),
+        ...(attemptingSwitch ? { allowAccountSwitch: true } : {}),
       });
       if (!mountedRef.current) {
         return;
       }
       if (outcome.ok) {
+        setAccountSwitchConfirming('none');
         afterClubAuthChange();
         showPillToast({ message: '书院已创建，正在与云端对齐进度', kind: 'checkin' });
+      } else if (outcome.errorCode === 'auth.member_mismatch') {
+        setAccountSwitchConfirming('bootstrap');
+        showPillToast({ message: describeClubApiError(outcome, Date.now()), kind: 'poke' });
       } else {
         showPillToast({ message: describeClubApiError(outcome, Date.now()), kind: 'poke' });
       }
@@ -795,6 +817,7 @@ export function SettingsOverlay({
       }
     }
   }, [
+    accountSwitchConfirming,
     adminNameDraft,
     afterClubAuthChange,
     bootstrapSecretDraft,
@@ -1086,13 +1109,28 @@ export function SettingsOverlay({
                 }}
               />
             </View>
-            <KeyCapsule
-              label={clubBusyKind === 'transfer' ? '正在恢复…' : '恢复账号并同步'}
-              onPress={() => {
-                void handleRecoverClub();
-              }}
-              disabled={clubBusy}
-            />
+            {accountSwitchConfirming === 'transfer' ? (
+              <>
+                <SansText variant="meta" style={styles.codePreview}>
+                  本机已绑定旧书友身份，确认换新身份后将清空书院同步游标与缓存。
+                </SansText>
+                <KeyCapsule
+                  label="确认换新身份并恢复"
+                  onPress={() => {
+                    void handleRecoverClub();
+                  }}
+                  disabled={clubBusy}
+                />
+              </>
+            ) : (
+              <KeyCapsule
+                label={clubBusyKind === 'transfer' ? '正在恢复…' : '恢复账号并同步'}
+                onPress={() => {
+                  void handleRecoverClub();
+                }}
+                disabled={clubBusy}
+              />
+            )}
           </>
         ) : null}
         {joinMode === 'bootstrap' ? (
@@ -1140,10 +1178,39 @@ export function SettingsOverlay({
                 />
               ))}
             </View>
+            {accountSwitchConfirming === 'bootstrap' ? (
+              <>
+                <SansText variant="meta" style={styles.codePreview}>
+                  本机已绑定旧书友身份。确认换新身份后，将清空书院同步游标与缓存，本机书籍与笔记完整保留。
+                </SansText>
+                <KeyCapsule
+                  label="确认换新身份并创建"
+                  onPress={() => {
+                    void handleBootstrapClub();
+                  }}
+                  disabled={clubBusy}
+                />
+              </>
+            ) : (
+              <KeyCapsule
+                label={clubBusyKind === 'bootstrap' ? '正在创建…' : '创建书院'}
+                onPress={() => {
+                  void handleBootstrapClub();
+                }}
+                disabled={clubBusy}
+              />
+            )}
+          </>
+        ) : null}
+        {accountSwitchConfirming === 'join' && joinMode === 'invite' ? (
+          <>
+            <SansText variant="meta" style={styles.codePreview}>
+              本机已绑定旧书友身份，找回老号请用换机码；确需换新身份请再次确认。
+            </SansText>
             <KeyCapsule
-              label={clubBusyKind === 'bootstrap' ? '正在创建…' : '创建书院'}
+              label="仍要换新身份加入"
               onPress={() => {
-                void handleBootstrapClub();
+                void handleJoinClub();
               }}
               disabled={clubBusy}
             />

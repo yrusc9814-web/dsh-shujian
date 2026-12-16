@@ -50,6 +50,7 @@ import {
   fetchCloudPackManifest,
   readClubServerUrl,
   readClubSessionToken,
+  syncClubNow,
   type CloudPackLocalBook,
 } from '../sync';
 import { buildCloudPackViewItems } from './view-model';
@@ -121,7 +122,7 @@ export interface LibraryController {
   /** 放弃本次绑定选择。 */
   readonly dismissPendingBinding: () => void;
   /** 保存一次「书见于行」打卡（原子写 `action_checkins` + `sync_outbox`）。 */
-  readonly saveCheckin: (note: string) => Promise<void>;
+  readonly saveCheckin: (note: string, sharedToClub?: boolean) => Promise<void>;
   /** 书院云端书包三态条目（未绑定书院时为空数组）。 */
   readonly cloudPacks: readonly CloudPackViewItem[];
   readonly cloudPacksStatus: CloudPacksStatus;
@@ -810,7 +811,7 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
    * 绝不显示一个根本没到账的 +5。
    */
   const saveCheckin = useCallback(
-    async (note: string): Promise<void> => {
+    async (note: string, sharedToClub: boolean = false): Promise<void> => {
       let driver: SqliteDriver | null = driverRef.current ?? getMobileDatabase();
       if (driver === null) {
         const init = await initMobileLocalDatabase();
@@ -822,7 +823,7 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
       }
       const trimmed = note.trim();
       try {
-        const result = await writeBookActionCheckin(driver, trimmed);
+        const result = await writeBookActionCheckin(driver, trimmed, { sharedToClub });
         if (result.awardedPoints > 0) {
           showPillToast({
             message:
@@ -842,6 +843,10 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
           });
         }
         await refresh();
+        if (sharedToClub) {
+          // 非阻塞触发后台同步：把分享到书院动态的打卡推到云端。
+          void syncClubNow(driver, expoSecureSecretStore).catch(() => undefined);
+        }
       } catch {
         showPillToast({ message: '这次打卡没写进去，再点一次就好', kind: 'poke' });
       }

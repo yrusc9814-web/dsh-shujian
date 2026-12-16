@@ -118,6 +118,200 @@ export interface ClubAdminOverviewResponse {
   readonly rateLimit: ClubAdminRateLimit;
 }
 
+/** 书院排行榜条目（GET /club/overview）。 */
+export interface ClubLeaderboardEntry {
+  readonly rank: number;
+  readonly memberId: string;
+  readonly displayName: string;
+  readonly avatarHue: number;
+  readonly role: string;
+  readonly dailyPoints: number;
+  readonly sprintBonusPoints: number;
+  readonly totalPoints: number;
+  readonly studyDayCount: number;
+  readonly latestReading: {
+    readonly bookKey: string;
+    readonly title: string | null;
+    readonly resetEpoch: number;
+    readonly chapterIndex: number;
+    readonly paragraphIndex: number;
+    readonly updatedAtMs: number;
+  } | null;
+  readonly pokedTodayByMe: boolean;
+}
+
+/** 书院打卡动态条目（GET /club/overview）。 */
+export interface ClubFeedItem {
+  readonly checkinId: string;
+  readonly memberId: string;
+  readonly displayName: string;
+  readonly avatarHue: number;
+  readonly actionId: string;
+  readonly bookId: string | null;
+  readonly title: string | null;
+  readonly note: string | null;
+  readonly scoringDate: string;
+  readonly createdAtMs: number;
+  readonly likeCount: number;
+  readonly likedByMe: boolean;
+}
+
+/** 书院未读拍一拍条目。 */
+export interface ClubUnreadPoke {
+  readonly pokeId: string;
+  readonly fromMemberId: string;
+  readonly displayName: string;
+  readonly avatarHue: number;
+  readonly pokeDate: string;
+  readonly createdAtMs: number;
+}
+
+/** `GET /api/v1/club/overview` 响应。 */
+export interface ClubOverviewData {
+  readonly ok: true;
+  readonly clubName: string | null;
+  readonly weekStart: string;
+  readonly isFrozen: boolean;
+  readonly serverNowMs: number;
+  readonly shanghaiDate: string;
+  readonly leaderboard: readonly ClubLeaderboardEntry[];
+  readonly feed: readonly ClubFeedItem[];
+  readonly unreadPokes: readonly ClubUnreadPoke[];
+  readonly unreadPokeCount: number;
+}
+
+/** 同书院共享划线条目（GET /club/books/:packId/highlights）。 */
+export interface ClubPeerHighlight {
+  readonly highlightId: string;
+  readonly memberId: string;
+  readonly displayName: string;
+  readonly avatarHue: number;
+  readonly packId: string;
+  readonly packVersion: number | null;
+  readonly chapterIndex: number;
+  readonly paragraphIndex: number;
+  readonly chapterContentHash: string;
+  readonly quote: string;
+  readonly userNote: string | null;
+  readonly updatedAtMs: number;
+}
+
+/** 冲榜赛事件摘要。 */
+export interface SprintEventSummary {
+  readonly id: string;
+  readonly title: string;
+  readonly packId: string;
+  readonly packVersion: number;
+  readonly bookTitle: string;
+  readonly windowStartMs: number;
+  readonly windowEndMs: number;
+  readonly awardWeekStart: string;
+  readonly settledAtMs: number | null;
+  readonly createdAtMs: number;
+}
+
+/** 冲榜赛题目（未交卷无判分字段，已交卷附带）。 */
+export interface SprintQuestion {
+  readonly id: string;
+  readonly type: 'single_choice' | 'true_false';
+  readonly prompt: string;
+  readonly options?: readonly string[];
+  readonly chapterIndex?: number | null;
+  readonly correctOptionIndex?: number;
+  readonly correctBoolean?: boolean;
+  readonly referenceAnswer?: string;
+  readonly explanation?: string;
+  readonly evidenceQuote?: string;
+}
+
+/** 冲榜赛榜单条目。 */
+export interface SprintLeaderboardEntry {
+  readonly rank: number;
+  readonly memberId: string;
+  readonly displayName: string;
+  readonly avatarHue: number;
+  readonly score: number;
+  readonly correctCount: number;
+  readonly effectiveElapsedSec: number;
+  readonly bonusPoints: number;
+}
+
+/** 冲榜赛已交卷成绩。 */
+export interface SprintSubmissionView {
+  readonly answeredAtMs: number;
+  readonly answers: readonly Record<string, unknown>[];
+  readonly correctCount: number;
+  readonly effectiveElapsedSec: number;
+  readonly score: number;
+  readonly eligibleForLeaderboard: boolean;
+  readonly rank: number | null;
+  readonly bonusPoints: number;
+  readonly questions: readonly SprintQuestion[];
+}
+
+/** 成员参赛态。 */
+export type SprintMemberState = 'not_started' | 'in_progress' | 'submitted' | 'missed';
+
+/** 冲榜计时状态（已开赛未交卷时存在）。 */
+export interface SprintTimerInfo {
+  readonly startedAtMs: number;
+  readonly deadlineMs: number;
+  readonly remainingMs: number;
+}
+
+/** `GET /api/v1/sprints/current` 响应。 */
+export interface SprintCurrentResponse {
+  readonly ok: true;
+  readonly serverNowMs: number;
+  readonly sprint: SprintEventSummary | null;
+  readonly memberState: SprintMemberState | null;
+  readonly submission: SprintSubmissionView | null;
+  readonly questions: readonly SprintQuestion[];
+  readonly timer: SprintTimerInfo | null;
+  readonly leaderboard: readonly SprintLeaderboardEntry[];
+  readonly rewards: { readonly first: number; readonly second: number; readonly third: number };
+  readonly rules: { readonly questionCount: number; readonly baseSeconds: number; readonly graceSeconds: number };
+}
+
+/** `POST /api/v1/sprints/:id/start` 响应。 */
+export interface SprintStartResponse {
+  readonly ok: true;
+  readonly alreadySubmitted: boolean;
+  readonly serverNowMs: number;
+  readonly sprint: SprintEventSummary;
+  readonly startedAtMs: number;
+  readonly deadlineMs: number;
+  readonly remainingMs: number;
+  readonly questions: readonly SprintQuestion[];
+  readonly submission?: SprintSubmissionView | null;
+}
+
+/** `POST /api/v1/sprints/:id/submit` 响应。 */
+export interface SprintSubmitResponse {
+  readonly ok: true;
+  readonly alreadySubmitted: boolean;
+  readonly serverNowMs: number;
+  readonly sprint: SprintEventSummary;
+  readonly submission: SprintSubmissionView | null;
+  readonly leaderboard: readonly SprintLeaderboardEntry[];
+}
+
+/** 冲榜提交答案项。 */
+export interface SprintAnswerInput {
+  readonly questionId: string;
+  readonly selectedOptionIndex?: number;
+  readonly selectedBoolean?: boolean;
+}
+
+/** 院长发起冲榜赛入参。 */
+export interface CreateAdminSprintInput {
+  readonly packId: string;
+  readonly title?: string;
+  readonly windowStartMs?: number;
+  readonly windowEndMs?: number;
+  readonly questionIds?: readonly string[];
+}
+
 /** `ClubApiClient` 选项。 */
 export interface ClubApiClientOptions {
   readonly baseUrl: string;
@@ -1046,4 +1240,640 @@ export class ClubApiClient {
     }
     return { ok: true, status: checked.status, data: { ok: true, entry } };
   }
+
+  /* ------------------------------------------------------------------ */
+  /* 书院总览 / 拍一拍 / 点赞 / 亲友划线 / 周末冲榜赛（T-M4-B5a）          */
+  /* ------------------------------------------------------------------ */
+
+  /** `GET /api/v1/club/overview`。 */
+  async clubOverview(
+    token: string,
+    weekStart?: string,
+  ): Promise<ClubApiResult<ClubOverviewData>> {
+    const query =
+      weekStart !== undefined && weekStart.length > 0
+        ? `?weekStart=${encodeURIComponent(weekStart)}`
+        : '';
+    const result = await this.requestJson(`/api/v1/club/overview${query}`, 'GET', token);
+    if (!result.ok) {
+      return result;
+    }
+    const parsed = parseClubOverview(result.status, result.data);
+    return parsed ?? INVALID_RESPONSE('书院总览响应结构不合法');
+  }
+
+  /** `POST /api/v1/club/pokes`。 */
+  async sendPoke(
+    token: string,
+    toMemberId: string,
+  ): Promise<ClubApiResult<{ ok: true; pokeId: string; pokeDate: string }>> {
+    const result = await this.requestJson('/api/v1/club/pokes', 'POST', token, {
+      jsonBody: { toMemberId },
+    });
+    if (!result.ok) {
+      return result;
+    }
+    if (!isRecord(result.data)) {
+      return INVALID_RESPONSE('拍一拍响应结构不合法');
+    }
+    const pokeId = typeof result.data.pokeId === 'string' ? result.data.pokeId : '';
+    const pokeDate = typeof result.data.pokeDate === 'string' ? result.data.pokeDate : '';
+    if (pokeId.length === 0 || pokeDate.length === 0) {
+      return INVALID_RESPONSE('拍一拍响应结构不合法');
+    }
+    return { ok: true, status: result.status, data: { ok: true, pokeId, pokeDate } };
+  }
+
+  /** `POST /api/v1/club/pokes/read`。 */
+  async markPokesRead(
+    token: string,
+    upToCreatedAtMs?: number,
+  ): Promise<ClubApiResult<{ ok: true; markedCount: number }>> {
+    const body: Record<string, number> =
+      upToCreatedAtMs !== undefined ? { upToCreatedAtMs } : {};
+    const result = await this.requestJson('/api/v1/club/pokes/read', 'POST', token, {
+      jsonBody: body,
+    });
+    if (!result.ok) {
+      return result;
+    }
+    if (!isRecord(result.data)) {
+      return INVALID_RESPONSE('拍一拍已读响应结构不合法');
+    }
+    const markedCount =
+      typeof result.data.markedCount === 'number' && Number.isFinite(result.data.markedCount)
+        ? result.data.markedCount
+        : 0;
+    return { ok: true, status: result.status, data: { ok: true, markedCount } };
+  }
+
+  /** `POST /api/v1/club/checkins/:checkinId/like`。 */
+  async toggleCheckinLike(
+    token: string,
+    checkinId: string,
+    liked: boolean,
+  ): Promise<ClubApiResult<{ ok: true; checkinId: string; liked: boolean; likeCount: number }>> {
+    const result = await this.requestJson(
+      `/api/v1/club/checkins/${encodeURIComponent(checkinId)}/like`,
+      'POST',
+      token,
+      { jsonBody: { liked } },
+    );
+    if (!result.ok) {
+      return result;
+    }
+    if (!isRecord(result.data)) {
+      return INVALID_RESPONSE('打卡点赞响应结构不合法');
+    }
+    const returnedId = typeof result.data.checkinId === 'string' ? result.data.checkinId : checkinId;
+    const returnedLiked = result.data.liked === true;
+    const likeCount =
+      typeof result.data.likeCount === 'number' && Number.isFinite(result.data.likeCount)
+        ? result.data.likeCount
+        : 0;
+    return {
+      ok: true,
+      status: result.status,
+      data: { ok: true, checkinId: returnedId, liked: returnedLiked, likeCount },
+    };
+  }
+
+  /** `GET /api/v1/club/books/:packId/highlights`。 */
+  async bookPeerHighlights(
+    token: string,
+    packId: string,
+  ): Promise<
+    ClubApiResult<{ ok: true; packId: string; highlights: readonly ClubPeerHighlight[] }>
+  > {
+    const result = await this.requestJson(
+      `/api/v1/club/books/${encodeURIComponent(packId)}/highlights`,
+      'GET',
+      token,
+    );
+    if (!result.ok) {
+      return result;
+    }
+    if (!isRecord(result.data) || !Array.isArray(result.data.highlights)) {
+      return INVALID_RESPONSE('亲友划线响应结构不合法');
+    }
+    const highlights: ClubPeerHighlight[] = [];
+    for (const raw of result.data.highlights) {
+      const item = parsePeerHighlight(raw);
+      if (item === null) {
+        return INVALID_RESPONSE('亲友划线响应结构不合法');
+      }
+      highlights.push(item);
+    }
+    return {
+      ok: true,
+      status: result.status,
+      data: {
+        ok: true,
+        packId: typeof result.data.packId === 'string' ? result.data.packId : packId,
+        highlights,
+      },
+    };
+  }
+
+  /** `POST /api/v1/admin/sprints`（院长发起周末冲榜赛）。 */
+  async createAdminSprint(
+    token: string,
+    input: CreateAdminSprintInput,
+  ): Promise<ClubApiResult<{ ok: true; sprint: SprintEventSummary }>> {
+    const body: Record<string, unknown> = { packId: input.packId };
+    if (input.title !== undefined) body.title = input.title;
+    if (input.windowStartMs !== undefined) body.windowStartMs = input.windowStartMs;
+    if (input.windowEndMs !== undefined) body.windowEndMs = input.windowEndMs;
+    if (input.questionIds !== undefined) body.questionIds = [...input.questionIds];
+    const result = await this.requestJson('/api/v1/admin/sprints', 'POST', token, {
+      jsonBody: body,
+    });
+    if (!result.ok) {
+      return result;
+    }
+    if (!isRecord(result.data)) {
+      return INVALID_RESPONSE('发起冲榜赛响应结构不合法');
+    }
+    const sprint = parseSprintEvent(result.data.sprint);
+    if (sprint === null) {
+      return INVALID_RESPONSE('发起冲榜赛响应结构不合法');
+    }
+    return { ok: true, status: result.status, data: { ok: true, sprint } };
+  }
+
+  /** `GET /api/v1/sprints/current`。 */
+  async currentSprint(token: string): Promise<ClubApiResult<SprintCurrentResponse>> {
+    const result = await this.requestJson('/api/v1/sprints/current', 'GET', token);
+    if (!result.ok) {
+      return result;
+    }
+    const parsed = parseSprintCurrent(result.status, result.data);
+    return parsed ?? INVALID_RESPONSE('冲榜赛响应结构不合法');
+  }
+
+  /** `POST /api/v1/sprints/:sprintId/start`。 */
+  async startSprint(
+    token: string,
+    sprintId: string,
+  ): Promise<ClubApiResult<SprintStartResponse>> {
+    const result = await this.requestJson(
+      `/api/v1/sprints/${encodeURIComponent(sprintId)}/start`,
+      'POST',
+      token,
+      { jsonBody: {} },
+    );
+    if (!result.ok) {
+      return result;
+    }
+    const parsed = parseSprintStart(result.status, result.data);
+    return parsed ?? INVALID_RESPONSE('开启冲榜赛响应结构不合法');
+  }
+
+  /** `POST /api/v1/sprints/:sprintId/submit`。 */
+  async submitSprint(
+    token: string,
+    sprintId: string,
+    input: { readonly answers: readonly SprintAnswerInput[]; readonly clientElapsedSeconds?: number },
+  ): Promise<ClubApiResult<SprintSubmitResponse>> {
+    const body: Record<string, unknown> = { answers: input.answers };
+    if (input.clientElapsedSeconds !== undefined) {
+      body.clientElapsedSeconds = input.clientElapsedSeconds;
+    }
+    const result = await this.requestJson(
+      `/api/v1/sprints/${encodeURIComponent(sprintId)}/submit`,
+      'POST',
+      token,
+      { jsonBody: body },
+    );
+    if (!result.ok) {
+      return result;
+    }
+    const parsed = parseSprintSubmit(result.status, result.data);
+    return parsed ?? INVALID_RESPONSE('交卷响应结构不合法');
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* 新增响应的宽容解析                                                  */
+/* ------------------------------------------------------------------ */
+
+function finiteNumberOrZero(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : 0;
+}
+
+function parseClubLeaderboardEntry(raw: unknown): ClubLeaderboardEntry | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  if (
+    typeof raw.memberId !== 'string' ||
+    raw.memberId.length === 0 ||
+    typeof raw.displayName !== 'string'
+  ) {
+    return null;
+  }
+  const latestRaw = raw.latestReading;
+  let latestReading: ClubLeaderboardEntry['latestReading'] = null;
+  if (isRecord(latestRaw) && typeof latestRaw.bookKey === 'string') {
+    latestReading = {
+      bookKey: latestRaw.bookKey,
+      title: typeof latestRaw.title === 'string' ? latestRaw.title : null,
+      resetEpoch: finiteNumberOrZero(latestRaw.resetEpoch),
+      chapterIndex: finiteNumberOrZero(latestRaw.chapterIndex),
+      paragraphIndex: finiteNumberOrZero(latestRaw.paragraphIndex),
+      updatedAtMs: finiteNumberOrZero(latestRaw.updatedAtMs),
+    };
+  }
+  return {
+    rank: finiteNumberOrZero(raw.rank),
+    memberId: raw.memberId,
+    displayName: raw.displayName,
+    avatarHue: finiteNumberOrZero(raw.avatarHue),
+    role: typeof raw.role === 'string' ? raw.role : 'member',
+    dailyPoints: finiteNumberOrZero(raw.dailyPoints),
+    sprintBonusPoints: finiteNumberOrZero(raw.sprintBonusPoints),
+    totalPoints: finiteNumberOrZero(raw.totalPoints),
+    studyDayCount: finiteNumberOrZero(raw.studyDayCount),
+    latestReading,
+    pokedTodayByMe: raw.pokedTodayByMe === true,
+  };
+}
+
+function parseClubFeedItem(raw: unknown): ClubFeedItem | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  if (
+    typeof raw.checkinId !== 'string' ||
+    raw.checkinId.length === 0 ||
+    typeof raw.memberId !== 'string' ||
+    raw.memberId.length === 0
+  ) {
+    return null;
+  }
+  return {
+    checkinId: raw.checkinId,
+    memberId: raw.memberId,
+    displayName: typeof raw.displayName === 'string' ? raw.displayName : '',
+    avatarHue: finiteNumberOrZero(raw.avatarHue),
+    actionId: typeof raw.actionId === 'string' ? raw.actionId : '',
+    bookId: typeof raw.bookId === 'string' ? raw.bookId : null,
+    title: typeof raw.title === 'string' ? raw.title : null,
+    note: typeof raw.note === 'string' ? raw.note : null,
+    scoringDate: typeof raw.scoringDate === 'string' ? raw.scoringDate : '',
+    createdAtMs: finiteNumberOrZero(raw.createdAtMs),
+    likeCount: finiteNumberOrZero(raw.likeCount),
+    likedByMe: raw.likedByMe === true,
+  };
+}
+
+function parseClubUnreadPoke(raw: unknown): ClubUnreadPoke | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  if (typeof raw.pokeId !== 'string' || typeof raw.fromMemberId !== 'string') {
+    return null;
+  }
+  return {
+    pokeId: raw.pokeId,
+    fromMemberId: raw.fromMemberId,
+    displayName: typeof raw.displayName === 'string' ? raw.displayName : '',
+    avatarHue: finiteNumberOrZero(raw.avatarHue),
+    pokeDate: typeof raw.pokeDate === 'string' ? raw.pokeDate : '',
+    createdAtMs: finiteNumberOrZero(raw.createdAtMs),
+  };
+}
+
+function parseClubOverview(status: number, data: unknown): ClubApiResult<ClubOverviewData> | null {
+  if (!isRecord(data) || !Array.isArray(data.leaderboard) || !Array.isArray(data.feed)) {
+    return null;
+  }
+  const leaderboard: ClubLeaderboardEntry[] = [];
+  for (const raw of data.leaderboard) {
+    const entry = parseClubLeaderboardEntry(raw);
+    if (entry === null) {
+      return null;
+    }
+    leaderboard.push(entry);
+  }
+  const feed: ClubFeedItem[] = [];
+  for (const raw of data.feed) {
+    const item = parseClubFeedItem(raw);
+    if (item === null) {
+      return null;
+    }
+    feed.push(item);
+  }
+  const unreadPokes: ClubUnreadPoke[] = [];
+  if (Array.isArray(data.unreadPokes)) {
+    for (const raw of data.unreadPokes) {
+      const poke = parseClubUnreadPoke(raw);
+      if (poke === null) {
+        return null;
+      }
+      unreadPokes.push(poke);
+    }
+  }
+  return {
+    ok: true,
+    status,
+    data: {
+      ok: true,
+      clubName: typeof data.clubName === 'string' ? data.clubName : null,
+      weekStart: typeof data.weekStart === 'string' ? data.weekStart : '',
+      isFrozen: data.isFrozen === true,
+      serverNowMs: finiteNumberOrZero(data.serverNowMs),
+      shanghaiDate: typeof data.shanghaiDate === 'string' ? data.shanghaiDate : '',
+      leaderboard,
+      feed,
+      unreadPokes,
+      unreadPokeCount: finiteNumberOrZero(data.unreadPokeCount),
+    },
+  };
+}
+
+function parsePeerHighlight(raw: unknown): ClubPeerHighlight | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  if (
+    typeof raw.highlightId !== 'string' ||
+    raw.highlightId.length === 0 ||
+    typeof raw.memberId !== 'string' ||
+    raw.memberId.length === 0 ||
+    typeof raw.chapterContentHash !== 'string'
+  ) {
+    return null;
+  }
+  return {
+    highlightId: raw.highlightId,
+    memberId: raw.memberId,
+    displayName: typeof raw.displayName === 'string' ? raw.displayName : '',
+    avatarHue: finiteNumberOrZero(raw.avatarHue),
+    packId: typeof raw.packId === 'string' ? raw.packId : '',
+    packVersion:
+      typeof raw.packVersion === 'number' && Number.isFinite(raw.packVersion)
+        ? raw.packVersion
+        : null,
+    chapterIndex: finiteNumberOrZero(raw.chapterIndex),
+    paragraphIndex: finiteNumberOrZero(raw.paragraphIndex),
+    chapterContentHash: raw.chapterContentHash,
+    quote: typeof raw.quote === 'string' ? raw.quote : '',
+    userNote: typeof raw.userNote === 'string' ? raw.userNote : null,
+    updatedAtMs: finiteNumberOrZero(raw.updatedAtMs),
+  };
+}
+
+function parseSprintEvent(raw: unknown): SprintEventSummary | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  if (typeof raw.id !== 'string' || raw.id.length === 0) {
+    return null;
+  }
+  return {
+    id: raw.id,
+    title: typeof raw.title === 'string' ? raw.title : '',
+    packId: typeof raw.packId === 'string' ? raw.packId : '',
+    packVersion: finiteNumberOrZero(raw.packVersion),
+    bookTitle: typeof raw.bookTitle === 'string' ? raw.bookTitle : '',
+    windowStartMs: finiteNumberOrZero(raw.windowStartMs),
+    windowEndMs: finiteNumberOrZero(raw.windowEndMs),
+    awardWeekStart: typeof raw.awardWeekStart === 'string' ? raw.awardWeekStart : '',
+    settledAtMs:
+      typeof raw.settledAtMs === 'number' && Number.isFinite(raw.settledAtMs)
+        ? raw.settledAtMs
+        : null,
+    createdAtMs: finiteNumberOrZero(raw.createdAtMs),
+  };
+}
+
+function parseSprintQuestion(raw: unknown): SprintQuestion | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  if (
+    typeof raw.id !== 'string' ||
+    raw.id.length === 0 ||
+    (raw.type !== 'single_choice' && raw.type !== 'true_false') ||
+    typeof raw.prompt !== 'string'
+  ) {
+    return null;
+  }
+  const question: {
+    id: string;
+    type: 'single_choice' | 'true_false';
+    prompt: string;
+    options?: readonly string[];
+    chapterIndex?: number | null;
+    correctOptionIndex?: number;
+    correctBoolean?: boolean;
+    referenceAnswer?: string;
+    explanation?: string;
+    evidenceQuote?: string;
+  } = {
+    id: raw.id,
+    type: raw.type,
+    prompt: raw.prompt,
+  };
+  if (Array.isArray(raw.options) && raw.options.every((item) => typeof item === 'string')) {
+    question.options = raw.options as string[];
+  }
+  if (typeof raw.chapterIndex === 'number' && Number.isFinite(raw.chapterIndex)) {
+    question.chapterIndex = raw.chapterIndex;
+  } else if (raw.chapterIndex === null) {
+    question.chapterIndex = null;
+  }
+  if (typeof raw.correctOptionIndex === 'number' && Number.isFinite(raw.correctOptionIndex)) {
+    question.correctOptionIndex = raw.correctOptionIndex;
+  }
+  if (typeof raw.correctBoolean === 'boolean') {
+    question.correctBoolean = raw.correctBoolean;
+  }
+  if (typeof raw.referenceAnswer === 'string') question.referenceAnswer = raw.referenceAnswer;
+  if (typeof raw.explanation === 'string') question.explanation = raw.explanation;
+  if (typeof raw.evidenceQuote === 'string') question.evidenceQuote = raw.evidenceQuote;
+  return question;
+}
+
+function parseSprintSubmission(raw: unknown): SprintSubmissionView | null {
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const questions: SprintQuestion[] = [];
+  if (Array.isArray(raw.questions)) {
+    for (const q of raw.questions) {
+      const parsed = parseSprintQuestion(q);
+      if (parsed === null) {
+        return null;
+      }
+      questions.push(parsed);
+    }
+  }
+  return {
+    answeredAtMs: finiteNumberOrZero(raw.answeredAtMs),
+    answers: Array.isArray(raw.answers)
+      ? raw.answers.filter((item): item is Record<string, unknown> => isRecord(item))
+      : [],
+    correctCount: finiteNumberOrZero(raw.correctCount),
+    effectiveElapsedSec: finiteNumberOrZero(raw.effectiveElapsedSec),
+    score: finiteNumberOrZero(raw.score),
+    eligibleForLeaderboard: raw.eligibleForLeaderboard === true,
+    rank: typeof raw.rank === 'number' && Number.isFinite(raw.rank) ? raw.rank : null,
+    bonusPoints: finiteNumberOrZero(raw.bonusPoints),
+    questions,
+  };
+}
+
+function parseSprintLeaderboard(raw: unknown): SprintLeaderboardEntry[] | null {
+  if (!Array.isArray(raw)) {
+    return null;
+  }
+  const entries: SprintLeaderboardEntry[] = [];
+  for (const item of raw) {
+    if (!isRecord(item) || typeof item.memberId !== 'string') {
+      return null;
+    }
+    entries.push({
+      rank: finiteNumberOrZero(item.rank),
+      memberId: item.memberId,
+      displayName: typeof item.displayName === 'string' ? item.displayName : '',
+      avatarHue: finiteNumberOrZero(item.avatarHue),
+      score: finiteNumberOrZero(item.score),
+      correctCount: finiteNumberOrZero(item.correctCount),
+      effectiveElapsedSec: finiteNumberOrZero(item.effectiveElapsedSec),
+      bonusPoints: finiteNumberOrZero(item.bonusPoints),
+    });
+  }
+  return entries;
+}
+
+function parseSprintCurrent(status: number, data: unknown): ClubApiResult<SprintCurrentResponse> | null {
+  if (!isRecord(data) || typeof data.ok !== 'boolean') {
+    return null;
+  }
+  const sprint = data.sprint === null || data.sprint === undefined ? null : parseSprintEvent(data.sprint);
+  if (data.sprint !== null && data.sprint !== undefined && sprint === null) {
+    return null;
+  }
+  const questions: SprintQuestion[] = [];
+  if (Array.isArray(data.questions)) {
+    for (const q of data.questions) {
+      const parsed = parseSprintQuestion(q);
+      if (parsed === null) {
+        return null;
+      }
+      questions.push(parsed);
+    }
+  }
+  const leaderboard = parseSprintLeaderboard(data.leaderboard ?? []);
+  if (leaderboard === null) {
+    return null;
+  }
+  let timer: SprintTimerInfo | null = null;
+  if (isRecord(data.timer)) {
+    timer = {
+      startedAtMs: finiteNumberOrZero(data.timer.startedAtMs),
+      deadlineMs: finiteNumberOrZero(data.timer.deadlineMs),
+      remainingMs: finiteNumberOrZero(data.timer.remainingMs),
+    };
+  }
+  const stateRaw = data.memberState;
+  const memberState: SprintMemberState | null =
+    stateRaw === 'not_started' ||
+    stateRaw === 'in_progress' ||
+    stateRaw === 'submitted' ||
+    stateRaw === 'missed'
+      ? stateRaw
+      : null;
+  const rewardsRaw = isRecord(data.rewards) ? data.rewards : {};
+  const rulesRaw = isRecord(data.rules) ? data.rules : {};
+  return {
+    ok: true,
+    status,
+    data: {
+      ok: true,
+      serverNowMs: finiteNumberOrZero(data.serverNowMs),
+      sprint,
+      memberState,
+      submission: parseSprintSubmission(data.submission),
+      questions,
+      timer,
+      leaderboard,
+      rewards: {
+        first: finiteNumberOrZero(rewardsRaw.first),
+        second: finiteNumberOrZero(rewardsRaw.second),
+        third: finiteNumberOrZero(rewardsRaw.third),
+      },
+      rules: {
+        questionCount: finiteNumberOrZero(rulesRaw.questionCount),
+        baseSeconds: finiteNumberOrZero(rulesRaw.baseSeconds),
+        graceSeconds: finiteNumberOrZero(rulesRaw.graceSeconds),
+      },
+    },
+  };
+}
+
+function parseSprintStart(status: number, data: unknown): ClubApiResult<SprintStartResponse> | null {
+  if (!isRecord(data)) {
+    return null;
+  }
+  const sprint = parseSprintEvent(data.sprint);
+  if (sprint === null) {
+    return null;
+  }
+  const questions: SprintQuestion[] = [];
+  if (Array.isArray(data.questions)) {
+    for (const q of data.questions) {
+      const parsed = parseSprintQuestion(q);
+      if (parsed === null) {
+        return null;
+      }
+      questions.push(parsed);
+    }
+  }
+  return {
+    ok: true,
+    status,
+    data: {
+      ok: true,
+      alreadySubmitted: data.alreadySubmitted === true,
+      serverNowMs: finiteNumberOrZero(data.serverNowMs),
+      sprint,
+      startedAtMs: finiteNumberOrZero(data.startedAtMs),
+      deadlineMs: finiteNumberOrZero(data.deadlineMs),
+      remainingMs: finiteNumberOrZero(data.remainingMs),
+      questions,
+      submission: parseSprintSubmission(data.submission),
+    },
+  };
+}
+
+function parseSprintSubmit(status: number, data: unknown): ClubApiResult<SprintSubmitResponse> | null {
+  if (!isRecord(data)) {
+    return null;
+  }
+  const sprint = parseSprintEvent(data.sprint);
+  if (sprint === null) {
+    return null;
+  }
+  const leaderboard = parseSprintLeaderboard(data.leaderboard ?? []);
+  if (leaderboard === null) {
+    return null;
+  }
+  return {
+    ok: true,
+    status,
+    data: {
+      ok: true,
+      alreadySubmitted: data.alreadySubmitted === true,
+      serverNowMs: finiteNumberOrZero(data.serverNowMs),
+      sprint,
+      submission: parseSprintSubmission(data.submission),
+      leaderboard,
+    },
+  };
 }

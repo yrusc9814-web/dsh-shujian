@@ -48,10 +48,16 @@ export function localDateOf(date: Date = new Date()): string {
 export async function writeBookActionCheckin(
   driver: SqliteDriver,
   note: string,
-  options: { readonly nowMs?: number; readonly localDate?: string } = {},
+  options: {
+    readonly nowMs?: number;
+    readonly localDate?: string;
+    /** 可选分享到书院动态，缺省 false（既有调用方 100% 兼容）。 */
+    readonly sharedToClub?: boolean;
+  } = {},
 ): Promise<CheckinWriteResult> {
   const trimmed = note.trim();
   const localDate = options.localDate ?? localDateOf(new Date(options.nowMs ?? Date.now()));
+  const sharedToClub = options.sharedToClub === true;
   const cap = DAILY_SCORE_CAPS.action_checkin;
   return executeAtomicSyncWrite(
     driver,
@@ -72,20 +78,21 @@ export async function writeBookActionCheckin(
           actionId: BOOK_ACTION_ID,
           title: '书见于行',
           ...(trimmed.length > 0 ? { note: trimmed } : {}),
-          sharedToClub: false,
+          sharedToClub,
         },
       });
       await tx.run(
         `INSERT INTO action_checkins (
            client_event_id, local_seq, action_id, title, note,
            shared_to_club, local_date, historical, created_at_ms
-         ) VALUES (?, ?, ?, ?, ?, 0, ?, 0, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`,
         [
           event.clientEventId,
           localSeq,
           BOOK_ACTION_ID,
           '书见于行',
           trimmed.length > 0 ? trimmed : null,
+          sharedToClub ? 1 : 0,
           localDate,
           nowMs,
         ],
