@@ -7,6 +7,7 @@
 import { parseAndNormalizeBookPack } from '@glint/core/book-pack';
 import { Hono } from 'hono';
 
+import { resolveBookPacksStore } from './d1-pack-store';
 import { errorResponse, sha256HexBytes } from './http';
 import type { AppEnv } from './types';
 
@@ -52,7 +53,7 @@ export function createPackRoutes() {
 
   // -- GET /packs/manifest（先注册，避免与 /:packId 冲突）------------------------
   packs.get('/manifest', async (c) => {
-    const bucket = c.env.BOOK_PACKS;
+    const bucket = resolveBookPacksStore(c.env);
     if (bucket === undefined) {
       return storageMissing();
     }
@@ -82,7 +83,7 @@ export function createPackRoutes() {
     if (!isSafePackId(packId)) {
       return errorResponse(400, 'import.glint_json_invalid');
     }
-    const bucket = c.env.BOOK_PACKS;
+    const bucket = resolveBookPacksStore(c.env);
     if (bucket === undefined) {
       return storageMissing();
     }
@@ -118,7 +119,7 @@ export function createAdminPackRoutes() {
     if (!isSafePackId(packId)) {
       return errorResponse(400, 'import.glint_json_invalid');
     }
-    const bucket = c.env.BOOK_PACKS;
+    const bucket = resolveBookPacksStore(c.env);
     if (bucket === undefined) {
       return storageMissing();
     }

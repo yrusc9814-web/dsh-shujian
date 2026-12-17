@@ -11,12 +11,11 @@ alias = { "zod" = "./src/zod-lite.ts" }
 [observability]
 enabled = true
 
+[vars]
+BOOK_PACKS_BACKEND = "d1"
+
 [[d1_databases]]
 binding = "DB"
 database_name = "glint-club-db"
-database_id = "00000000-0000-0000-0000-000000000000"
+database_id = "88fd40f6-8d69-4dbc-b6f9-81adfdcd18e2"
 migrations_dir = "migrations"
-
-[[r2_buckets]]
-binding = "BOOK_PACKS"
-bucket_name = "glint-book-packs"

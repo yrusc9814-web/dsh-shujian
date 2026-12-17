@@ -73,6 +73,7 @@ interface ProcessWithBuiltins {
 
 interface NodeFsModule {
   readFileSync(path: string, encoding: 'utf8'): string;
+  readdirSync(path: string, options: { encoding: 'utf8' }): string[];
 }
 
 interface NodePathModule {
@@ -103,7 +104,11 @@ function readCloudMigrationSql(): string {
   const url = loadBuiltin<NodeUrlModule>('node:url');
   const here = url.fileURLToPath(import.meta.url);
   const migrationsDir = path.resolve(path.dirname(here), '../../../../cloud/migrations');
-  return ['0001_club_auth.sql', '0002_sync_club_packs.sql', '0003_sprints.sql']
+  // 按文件名顺序加载全部迁移（新增迁移无需改这里，避免漏加载）。
+  return fs
+    .readdirSync(migrationsDir, { encoding: 'utf8' })
+    .filter((file) => file.endsWith('.sql'))
+    .sort()
     .map((file) => fs.readFileSync(path.resolve(migrationsDir, file), 'utf8'))
     .join('\n');
 }

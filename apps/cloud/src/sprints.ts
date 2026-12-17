@@ -24,6 +24,7 @@ import {
 } from '@glint/core/scoring';
 import { Hono } from 'hono';
 
+import { resolveBookPacksStore } from './d1-pack-store';
 import { errorResponse, readJsonBody } from './http';
 import type { AppEnv } from './types';
 
@@ -697,7 +698,7 @@ export function createAdminSprintRoutes() {
     const nowMs = c.var.now();
     const creatorMemberId = c.get('authMemberId');
     const db = c.env.DB;
-    const bucket = c.env.BOOK_PACKS;
+    const bucket = resolveBookPacksStore(c.env);
     if (bucket === undefined) {
       return Response.json({ ok: false, errorCode: 'sync.failed_retry', message: '书包存储未配置。' }, { status: 503 });
     }
@@ -750,7 +751,7 @@ export function createAdminSprintRoutes() {
       );
     }
 
-    // 从 R2 读取书包并解析。
+    // 从书包存储（R2 或 D1 分块）读取书包并解析。
     const object = await bucket.get('packs/' + packId + '.glint.json');
     if (object === null) {
       return errorResponse(404, 'import.corrupted_file');

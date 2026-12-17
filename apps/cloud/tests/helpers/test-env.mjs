@@ -33,7 +33,7 @@ export function readMigrationSql() {
  * seeded with the full migration set, plus a `createCloudApp` bound to it.
  *
  * @param {(ms: number) => number} now injected clock
- * @param {{ bootstrapSecret?: string, bookPacks?: unknown }} [options]
+ * @param {{ bootstrapSecret?: string, bookPacks?: unknown, bookPacksBackend?: string }} [options]
  */
 export function createTestEnv(now, options = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'glint-cloud-test-'));
@@ -59,6 +59,8 @@ export function createTestEnv(now, options = {}) {
       BOOTSTRAP_ADMIN_SECRET: options.bootstrapSecret ?? '',
       // 仅在显式传入书包存储时绑定 BOOK_PACKS（未传入时保持 503 场景可测）。
       ...(options.bookPacks !== undefined ? { BOOK_PACKS: options.bookPacks } : {}),
+      // 仅在显式传入后端选择时设置 BOOK_PACKS_BACKEND（未传入时保持未配置 503 场景可测）。
+      ...(options.bookPacksBackend !== undefined ? { BOOK_PACKS_BACKEND: options.bookPacksBackend } : {}),
     },
     close() {
       db.close();

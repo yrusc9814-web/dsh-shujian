@@ -10,6 +10,8 @@ export interface CloudEnv {
   DB: D1Database;
   /** 书包对象存储（T-M4-B2 书包 API 使用；未配置时书包路由 503）。 */
   BOOK_PACKS?: R2Bucket;
+  /** 书包存储后端选择（T-M4-B5b）：`'d1'` 表示用 D1 分块存储替代 R2；仅在未绑定 BOOK_PACKS 时生效。 */
+  BOOK_PACKS_BACKEND?: string;
   /** 建院密钥；未配置 / 为空时 bootstrap 一律 403。 */
   BOOTSTRAP_ADMIN_SECRET?: string;
 }
