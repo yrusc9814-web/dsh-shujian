@@ -618,7 +618,7 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
         showPillToast({
           message: `《${baseName(payload.fileName)}》已收入书房`,
           kind: 'checkin',
-          points: '+1 册',
+          points: '+1 本',
         });
         await refresh();
         notifyCatalogChanged();
@@ -779,7 +779,7 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
         showPillToast({
           message: `《${displayName}》已收入书房`,
           kind: 'checkin',
-          points: '+1 册',
+          points: '+1 本',
         });
         await refresh();
         notifyCatalogChanged();

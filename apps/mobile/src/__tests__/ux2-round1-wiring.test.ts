@@ -62,6 +62,26 @@ describe('C2 导入里的题包收进「高级导入」', () => {
     expect(primaryBlock).toContain("kind: 'article'");
     expect(primaryBlock).not.toContain("kind: 'pack'");
   });
+
+  it('收起态「高级导入」副标题不露出题包 / .glint.json', () => {
+    const toggleStart = source.indexOf('title="高级导入"');
+    const expandedListStart = source.indexOf('{advancedImportOpen', toggleStart);
+    expect(toggleStart).toBeGreaterThan(-1);
+    expect(expandedListStart).toBeGreaterThan(toggleStart);
+    const toggleBlock = source.slice(toggleStart, expandedListStart);
+    expect(toggleBlock).toContain('meta="完整书包升级、绑定本地书等进阶功能"');
+    expect(toggleBlock).not.toContain('题包');
+    expect(toggleBlock).not.toContain('.glint.json');
+  });
+});
+
+describe('C2b 建书成功提示量词统一为「本」', () => {
+  const source = readSource('../library/use-library.ts');
+
+  it('建书 toast 的 points 为 +1 本，不再出现 +1 册', () => {
+    expect(source).toContain("points: '+1 本'");
+    expect(source).not.toContain("points: '+1 册'");
+  });
 });
 
 describe('C3 情境对练隐藏 UI 入口但保留代码', () => {

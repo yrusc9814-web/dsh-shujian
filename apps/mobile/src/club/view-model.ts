@@ -66,7 +66,7 @@ export function describeJoinQueueCopy(pendingOutboxCount: number): string {
       ? pendingOutboxCount
       : 0;
   return pending > 0
-    ? `${pending} 条本地学习记录已妥善保存，加入书院后自动无损同步`
+    ? `${pending} 条学习记录已保存在本机，加入书院后会自动同步`
     : '本机暂无待同步记录，加入书院后会自动与云端对齐';
 }
 

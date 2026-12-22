@@ -144,7 +144,7 @@ export function summarizeSyncStatus(input: {
   const acked = toNonNegativeInt(input.ackedEventCount);
   return {
     queueLabel:
-      pending > 0 ? `${pending} 条本地记录待同步` : `${acked} 条记录已在本机妥善保存`,
+      pending > 0 ? `${pending} 条记录等待同步` : `${acked} 条记录已在本机妥善保存`,
   };
 }
 
@@ -184,7 +184,7 @@ export function describeClubSyncStatusLine(status: {
 }): string {
   const pending = toNonNegativeInt(status.pendingOutboxCount);
   if (!status.hasToken || status.member === null) {
-    return pending > 0 ? `单机离线模式 · ${pending} 条待同步` : '单机离线模式';
+    return pending > 0 ? `离线使用中 · ${pending} 条记录待同步` : '离线使用中';
   }
   return `已绑定书院 · ${describeClubRoleLabel(status.member.role)}`;
 }
@@ -205,7 +205,7 @@ export type SettingsSyncRowKey = (typeof SETTINGS_SYNC_ROW_KEYS)[number];
 export const SETTINGS_SYNC_ROW_TITLES: Readonly<
   Record<SettingsSyncRowKey, string>
 > = Object.freeze({
-  queue: '待同步队列',
+  queue: '待同步记录',
 });
 
 /**

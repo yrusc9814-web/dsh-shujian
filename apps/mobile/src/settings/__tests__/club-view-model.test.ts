@@ -82,7 +82,7 @@ describe('describeClubSyncStatusLine', () => {
         pendingOutboxCount: 0,
         member: { role: 'admin' },
       }),
-    ).toBe('单机离线模式');
+    ).toBe('离线使用中');
   });
 
   it('未绑定（成员为 null）回落单机模式', () => {
@@ -92,7 +92,7 @@ describe('describeClubSyncStatusLine', () => {
         pendingOutboxCount: 0,
         member: null,
       }),
-    ).toBe('单机离线模式');
+    ).toBe('离线使用中');
   });
 
   it('未绑定但有待同步记录时附条数', () => {
@@ -102,7 +102,7 @@ describe('describeClubSyncStatusLine', () => {
         pendingOutboxCount: 5,
         member: null,
       }),
-    ).toBe('单机离线模式 · 5 条待同步');
+    ).toBe('离线使用中 · 5 条记录待同步');
   });
 
   it('非法待同步计数回落 0', () => {
@@ -112,13 +112,13 @@ describe('describeClubSyncStatusLine', () => {
         pendingOutboxCount: Number.NaN,
         member: null,
       }),
-    ).toBe('单机离线模式');
+    ).toBe('离线使用中');
     expect(
       describeClubSyncStatusLine({
         hasToken: false,
         pendingOutboxCount: -3,
         member: null,
       }),
-    ).toBe('单机离线模式');
+    ).toBe('离线使用中');
   });
 });

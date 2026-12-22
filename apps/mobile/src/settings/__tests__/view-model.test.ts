@@ -137,7 +137,7 @@ describe('summarizeSyncStatus', () => {
       ackedEventCount: 12,
     });
     expect(summary).toEqual({
-      queueLabel: '3 条本地记录待同步',
+      queueLabel: '3 条记录等待同步',
     });
   });
 

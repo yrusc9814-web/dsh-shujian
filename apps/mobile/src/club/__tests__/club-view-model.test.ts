@@ -302,7 +302,7 @@ describe('formatInviteExpiry / formatTransferCodeHint / describeJoinQueueCopy', 
   });
 
   it('待同步条数文案', () => {
-    expect(describeJoinQueueCopy(3)).toBe('3 条本地学习记录已妥善保存，加入书院后自动无损同步');
+    expect(describeJoinQueueCopy(3)).toBe('3 条学习记录已保存在本机，加入书院后会自动同步');
     expect(describeJoinQueueCopy(0)).toBe('本机暂无待同步记录，加入书院后会自动与云端对齐');
     expect(describeJoinQueueCopy(-1)).toBe('本机暂无待同步记录，加入书院后会自动与云端对齐');
   });

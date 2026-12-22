@@ -981,7 +981,7 @@ export const MultiDetentSpringSheet = forwardRef<
               })}
               <StateRow
                 title="高级导入"
-                meta="题包 (.glint.json) · 完整书包升级或绑定本地书"
+                meta="完整书包升级、绑定本地书等进阶功能"
                 leading={<GlyphTile icon={FileJson} accessibilityLabel="高级导入" />}
                 showDivider={advancedImportOpen}
                 onPress={() => {

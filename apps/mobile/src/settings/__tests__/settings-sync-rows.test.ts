@@ -15,19 +15,19 @@ import {
 } from '../view-model';
 
 describe('SETTINGS_SYNC_ROW_KEYS', () => {
-  it('只保留待同步队列一行', () => {
+  it('只保留待同步记录一行', () => {
     expect(SETTINGS_SYNC_ROW_KEYS).toEqual(['queue']);
-    expect(SETTINGS_SYNC_ROW_TITLES).toEqual({ queue: '待同步队列' });
+    expect(SETTINGS_SYNC_ROW_TITLES).toEqual({ queue: '待同步记录' });
   });
 });
 
 describe('buildSettingsSyncRows', () => {
-  it('输出待同步队列行，meta 与输入对应', () => {
+  it('输出待同步记录行，meta 与输入对应', () => {
     const rows = buildSettingsSyncRows({
-      queueLabel: '3 条本地记录待同步',
+      queueLabel: '3 条记录等待同步',
     });
     expect(rows).toEqual([
-      { key: 'queue', title: '待同步队列', meta: '3 条本地记录待同步' },
+      { key: 'queue', title: '待同步记录', meta: '3 条记录等待同步' },
     ]);
   });
 
@@ -38,7 +38,7 @@ describe('buildSettingsSyncRows', () => {
     });
     const rows = buildSettingsSyncRows({ queueLabel: summary.queueLabel });
     expect(rows).toHaveLength(1);
-    expect(rows[0]?.meta).toBe('2 条本地记录待同步');
+    expect(rows[0]?.meta).toBe('2 条记录等待同步');
   });
 });
 

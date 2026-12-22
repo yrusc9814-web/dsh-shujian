@@ -286,7 +286,7 @@ describe('设置页同步状态行', () => {
     const titles = rows.map((row) => row.title);
     expect(new Set(titles).size).toBe(titles.length);
     expect(titles).toEqual([SETTINGS_SYNC_ROW_TITLES.queue]);
-    expect(SETTINGS_SYNC_ROW_TITLES.queue).toBe('待同步队列');
+    expect(SETTINGS_SYNC_ROW_TITLES.queue).toBe('待同步记录');
   });
 
   it('源码断言：同步状态区走 buildSettingsSyncRows，不再出现本机设备', () => {
