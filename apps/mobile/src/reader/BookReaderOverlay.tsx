@@ -119,7 +119,17 @@ import {
   type ReaderPeerNoteItem,
 } from './reader-panels';
 import { resolveShareAvailability, SHARE_COPY } from './share-state';
-import { reconcileParagraphTargetAfterReload } from './reader-note-draft';
+import {
+  applyNoteDraftEdit,
+  initialNoteDraftState,
+  planParagraphNoteSave,
+  planParagraphShareToggle,
+  reconcileParagraphTargetAfterReload,
+  resetNoteDraftForTarget,
+  settleNoteDraftAfterSave,
+  syncNoteDraftFromUserNote,
+  type NoteDraftState,
+} from './reader-note-draft';
 import { shouldFlushReadingSeconds, listPendingSecondsBuckets, shouldRolloverReadingDate } from './reader-timer';
 
 /** 三档纸色展示顺序与中文标签。 */
@@ -385,6 +395,33 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
     );
     /** 段落操作面板当前目标（null 表示面板未打开）。 */
     const [paragraphTarget, setParagraphTarget] = useState<ReaderParagraphTarget | null>(null);
+    /**
+     * 段落面板想法输入框草稿（T-M5-UX1-FIX-A）。
+     *
+     * 草稿由阅读器（本组件）持有，而不是放在 `ParagraphActionsPanel` 的局部 state 里：
+     * 切换共享会触发「写库 → 重载本章批注 → 刷新 paragraphTarget → 面板按 key 重建」，
+     * 面板重建不再把输入框里还没保存的想法清空；保存时再与共享位一起落库。
+     */
+    const [noteDraft, setNoteDraft] = useState<NoteDraftState>(() => initialNoteDraftState(''));
+    /** 当前目标段落已落库的「我的想法」（未编辑时的回填源）。 */
+    const paragraphSavedNote =
+      paragraphTarget?.highlight?.notes.find((note) => note.source === 'user')?.body ?? '';
+
+    // 换章 / 换段：重置编辑标记并用当前目标的已落库想法重新初始化输入框。
+    useEffect(() => {
+      setNoteDraft((previous) => resetNoteDraftForTarget(previous, paragraphSavedNote));
+    }, [paragraphTarget?.chapterIndex, paragraphTarget?.paragraphIndex]);
+
+    // 同段落已落库想法异步到货（首屏读取 / 共享开关触发的重载）：用户没动过才自动补填，
+    // 用户亲手写过（edited）绝不覆盖——切共享绝不丢未保存的想法。
+    useEffect(() => {
+      setNoteDraft((previous) => syncNoteDraftFromUserNote(previous, paragraphSavedNote));
+    }, [paragraphSavedNote]);
+
+    /** 用户手写想法：写进阅读器级草稿（面板重建也不丢）。 */
+    const handleNoteChange = useCallback((next: string) => {
+      setNoteDraft((previous) => applyNoteDraftEdit(previous, next));
+    }, []);
     /** 批注面板范围（汇总 / 全部）。 */
     const [notesScope, setNotesScope] = useState<ChapterNotesScope>('summary');
     /** 划线写入 / 删除进行中（防止重复点按双写）。 */
@@ -887,20 +924,25 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
         });
         return;
       }
-      const nextShared = !(target.highlight?.sharedToClub ?? false);
+      // 共享位翻转；输入框里亲手写过且非空的未保存想法随共享位一起落库（绝不丢想法）。
+      const sharePatch = planParagraphShareToggle({
+        currentlyShared: target.highlight?.sharedToClub ?? false,
+        draft: noteDraft,
+      });
       void applyHighlight({
         isFavorite: target.highlight?.isFavorite ?? false,
-        sharedToClub: nextShared,
+        sharedToClub: sharePatch.sharedToClub,
+        ...(sharePatch.note === undefined ? {} : { note: sharePatch.note }),
       }).then((saved) => {
         if (!saved) {
           return;
         }
         showPillToast({
-          message: nextShared ? SHARE_COPY.toastOn : SHARE_COPY.toastOff,
-          kind: nextShared ? 'checkin' : 'poke',
+          message: sharePatch.sharedToClub ? SHARE_COPY.toastOn : SHARE_COPY.toastOff,
+          kind: sharePatch.sharedToClub ? 'checkin' : 'poke',
         });
       });
-    }, [applyHighlight, highlightBusy, isPreview, paragraphTarget, shareAvailability]);
+    }, [applyHighlight, highlightBusy, isPreview, noteDraft, paragraphTarget, shareAvailability]);
 
     /** 保存想法：空白即清空既有想法（划线保留）；全新且空想法不会凭空建划线。 */
     const handleSaveNote = useCallback(
@@ -913,21 +955,20 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
         if (guardChapterNotesNotReady()) {
           return;
         }
-        const trimmed = note.trim();
-        if (target.highlight === null && trimmed.length === 0) {
+        const plan = planParagraphNoteSave({ highlight: target.highlight, note });
+        if (plan.kind === 'close-empty') {
           updatePanel('none');
           return;
         }
-        void applyHighlight({
-          isFavorite: target.highlight?.isFavorite ?? false,
-          sharedToClub: target.highlight?.sharedToClub ?? false,
-          note: trimmed,
-        }).then((saved) => {
+        const { patch } = plan;
+        void applyHighlight(patch).then((saved) => {
           if (!saved) {
             return;
           }
+          // 保存成功后把草稿与落库值对齐；保存期间又改了输入框则保留新草稿。
+          setNoteDraft((previous) => settleNoteDraftAfterSave(previous, patch.note));
           showPillToast({
-            message: trimmed.length > 0 ? '想法已存好' : '已清空这段想法，划线保留着',
+            message: patch.note.length > 0 ? '想法已存好' : '已清空这段想法，划线保留着',
             kind: 'checkin',
           });
         });
@@ -969,6 +1010,10 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
               showPillToast({ message: '已删除这条划线与想法', kind: 'checkin' });
             }
             if (mountedRef.current) {
+              // 删除的目标若是当前段落面板，连同未保存的想法草稿一起清掉。
+              if (paragraphTarget?.highlight?.id === highlightId) {
+                setNoteDraft(initialNoteDraftState(''));
+              }
               setParagraphTarget(null);
               // 汇总面板保持打开，方便逐条清理；段落操作面板则随划线一起收起。
               if (panel === 'paragraph') {
@@ -986,7 +1031,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
           }
         })();
       },
-      [chapterNotes, guardChapterNotesNotReady, highlightBusy, isPreview, onHighlightsChanged, panel, reloadChapterNotes, updatePanel],
+      [chapterNotes, guardChapterNotesNotReady, highlightBusy, isPreview, onHighlightsChanged, panel, paragraphTarget, reloadChapterNotes, updatePanel],
     );
 
     /** 轻点 / 长按正文段落：只读查阅模式绝不打开编辑面板。 */
@@ -2598,6 +2643,8 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
                 target={paragraphTarget}
                 busy={highlightBusy || chapterNotesStatus === 'loading'}
                 shareAvailability={shareAvailability}
+                noteDraft={noteDraft}
+                onChangeNote={handleNoteChange}
                 onToggleFavorite={handleToggleFavorite}
                 onToggleShared={handleToggleShared}
                 onSaveNote={handleSaveNote}

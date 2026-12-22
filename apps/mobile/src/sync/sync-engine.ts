@@ -15,6 +15,8 @@
 import {
   SYNC_SCHEMA_VERSION,
   syncEventSchema,
+  toShanghaiDate,
+  toShanghaiWeekStart,
   type BootstrapCompleteRequest,
   type SyncEvent,
   type SyncPushAck,
@@ -450,8 +452,15 @@ export class SyncEngine {
       return { kind: 'ok', pushedEvents: 0, sealed: true };
     }
 
-    // 2) 若本地尚未记录当前 (memberId, deviceId) 的 cutoffLocalSeq：快照并标记历史事件
+    // 2) 若本地尚未记录当前 (memberId, deviceId) 的 cutoffLocalSeq：快照并标记历史事件。
+    //
+    // T-M5-UX1-FIX-A-round2 / 高频-4：历史降级只针对「本周一（上海时区）之前」的
+    // 历史日期事件；本周内（含今天）的本地记录保持 live，正常推送并计分 / 计学习天数。
+    // - 上周及更早离线产生的事件（如 2026-12-12 上周六）→ `historical = 1`，不计分；
+    // - 加入书院前本周内（如 2026-12-16 当天）已有的打卡 / 答题 / 划线 → 保持 live，
+    //   否则加入后本机连续天数与周积分会从 1 天 / 5 分倒退成 0 天 / 0 分。
     if (state.cutoffLocalSeq === null) {
+      const weekStartLocalDate = toShanghaiWeekStart(toShanghaiDate(this.now()));
       const snapshot = await this.driver.withTransaction(async (tx) => {
         const maxRow = await tx.getFirst<{ readonly max_seq: number | null }>(
           `SELECT MAX(local_seq) AS max_seq FROM sync_outbox
@@ -462,8 +471,9 @@ export class SyncEngine {
           typeof rawMax === 'number' && Number.isSafeInteger(rawMax) && rawMax > 0 ? rawMax : 0;
         await tx.run(
           `UPDATE sync_outbox SET historical = 1
-            WHERE origin = 'local' AND delivery_state = 'pending' AND local_seq <= ?`,
-          [cutoffLocalSeq],
+            WHERE origin = 'local' AND delivery_state = 'pending' AND local_seq <= ?
+              AND local_date < ?`,
+          [cutoffLocalSeq, weekStartLocalDate],
         );
         // 历史事件中与业务表对应的行同步置 historical = 1。
         await tx.run(

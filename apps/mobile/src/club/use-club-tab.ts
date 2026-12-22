@@ -8,6 +8,7 @@
  * - 拍一拍（409 当日上限温和提示）、打卡墙点赞、院长一键发起冲榜赛、手动同步刷新。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AppState } from 'react-native';
 
 import { toShanghaiDate, toShanghaiWeekStart } from '@glint/core';
 
@@ -15,6 +16,7 @@ import { expoSecureSecretStore } from '../ai';
 import { showPillToast } from '../components';
 import type { SqliteDriver } from '../db/driver';
 import { getMobileDatabase, initMobileLocalDatabase } from '../db/init';
+import { countPendingSyncOutbox } from '../db/outbox';
 import { buildCalendarModel } from './calendar-view-model';
 import { describeClubApiError } from './view-model';
 import {
@@ -34,6 +36,12 @@ import {
   toggleClubCheckinLike,
 } from '../sync/club-session-service';
 import { fetchCloudPackManifest } from '../sync/cloud-packs-service';
+import {
+  createDriverPendingSyncScheduler,
+  DEFAULT_PENDING_SYNC_INTERVAL_MS,
+  flushPendingSyncOnce,
+  type PendingSyncScheduler,
+} from '../sync/pending-sync';
 import type {
   ClubFeedItem,
   ClubLeaderboardEntry,
@@ -259,6 +267,14 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
     }
     setOverviewLoading(true);
     try {
+      // 离线打卡 / 待确认事件：刷新总览前先补传，书院的「我的本周总分」才能立刻对上。
+      try {
+        if ((await countPendingSyncOutbox(driver)) > 0) {
+          await flushPendingSyncOnce(driver, expoSecureSecretStore);
+        }
+      } catch {
+        // 补传失败（离线）不阻塞总览拉取。
+      }
       const result = await fetchClubOverview(driver, expoSecureSecretStore);
       if (mountedRef.current && result.ok) {
         setOverview(result.data);
@@ -330,6 +346,39 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
       void refreshAll();
     }
   }, [active, bound, loadCacheFirst, refreshAll, refreshToken]);
+
+  /**
+   * 停留在书院页时的离线补传：前台每 20s 检查一次 pending 事件，
+   * 补传成功后立刻重拉总览，让「我的本周总分」跟上刚确认的离线打卡。
+   */
+  useEffect(() => {
+    if (bound !== true || !active) {
+      return undefined;
+    }
+    let cancelled = false;
+    let scheduler: PendingSyncScheduler | null = null;
+    void (async () => {
+      const driver = await resolveClubDriver();
+      if (cancelled || driver === null) {
+        return;
+      }
+      const next = createDriverPendingSyncScheduler({
+        driver,
+        secretStore: expoSecureSecretStore,
+        intervalMs: DEFAULT_PENDING_SYNC_INTERVAL_MS,
+        isActive: () => AppState.currentState !== 'background',
+        onSynced: () => {
+          void refreshAll();
+        },
+      });
+      scheduler = next;
+      next.start();
+    })();
+    return () => {
+      cancelled = true;
+      scheduler?.stop();
+    };
+  }, [active, bound, refreshAll]);
 
   /** 手动刷新：同步一轮 + 重拉总览 / 冲榜。 */
   const handleManualRefresh = useCallback(async (): Promise<void> => {

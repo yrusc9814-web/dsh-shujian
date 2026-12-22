@@ -115,7 +115,7 @@ describe('computeSprintDisplayRemainingSeconds', () => {
     ).toBe(270);
   });
 
-  it('服务端剩余 30（宽限尾部）→ 显示 0，但服务端口径仍 > 0（不提前交卷）', () => {
+  it('服务端剩余 30（宽限尾部）→ 显示 0，但服务端口径仍 > 0（显示 00:00 时立即自动交卷，仍计成绩）', () => {
     expect(
       computeSprintDisplayRemainingSeconds(30_000, 0, 0, GRACE, BASE),
     ).toBe(0);

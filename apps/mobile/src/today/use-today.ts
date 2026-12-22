@@ -17,10 +17,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AppState } from 'react-native';
 
+import { expoSecureSecretStore } from '../ai';
 import { showPillToast } from '../components';
 import { localDateOf, writeBookActionCheckin } from '../db/checkin-store';
 import type { SqliteDriver } from '../db/driver';
 import { getMobileDatabase, initMobileLocalDatabase } from '../db/init';
+import { countPendingSyncOutbox } from '../db/outbox';
 import {
   bumpTodayRotationIndex,
   readTodayRotationIndex,
@@ -29,6 +31,11 @@ import {
   toggleTodayInspirationFavorite,
   type TodaySnapshot,
 } from '../db/today-store';
+import {
+  createDriverPendingSyncScheduler,
+  DEFAULT_PENDING_SYNC_INTERVAL_MS,
+  type PendingSyncScheduler,
+} from '../sync/pending-sync';
 import { buildFavoriteToast, buildNoteToast } from './view-model';
 
 /** `useToday` 选项。 */
@@ -73,6 +80,9 @@ export function useToday(options: UseTodayOptions = {}): TodayController {
   const [snapshot, setSnapshot] = useState<TodaySnapshot | null>(null);
   /** 快照镜像：AppState 回调里要读最新快照，不能依赖闭包陈旧值。 */
   const snapshotRef = useRef<TodaySnapshot | null>(null);
+  /** 是否还有待推送的本地同步事件（存在时才启动前台补传调度器）。 */
+  const [hasPendingSync, setHasPendingSync] = useState(false);
+  const syncSchedulerRef = useRef<PendingSyncScheduler | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -122,11 +132,18 @@ export function useToday(options: UseTodayOptions = {}): TodayController {
           rotationIndex,
           nowMs: now.getTime(),
         });
+        let pendingCount = 0;
+        try {
+          pendingCount = await countPendingSyncOutbox(driver);
+        } catch {
+          pendingCount = 0;
+        }
         if (!mountedRef.current || token !== tokenRef.current) {
           return;
         }
         snapshotRef.current = next;
         setSnapshot(next);
+        setHasPendingSync(pendingCount > 0);
         setStatus('ready');
         setErrorMessage(null);
       } catch {
@@ -206,14 +223,49 @@ export function useToday(options: UseTodayOptions = {}): TodayController {
   }, [refresh, refreshToken]);
 
   /**
-   * 跨夜即时联动（M-15）：App 从后台回到前台时，若设备本地自然日已经变化，
-   * 立刻重读快照 —— 「今日三项轻行动 / 连击 / 到期复习」绝不隔夜还停在昨天。
+   * 离线打卡自动补传（T-M5-UX1-FIX-A-round2 / 高频-3）：
+   * 本机还有 pending 事件时，前台每 20s 检查一次（关掉飞行模式后 2 分钟内自动推上去），
+   * 打卡后 / 从后台回到前台时立即尝试；同步成功后重读快照，待确认提示随之消失。
+   */
+  useEffect(() => {
+    if (!hasPendingSync) {
+      syncSchedulerRef.current?.stop();
+      syncSchedulerRef.current = null;
+      return undefined;
+    }
+    const driver = driverRef.current;
+    if (driver === null) {
+      return undefined;
+    }
+    const scheduler = createDriverPendingSyncScheduler({
+      driver,
+      secretStore: expoSecureSecretStore,
+      intervalMs: DEFAULT_PENDING_SYNC_INTERVAL_MS,
+      isActive: () => AppState.currentState !== 'background',
+      onSynced: () => {
+        void refresh();
+      },
+    });
+    syncSchedulerRef.current = scheduler;
+    scheduler.start();
+    return () => {
+      scheduler.stop();
+      if (syncSchedulerRef.current === scheduler) {
+        syncSchedulerRef.current = null;
+      }
+    };
+  }, [hasPendingSync, refresh]);
+
+  /**
+   * App 从后台回到前台：立即尝试补传离线期间攒下的 pending 事件，
+   * 若本地自然日已经变化，立刻重读快照 —— 「今日三项轻行动 / 连击 / 到期复习」绝不隔夜还停在昨天。
    */
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (next) => {
       if (next !== 'active') {
         return;
       }
+      syncSchedulerRef.current?.triggerNowSafe();
       const latest = snapshotRef.current;
       if (latest === null) {
         return;
@@ -382,6 +434,8 @@ export function useToday(options: UseTodayOptions = {}): TodayController {
             return;
           }
           saved = true;
+          // 在线时立即在后台补传；离线时由调度器在恢复联网后的下一次 tick 自动补上。
+          syncSchedulerRef.current?.triggerNowSafe();
           if (result.awardedPoints > 0) {
             showPillToast({
               message: note.trim().length > 0 ? '已记进书见于行' : '今天也算落下了一笔',

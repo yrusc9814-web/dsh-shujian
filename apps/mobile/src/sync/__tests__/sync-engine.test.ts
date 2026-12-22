@@ -569,7 +569,7 @@ describe('⑤ Bootstrap 第 2 页断网重连续传 + 封印幂等 + 重复触�
     try {
       await runLocalMigrations(driver);
       await upsertBookPack(driver, buildPackFixture(PACK_ID), { sourceType: 'book_pack', nowMs: 1_000 });
-      // 入院前离线历史：5 条事件（3 条答题 + 1 条划线 + 1 条打卡）。
+      // 上周六（早于本周一 2026-12-14）的离线历史：5 条事件（3 条答题 + 1 条划线 + 1 条打卡）。
       await submitOneObjective(driver, 'fx-q-1', 0, '2026-12-10', now.value);
       await submitOneObjective(driver, 'fx-q-2', 0, '2026-12-10', now.value);
       await submitOneObjective(driver, 'fx-q-1', 1, '2026-12-10', now.value);
@@ -611,6 +611,7 @@ describe('⑤ Bootstrap 第 2 页断网重连续传 + 封印幂等 + 重复触�
         'SELECT server_seq, historical FROM quiz_attempts ORDER BY local_seq ASC',
       );
       expect(ackedQuiz.filter((row) => row.server_seq !== null)).toHaveLength(2);
+      // 早于本周一的历史日期事件全部标 historical=1，业务表同步降级。
       expect(ackedQuiz.every((row) => row.historical === 1)).toBe(true);
       // 尚未封印。
       expect((await readClubBootstrapState(driver))?.sealed ?? false).toBe(false);
@@ -645,6 +646,55 @@ describe('⑤ Bootstrap 第 2 页断网重连续传 + 封印幂等 + 重复触�
       const fourth = await engine.syncNow();
       expect(fourth.status).toBe('synced');
       expect(cloud.completeCalls).toBe(1);
+      expect(cloud.events).toHaveLength(6);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('加入前本周内（含当天）的本地记录保持 live，加入后周分 / 连续天数不归零', async () => {
+    const { driver, cloud, engine, now } = await setupDevice();
+    try {
+      // 今天（2026-12-14 周一）已完成一次答题 + 一次打卡，均为本周范围内的 live 记录。
+      await submitOneObjective(driver, 'fx-q-1', 0, LOCAL_DATE, now.value);
+      await writeBookActionCheckin(driver, '加入前打卡', { localDate: LOCAL_DATE, nowMs: now.value });
+      expect(await countPendingSyncOutbox(driver)).toBe(2);
+
+      const before = await readTodaySnapshot(driver, { asOfLocalDate: AS_OF, nowMs: now.value });
+      expect(before.streakDays).toBe(1);
+      expect(before.weeklyPoints).toBeGreaterThan(0);
+
+      const result = await engine.syncNow();
+      expect(result.status).toBe('synced');
+      expect(result.sealed).toBe(true);
+      expect(await countPendingSyncOutbox(driver)).toBe(0);
+
+      // outbox 与业务表均保持 historical=0（不降级）。
+      const outboxRows = await driver.getAll<{ historical: number }>(
+        "SELECT historical FROM sync_outbox WHERE origin = 'local'",
+      );
+      expect(outboxRows.length).toBeGreaterThanOrEqual(2);
+      expect(outboxRows.every((row) => row.historical === 0)).toBe(true);
+      const quizRows = await driver.getAll<{ historical: number }>(
+        'SELECT historical FROM quiz_attempts',
+      );
+      expect(quizRows).toHaveLength(1);
+      expect(quizRows[0]?.historical).toBe(0);
+      const checkinRows = await driver.getAll<{ historical: number }>(
+        'SELECT historical FROM action_checkins',
+      );
+      expect(checkinRows).toHaveLength(1);
+      expect(checkinRows[0]?.historical).toBe(0);
+
+      // 云端收到 live 事件，计入积分与学习天数。
+      expect(cloud.events).toHaveLength(2);
+      expect(cloud.events.every((row) => !row.event.historical)).toBe(true);
+
+      // 本机快照不倒退。
+      const after = await readTodaySnapshot(driver, { asOfLocalDate: AS_OF, nowMs: now.value });
+      expect(after.streakDays).toBe(before.streakDays);
+      expect(after.weeklyPoints).toBe(before.weeklyPoints);
+      expect(after.unackedScoreEventCount).toBe(0);
     } finally {
       await driver.close();
     }

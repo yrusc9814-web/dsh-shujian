@@ -28,6 +28,12 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { colors, radii, SansText, SerifText } from '../../theme';
 import { REDUCED_MOTION_DURATION_MS, useEffectiveReducedMotion } from './ReducedMotionContext';
+import {
+  PILL_TOAST_HIDE_DURATION_MS,
+  createPillToastTimer,
+  resolvePillToastStayMs,
+} from './pill-toast-timing';
+import type { PillToastTimer } from './pill-toast-timing';
 
 /** 提示类型：积分 / 打卡 / 戳一下。 */
 export type PillToastKind = 'score' | 'checkin' | 'poke';
@@ -57,12 +63,6 @@ const KIND_ICONS: Readonly<Record<PillToastKind, LucideIcon>> = {
   poke: Hand,
 };
 
-/** 自动停留默认时长（ms）。 */
-const DEFAULT_STAY_MS = 2400;
-
-/** 默认出场时长（ms）；降级时改用 REDUCED_MOTION_DURATION_MS。 */
-const HIDE_DURATION_MS = 180;
-
 /** DynamicPillToast 的 props。 */
 export interface DynamicPillToastProps {
   /** 自动停留时长（ms），默认 2400。 */
@@ -80,18 +80,21 @@ export function DynamicPillToast({
   const [visible, setVisible] = useState(false);
   const [payload, setPayload] = useState<PillToastPayload | null>(null);
   const progress = useSharedValue(0);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const timerRef = useRef<PillToastTimer | null>(null);
+  if (timerRef.current === null) {
+    timerRef.current = createPillToastTimer();
+  }
   const mountedRef = useRef(true);
   const visibleRef = useRef(false);
   const reduceMotionRef = useRef(reduceMotion);
-  const stayRef = useRef(stayDurationMs ?? DEFAULT_STAY_MS);
+  const stayRef = useRef(resolvePillToastStayMs(stayDurationMs));
 
   useEffect(() => {
     reduceMotionRef.current = reduceMotion;
   }, [reduceMotion]);
 
   useEffect(() => {
-    stayRef.current = stayDurationMs ?? DEFAULT_STAY_MS;
+    stayRef.current = resolvePillToastStayMs(stayDurationMs);
   }, [stayDurationMs]);
 
   /** 隐藏动画结束后真正卸载胶囊（卸载后不再 setState）。 */
@@ -104,17 +107,18 @@ export function DynamicPillToast({
 
   /** 立即收起：清掉停留计时并播放隐藏动画。 */
   const dismiss = useCallback(() => {
-    if (timerRef.current !== null) {
-      clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
+    timerRef.current?.cancel();
     if (!visibleRef.current) {
       return;
     }
     visibleRef.current = false;
     progress.value = withTiming(
       0,
-      { duration: reduceMotionRef.current ? REDUCED_MOTION_DURATION_MS : HIDE_DURATION_MS },
+      {
+        duration: reduceMotionRef.current
+          ? REDUCED_MOTION_DURATION_MS
+          : PILL_TOAST_HIDE_DURATION_MS,
+      },
       (finished) => {
         if (finished) {
           runOnJS(finishHide)();
@@ -130,10 +134,7 @@ export function DynamicPillToast({
         return;
       }
       setPayload(next);
-      if (timerRef.current !== null) {
-        clearTimeout(timerRef.current);
-        timerRef.current = null;
-      }
+      timerRef.current?.cancel();
       if (!visibleRef.current) {
         visibleRef.current = true;
         setVisible(true);
@@ -141,8 +142,8 @@ export function DynamicPillToast({
           ? withTiming(1, { duration: REDUCED_MOTION_DURATION_MS })
           : withSpring(1, { damping: 20, stiffness: 180 });
       }
-      // 已可见时不重新入场，只重置停留计时。
-      timerRef.current = setTimeout(dismiss, stayRef.current);
+      // 已可见时不重新入场，只重置停留计时（新提示从此刻起重新停留完整的 stayDurationMs）。
+      timerRef.current?.schedule(stayRef.current, dismiss);
     },
     [dismiss, progress],
   );
@@ -159,10 +160,7 @@ export function DynamicPillToast({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      if (timerRef.current !== null) {
-        clearTimeout(timerRef.current);
-        timerRef.current = null;
-      }
+      timerRef.current?.cancel();
       cancelAnimation(progress);
     };
   }, [progress]);

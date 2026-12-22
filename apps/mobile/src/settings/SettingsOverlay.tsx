@@ -2,7 +2,8 @@
  * 设置页覆盖层（VAN-247 / T-M4-B4）：AI 伴读与简评 / 每日学习提醒 / 书院与同步。
  *
  * 结构：`SheetLedScreen`（白纸 + 顶栏返回圆键）+ 单个 `ScrollView`；
- * 键盘弹起时按 `keyboardDidShow` 的 `endCoordinates.height` 抬高内容底部内边距，
+ * 键盘弹起时按 `keyboardDidShow` 的 `endCoordinates.height` 抬高内容底部内边距
+ * （键盘高度 + 安全区底部 + 16），并在 padding 生效、内容尺寸更新后滚到底，
  * 收起后回到 `insets.bottom + 24`，保证输入框与底部按钮永不被键盘遮挡。
  *
  * 第三节为书院连接与会话中心：未绑定时提供 服务地址 + 三种加入方式
@@ -17,7 +18,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactElement } from 'react';
-import { Keyboard, ScrollView, StyleSheet, TextInput, View } from 'react-native';
+import { ScrollView, StyleSheet, TextInput, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ArrowLeft } from 'lucide-react-native';
 
@@ -37,6 +38,7 @@ import {
   WashWell,
   showPillToast,
 } from '../components';
+import { useKeyboardAvoidScroll } from '../components/use-keyboard-avoid-scroll';
 import { colors, layout, radii, SansText, SerifText } from '../theme';
 import { DEFAULT_AI_PROVIDER, expoSecureSecretStore, readPublicAiSettings, saveAiSettings } from '../ai';
 import type { SqliteDriver } from '../db/driver';
@@ -249,7 +251,6 @@ export function SettingsOverlay({
   const [reminderBusy, setReminderBusy] = useState(false);
 
   const [syncStatus, setSyncStatus] = useState<LocalSyncStatus | null>(null);
-  const [keyboardHeight, setKeyboardHeight] = useState(0);
   const mountedRef = useRef(true);
   /**
    * N-06c / R-N01：首屏异步回填的「脏输入」保护（逐字段）。
@@ -293,28 +294,15 @@ export function SettingsOverlay({
     setReminderEnabled(enabled);
   }, []);
 
-  // 键盘高度：弹起时按实际高度抬高滚动内容底部并滚到底部露出加入按钮，
-  // 收起后回到安全区兜底；卸载时移除两个订阅。
-  const scrollRef = useRef<ScrollView | null>(null);
-  useEffect(() => {
-    const show = Keyboard.addListener('keyboardDidShow', (event) => {
-      setKeyboardHeight(Math.max(0, Math.round(event.endCoordinates.height)));
-      // 键盘弹起先把内容滚到底：加入按钮不在视口时也能被推到键盘上方。
-      scrollRef.current?.scrollToEnd({ animated: true });
-    });
-    const hide = Keyboard.addListener('keyboardDidHide', () => {
-      setKeyboardHeight(0);
-    });
-    return () => {
-      show.remove();
-      hide.remove();
-    };
-  }, []);
-
-  /** 字段聚焦 / 键盘弹起时把内容滚到底（底部内边距 = 键盘高度，加入按钮必然可见）。 */
-  const scrollFieldIntoView = useCallback(() => {
-    scrollRef.current?.scrollToEnd({ animated: true });
-  }, []);
+  // 键盘高度与贴底滚动：旧实现在 `keyboardDidShow` 里 setState 后立刻
+  // `scrollToEnd()`，早于新增的 paddingBottom 生效，真机上按钮仍被键盘挡住；
+  // 现在统一走 `useKeyboardAvoidScroll`，等内容尺寸更新后再滚到底。
+  const {
+    keyboardHeight,
+    scrollRef,
+    onInputFocus: scrollFieldIntoView,
+    onScrollContentSizeChange: handleScrollContentSizeChange,
+  } = useKeyboardAvoidScroll();
 
   // 首屏加载：驱动 → AI 配置 → 提醒配置 → 本机同步状态 → 书院状态与服务地址。
   useEffect(() => {
@@ -1465,6 +1453,7 @@ export function SettingsOverlay({
     >
       <ScrollView
         ref={scrollRef}
+        onContentSizeChange={handleScrollContentSizeChange}
         style={styles.scroll}
         contentContainerStyle={[
           styles.scrollContent,

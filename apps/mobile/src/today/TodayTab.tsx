@@ -32,6 +32,7 @@ import {
   WashWell,
   showPillToast,
 } from '../components';
+import { useKeyboardAvoidScroll } from '../components/use-keyboard-avoid-scroll';
 import type { TodayInspirationView } from '../db/today-store';
 import { colors, SansText, SerifText } from '../theme';
 import {
@@ -65,6 +66,10 @@ export interface TodayTabProps {
   readonly refreshToken?: number;
   /** 今日页任一动作成功落库后回调（宿主刷新书架与详情统计）。 */
   readonly onDataChanged?: () => void;
+  /** 打卡表单展开 / 收起状态回传（宿主接入返回键优先级：问题 9）。 */
+  readonly onCheckinExpandedChange?: (expanded: boolean) => void;
+  /** 宿主请求收起打卡表单的令牌：递增即收起表单并收键盘（返回键第 2 次）。 */
+  readonly closeCheckinToken?: number;
 }
 
 /** 三列数字的加载占位：label 与 ready 态完全一致，只把数字换成破折号。 */
@@ -206,6 +211,8 @@ export function TodayTab({
   onOpenSettings,
   refreshToken,
   onDataChanged,
+  onCheckinExpandedChange,
+  closeCheckinToken,
 }: TodayTabProps): React.JSX.Element {
   /** 宿主回调走 ref：`useToday` 的 options 保持稳定引用，避免每次渲染重订阅。 */
   const onDataChangedRef = useRef<(() => void) | null>(null);
@@ -225,29 +232,40 @@ export function TodayTab({
   const [checkinAnchor, setCheckinAnchor] = useState<CheckinAnchor | null>(null);
   const [checkinDraft, setCheckinDraft] = useState('');
 
-  /**
-   * 键盘避让（高频-2）：记录键盘高度给 ScrollView 补底部内边距，
-   * 并在输入框聚焦 / 键盘弹起时滚到底，保证「存入书见于行」完整露出。
-   */
-  const [keyboardHeight, setKeyboardHeight] = useState(0);
-  const scrollRef = useRef<ScrollView>(null);
+  /** 打卡表单展开态回传给宿主（返回键优先级：问题 9）。 */
+  const onCheckinExpandedChangeRef = useRef(onCheckinExpandedChange);
+  onCheckinExpandedChangeRef.current = onCheckinExpandedChange;
   useEffect(() => {
-    const showSubscription = Keyboard.addListener('keyboardDidShow', (event) => {
-      setKeyboardHeight(event.endCoordinates.height);
-      scrollRef.current?.scrollToEnd({ animated: true });
-    });
-    const hideSubscription = Keyboard.addListener('keyboardDidHide', () => {
-      setKeyboardHeight(0);
-    });
-    return () => {
-      showSubscription.remove();
-      hideSubscription.remove();
-    };
-  }, []);
-  /** 输入框聚焦：键盘还没弹完就先滚到底，避免按钮被遮住的那几百毫秒。 */
-  const handleComposerFocus = useCallback(() => {
-    scrollRef.current?.scrollToEnd({ animated: true });
-  }, []);
+    onCheckinExpandedChangeRef.current?.(checkinAnchor !== null);
+  }, [checkinAnchor]);
+  useEffect(
+    () => () => {
+      onCheckinExpandedChangeRef.current?.(false);
+    },
+    [],
+  );
+  /** 宿主请求收起打卡表单（返回键第 2 次：先收键盘，再收表单）。 */
+  useEffect(() => {
+    if (closeCheckinToken === undefined || closeCheckinToken <= 0) {
+      return;
+    }
+    Keyboard.dismiss();
+    setCheckinAnchor(null);
+  }, [closeCheckinToken]);
+
+  /**
+   * 键盘避让（高频-2 / 第二轮）：
+   * - 旧做法在 `keyboardDidShow` 里 setState 后立即 `scrollToEnd()`，此时新的
+   *   paddingBottom 还没提交，滚到的是旧底部，按钮仍被键盘挡住；
+   * - 现在由 `useKeyboardAvoidScroll` 等 padding 生效、内容尺寸更新后再贴底，
+   *   键盘开着时输入框长高也会继续保持按钮在键盘上方。
+   */
+  const {
+    keyboardHeight,
+    scrollRef,
+    onInputFocus: handleComposerFocus,
+    onScrollContentSizeChange,
+  } = useKeyboardAvoidScroll();
 
   const inspiration: TodayInspirationView | null = snapshot?.inspiration ?? null;
   const recommendation = snapshot?.recommendation ?? null;
@@ -440,6 +458,7 @@ export function TodayTab({
     >
       <ScrollView
         ref={scrollRef}
+        onContentSizeChange={onScrollContentSizeChange}
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"
         contentContainerStyle={{

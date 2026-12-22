@@ -254,8 +254,8 @@ describe('describeClubApiError：HTTP 状态兜底不再显示「HTTP xxx」', (
 });
 
 describe('resolveFormBottomPadding', () => {
-  it('键盘弹起：高度 + 16', () => {
-    expect(resolveFormBottomPadding(300, 24)).toBe(316);
+  it('键盘弹起：键盘高度 + 安全区底部 + 16（导航栏从 endCoordinates 扣除需加回）', () => {
+    expect(resolveFormBottomPadding(300, 24)).toBe(340);
     expect(resolveFormBottomPadding(680, 0)).toBe(696);
   });
 

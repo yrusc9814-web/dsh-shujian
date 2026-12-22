@@ -11,8 +11,11 @@ import { describe, expect, it } from 'vitest';
 import {
   applyNoteDraftEdit,
   initialNoteDraftState,
+  planParagraphNoteSave,
+  planParagraphShareToggle,
   reconcileParagraphTargetAfterReload,
   resetNoteDraftForTarget,
+  settleNoteDraftAfterSave,
   syncNoteDraftFromUserNote,
 } from '../reader-note-draft';
 
@@ -108,5 +111,69 @@ describe('R-B03 段落目标回填：只认 anchored（精确挂载）', () => {
     expect(reconciled.highlight).toBeNull();
     expect(reconciled.paragraphIndex).toBe(1);
     expect(reconciled.quote).toBe('当前正文段落。');
+  });
+});
+
+describe('T-M5-UX1-FIX-A 写想法 → 切换共享 → 保存：草稿想法绝不丢', () => {
+  const NOTE = 'RetestSharedNoteFromTester';
+
+  it('输入想法后切换共享：草稿想法随共享位一起落库（不传 undefined 丢想法）', () => {
+    const draft = applyNoteDraftEdit(initialNoteDraftState(''), NOTE);
+    const patch = planParagraphShareToggle({ currentlyShared: false, draft });
+    expect(patch).toEqual({ sharedToClub: true, note: NOTE });
+  });
+
+  it('输入想法后连续切换共享（开 → 关）：两次都携带未保存想法', () => {
+    const draft = applyNoteDraftEdit(initialNoteDraftState(''), NOTE);
+    const on = planParagraphShareToggle({ currentlyShared: false, draft });
+    const off = planParagraphShareToggle({ currentlyShared: true, draft });
+    expect(on).toEqual({ sharedToClub: true, note: NOTE });
+    expect(off).toEqual({ sharedToClub: false, note: NOTE });
+  });
+
+  it('没动过输入框 / 只是空白：切换共享不触碰批注槽位（note 为 undefined）', () => {
+    expect(
+      planParagraphShareToggle({ currentlyShared: false, draft: initialNoteDraftState('旧想法') }),
+    ).toEqual({ sharedToClub: true });
+    expect(
+      planParagraphShareToggle({
+        currentlyShared: false,
+        draft: applyNoteDraftEdit(initialNoteDraftState('旧想法'), '   '),
+      }),
+    ).toEqual({ sharedToClub: true });
+  });
+
+  it('保存想法：把输入框想法与当前共享 / 收藏状态合成一次 upsert', () => {
+    const draft = applyNoteDraftEdit(initialNoteDraftState(''), NOTE);
+    const plan = planParagraphNoteSave({
+      highlight: { isFavorite: true, sharedToClub: true },
+      note: draft.note,
+    });
+    expect(plan).toEqual({
+      kind: 'upsert',
+      patch: { isFavorite: true, sharedToClub: true, note: NOTE },
+    });
+  });
+
+  it('未划线 + 空想法：只收起面板，不凭空建线', () => {
+    expect(planParagraphNoteSave({ highlight: null, note: '   ' })).toEqual({ kind: 'close-empty' });
+  });
+
+  it('共享开关触发的重载不覆盖用户手写草稿；保存成功后草稿与落库值对齐', () => {
+    const typed = applyNoteDraftEdit(initialNoteDraftState(''), NOTE);
+    // 切共享瞬间服务端仍是空想法：已编辑草稿绝不被空值覆盖。
+    expect(syncNoteDraftFromUserNote(typed, '')).toBe(typed);
+    // 切共享把草稿想法一起落库后，reload 回来的已落库想法同样不覆盖草稿。
+    const afterReload = syncNoteDraftFromUserNote(typed, NOTE);
+    expect(afterReload.note).toBe(NOTE);
+    // 保存成功后回到未编辑态，重开面板直接以已落库想法显示。
+    const settled = settleNoteDraftAfterSave(typed, NOTE);
+    expect(settled).toEqual({ note: NOTE, edited: false });
+    expect(resetNoteDraftForTarget(settled, NOTE)).toEqual({ note: NOTE, edited: false });
+  });
+
+  it('保存期间用户又改了输入框：settle 保留新草稿不覆盖', () => {
+    const newer = applyNoteDraftEdit(initialNoteDraftState(''), '保存期间又写的新想法');
+    expect(settleNoteDraftAfterSave(newer, NOTE)).toBe(newer);
   });
 });

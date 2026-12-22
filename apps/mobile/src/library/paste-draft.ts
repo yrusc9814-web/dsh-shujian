@@ -64,6 +64,40 @@ export function shouldShowRestoredHint(draft: PastedArticleDraft | null): boolea
   return draft !== null;
 }
 
+/** 打开粘贴长文表单时，按读到的草稿决定初始字段内容与是否显示「已恢复」提示。 */
+export interface PasteFormRestorePlan {
+  readonly title: string;
+  readonly body: string;
+  readonly restored: boolean;
+}
+
+/**
+ * 打开表单（含同一次使用中关掉再打开）时的统一恢复计划：
+ * - 有草稿：字段用草稿内容，`restored = true`（显示「已恢复上次没保存的内容」）；
+ * - 没草稿：字段清空、`restored = false`，绝不沿用上一次内存里的残留内容。
+ */
+export function planPasteFormOpen(draft: PastedArticleDraft | null): PasteFormRestorePlan {
+  if (draft === null) {
+    return { title: '', body: '', restored: false };
+  }
+  return {
+    title: draft.title,
+    body: draft.body,
+    restored: shouldShowRestoredHint(draft),
+  };
+}
+
+/**
+ * 抽屉关闭时是否要把当前表单内容刷进草稿：
+ * 只有本次真的打开 / 编辑过粘贴长文表单（`formTouched`）才写；
+ * 否则用户只是开关了打卡抽屉，绝不能把冷启动留下的草稿误清掉。
+ */
+export function shouldFlushPasteDraftOnClose(input: {
+  readonly formTouched: boolean;
+}): boolean {
+  return input.formTouched;
+}
+
 /** 读草稿：数据库未就绪或读失败一律返回 null，绝不抛错。 */
 export async function readPasteDraft(
   driver: SqliteDriver | null,

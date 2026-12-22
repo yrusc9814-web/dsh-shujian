@@ -8,6 +8,8 @@
  * - 视图态映射：未开赛 / 进行中 / 已交卷 / 已结束 / 无赛事；
  * - 文案生成与 3D 徽章展示条件。
  */
+import { SPRINT_BASE_SECONDS, SPRINT_GRACE_SECONDS } from '@glint/core';
+
 import type {
   SprintCurrentResponse,
   SprintEventSummary,
@@ -103,8 +105,8 @@ export function computeSprintRemainingSeconds(
  * 本函数把展示值扣除宽限期并钳制到答题时长上限 `baseSeconds`（300），
  * 所以刚进入显示 05:00；宽限期尾部显示 00:00 但实际剩余仍 > 0。
  *
- * 交卷 / 超时判定必须仍用 `computeSprintRemainingSeconds`（含宽限的服务端口径），
- * 本函数只用于展示。非法输入一律回落 0。
+ * 交卷 / 超时判定见 `shouldAutoSubmitSprintQuiz`（显示到 00:00 立即交卷，
+ * 仍在服务端截止时间内、照常计成绩）。非法输入一律回落 0。
  */
 export function computeSprintDisplayRemainingSeconds(
   deadlineMs: number,
@@ -121,6 +123,33 @@ export function computeSprintDisplayRemainingSeconds(
   const grace = graceSeconds > 0 ? Math.floor(graceSeconds) : 0;
   const base = baseSeconds > 0 ? Math.floor(baseSeconds) : 0;
   return Math.min(base, Math.max(0, serverRemaining - grace));
+}
+
+/**
+ * 冲榜赛到点自动交卷判定（T-M5-UX1-FIX-A / 问题 8）。
+ *
+ * 展示口径比服务端 `deadlineMs` 提前 30 秒（宽限只用于判定，不展示）：
+ * 当倒计时走到 00:00（显示剩余 <= 0）时立即自动交卷——此时距离服务端截止
+ * 仍有约 30 秒宽限，交卷照常落在截止时间内、照常计成绩。
+ * 非法时间按到期处理，绝不把用户卡在 00:00 的答题页。
+ */
+export function shouldAutoSubmitSprintQuiz(
+  deadlineMs: number,
+  serverNowMs: number,
+  elapsedSinceFetchMs: number,
+): boolean {
+  if (!Number.isFinite(deadlineMs) || !Number.isFinite(serverNowMs)) {
+    return true;
+  }
+  return (
+    computeSprintDisplayRemainingSeconds(
+      deadlineMs,
+      serverNowMs,
+      elapsedSinceFetchMs,
+      SPRINT_GRACE_SECONDS,
+      SPRINT_BASE_SECONDS,
+    ) <= 0
+  );
 }
 
 /** 答题层左上返回 / 宿主物理返回的处置动作（阻断-1 确认层决策）。 */

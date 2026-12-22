@@ -7,6 +7,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
 import {
+  EXIT_CONFIRM_MIN_GAP_MS,
   EXIT_CONFIRM_WINDOW_MS,
   resolveBackAction,
   type BackPriorityState,
@@ -214,8 +215,88 @@ describe('新增顶层覆盖层：设置页 / 收藏金句本（VAN-241 追加�
 
   it('两个覆盖层都关、回到今日 Tab 双击窗口内 → exit_app 保持不变', () => {
     expect(
-      resolveBackAction(baseState({ lastExitPromptAtMs: 5_000, nowMs: 5_400 })),
+      resolveBackAction(
+        baseState({ lastExitPromptAtMs: 5_000, nowMs: 5_000 + EXIT_CONFIRM_MIN_GAP_MS + 100 }),
+      ),
     ).toEqual({ kind: 'exit_app' });
+  });
+
+  it('金句本连按 3 次返回：关金句本 → 提示 → 连按只续提示，不直接退到桌面', () => {
+    // 第 1 次：关闭金句本（回到来源页）。
+    expect(resolveBackAction(baseState({ favoritesOpen: true, nowMs: 1_000 }))).toEqual({
+      kind: 'close_overlay_or_panel',
+    });
+    // 第 2 次：第一次按在今日页 → 弹出「再按一次」。
+    const second = resolveBackAction(baseState({ nowMs: 1_200 }));
+    expect(second).toEqual({ kind: 'prompt_exit_again', nextPromptAtMs: 1_200 });
+    // 第 3 次：紧接着连按（< 最小间隔）→ 仍只提示，绝不 exit_app。
+    expect(
+      resolveBackAction(
+        baseState({ lastExitPromptAtMs: 1_200, nowMs: 1_200 + EXIT_CONFIRM_MIN_GAP_MS - 50 }),
+      ),
+    ).toEqual({
+      kind: 'prompt_exit_again',
+      nextPromptAtMs: 1_200 + EXIT_CONFIRM_MIN_GAP_MS - 50,
+    });
+    // 停下来再按（落在 2 秒窗口内、且超过最小间隔）才退出。
+    expect(
+      resolveBackAction(
+        baseState({ lastExitPromptAtMs: 1_200, nowMs: 1_200 + EXIT_CONFIRM_MIN_GAP_MS }),
+      ),
+    ).toEqual({ kind: 'exit_app' });
+  });
+
+  it('金句本来源是书院：关金句本 → 回书院 → 回今日 → 提示 → 连按不退出', () => {
+    // 第 1 次：关闭金句本（回到来源页书院）。
+    expect(
+      resolveBackAction(baseState({ favoritesOpen: true, activeTab: 'club', nowMs: 1_000 })),
+    ).toEqual({ kind: 'close_overlay_or_panel' });
+    // 第 2 次：在书院 Tab → 回今日 Tab（正常层级，不弹退出提示）。
+    expect(resolveBackAction(baseState({ activeTab: 'club', nowMs: 1_100 }))).toEqual({
+      kind: 'back_to_today_tab',
+    });
+    // 第 3 次：今日页首次 → 弹「再按一次」，绝不直接退出。
+    expect(resolveBackAction(baseState({ nowMs: 1_200 }))).toEqual({
+      kind: 'prompt_exit_again',
+      nextPromptAtMs: 1_200,
+    });
+    // 第 4 次：连按（< 最小间隔）→ 只续提示，不退到桌面。
+    expect(
+      resolveBackAction(baseState({ lastExitPromptAtMs: 1_200, nowMs: 1_500 })),
+    ).toEqual({ kind: 'prompt_exit_again', nextPromptAtMs: 1_500 });
+    // 停顿后（>= 最小间隔且 < 2 秒窗口）才真正退出。
+    expect(
+      resolveBackAction(baseState({ lastExitPromptAtMs: 1_200, nowMs: 1_950 })),
+    ).toEqual({ kind: 'exit_app' });
+  });
+});
+
+describe('今日页打卡表单返回优先级（T-M5-UX1-FIX-A / 问题 9）', () => {
+  it('今日页打卡表单展开 → close_overlay_or_panel（不是 prompt_exit_again / exit_app）', () => {
+    expect(
+      resolveBackAction(baseState({ todayCheckinOpen: true })),
+    ).toEqual({ kind: 'close_overlay_or_panel' });
+  });
+
+  it('打卡表单展开且在双击退出窗口内 → 仍先收表单，绝不 exit_app', () => {
+    expect(
+      resolveBackAction(
+        baseState({ todayCheckinOpen: true, lastExitPromptAtMs: 5_000, nowMs: 5_800 }),
+      ),
+    ).toEqual({ kind: 'close_overlay_or_panel' });
+  });
+
+  it('打卡表单展开时仍让位给更高层覆盖层（设置 / 金句本 / 冲榜）', () => {
+    expect(
+      resolveBackAction(baseState({ todayCheckinOpen: true, settingsOpen: true })),
+    ).toEqual({ kind: 'close_overlay_or_panel' });
+  });
+
+  it('表单收起后回归今日页双击退出逻辑', () => {
+    expect(resolveBackAction(baseState({ todayCheckinOpen: false }))).toEqual({
+      kind: 'prompt_exit_again',
+      nextPromptAtMs: 10_000,
+    });
   });
 });
 
@@ -341,6 +422,7 @@ describe('冲榜赛答题层优先级（T-M4-B5a-round2 追加）', () => {
       hookSource.indexOf('if (current.settingsOpen)'),
       hookSource.indexOf('if (current.favoritesOpen)'),
       hookSource.indexOf('if (current.createSheetOpen)'),
+      hookSource.indexOf('if (current.todayCheckinOpen === true)'),
     ];
     expect(order.every((index) => index >= 0)).toBe(true);
     expect([...order].sort((left, right) => left - right)).toEqual(order);
@@ -349,5 +431,21 @@ describe('冲榜赛答题层优先级（T-M4-B5a-round2 追加）', () => {
     expect(sprintBranch).toContain('h.closeSprintQuiz()');
     expect(sprintBranch).toContain('h.closeOverlayOrPanel()');
     expect(sprintBranch).toContain('return true;');
+  });
+
+  it('Hook 分发：todayCheckinOpen 分支调用 closeTodayCheckin 并消费事件（问题 9）', () => {
+    const hookUrl = new URL('../back-priority.ts', import.meta.url);
+    const hookPath = decodeURIComponent(hookUrl.pathname).replace(/^\/([A-Za-z]:)/, '$1');
+    const hookSource = readFileSync(hookPath, 'utf8');
+    const checkinStart = hookSource.indexOf('if (current.todayCheckinOpen === true)');
+    expect(checkinStart).toBeGreaterThan(0);
+    const checkinBranch = hookSource.slice(
+      checkinStart,
+      // 该分支终止于「阅读器面板」兜底注释/代码，用下一个标志性片段截取。
+      hookSource.indexOf('const closedByReader'),
+    );
+    expect(checkinBranch).toContain('h.closeTodayCheckin()');
+    expect(checkinBranch).toContain('h.closeOverlayOrPanel()');
+    expect(checkinBranch).toContain('return true;');
   });
 });

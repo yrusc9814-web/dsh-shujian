@@ -41,6 +41,81 @@ export function applyNoteDraftEdit(_state: NoteDraftState, text: string): NoteDr
   return { note: text, edited: true };
 }
 
+/**
+ * 保存成功后把草稿与已落库值对齐（T-M5-UX1-FIX-A）：
+ * - 保存期间用户没再改输入框（trim 后与已保存值一致）→ 回到未编辑态；
+ * - 保存期间用户又写了新内容 → 原样保留新草稿，绝不覆盖。
+ */
+export function settleNoteDraftAfterSave(state: NoteDraftState, savedNote: string): NoteDraftState {
+  if (state.edited && state.note.trim() !== savedNote) {
+    return state;
+  }
+  return { note: savedNote, edited: false };
+}
+
+/** 段落当前已落库的共享 / 收藏位（未划线时为 null）。 */
+export interface ParagraphHighlightFlags {
+  readonly isFavorite: boolean;
+  readonly sharedToClub: boolean;
+}
+
+/**
+ * 切换「共享给书友」时要写进同一条 upsert 的补丁（T-M5-UX1-FIX-A）：
+ * - 共享位照常翻转；
+ * - 输入框里**亲手写过且非空**的未保存想法必须随共享位一起落库——绝不因为
+ *   「先点共享、再点保存」把想法丢掉；
+ * - 没动过输入框 / 只是空白时不传 `note`（`undefined` = 不触碰批注槽位），
+ *   切共享绝不误清空已落库的旧想法。
+ */
+export function planParagraphShareToggle(input: {
+  readonly currentlyShared: boolean;
+  readonly draft: NoteDraftState;
+}): { readonly sharedToClub: boolean; readonly note?: string } {
+  const sharedToClub = !input.currentlyShared;
+  if (!input.draft.edited) {
+    return { sharedToClub };
+  }
+  const trimmed = input.draft.note.trim();
+  if (trimmed.length === 0) {
+    return { sharedToClub };
+  }
+  return { sharedToClub, note: trimmed };
+}
+
+/** 保存想法时一次 upsert 的完整补丁：想法内容 + 当前共享 / 收藏位一起落库、一起同步。 */
+export interface ParagraphNoteSavePatch extends ParagraphHighlightFlags {
+  readonly note: string;
+}
+
+/** 保存想法的判定结果：空想法且未划线只收起面板；其余一次 upsert 原子落库。 */
+export type ParagraphNoteSavePlan =
+  | { readonly kind: 'close-empty' }
+  | { readonly kind: 'upsert'; readonly patch: ParagraphNoteSavePatch };
+
+/**
+ * 规划「保存想法」这一次写入（T-M5-UX1-FIX-A）：
+ * - `note` 来自输入框当前文本（含未保存草稿），与当前 `sharedToClub` / `isFavorite`
+ *   合成同一条 upsert，杜绝「想法和共享状态分两次写、各有先后」；
+ * - 未划线 + 空想法：不凭空建线，只收起面板。
+ */
+export function planParagraphNoteSave(input: {
+  readonly highlight: ParagraphHighlightFlags | null;
+  readonly note: string;
+}): ParagraphNoteSavePlan {
+  const note = input.note.trim();
+  if (input.highlight === null && note.length === 0) {
+    return { kind: 'close-empty' };
+  }
+  return {
+    kind: 'upsert',
+    patch: {
+      isFavorite: input.highlight?.isFavorite ?? false,
+      sharedToClub: input.highlight?.sharedToClub ?? false,
+      note,
+    },
+  };
+}
+
 /** 「段落操作面板」需要的目标字段子集（用于回填对齐纯函数）。 */
 export interface ParagraphTargetLike<THighlight = unknown> {
   readonly chapterIndex: number;

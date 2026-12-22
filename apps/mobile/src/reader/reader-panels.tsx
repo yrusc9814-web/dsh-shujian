@@ -27,13 +27,7 @@ import {
   resolveInputHeight,
   resolvePanelBottomPadding,
 } from './reader-panel-metrics';
-import {
-  applyNoteDraftEdit,
-  initialNoteDraftState,
-  resetNoteDraftForTarget,
-  syncNoteDraftFromUserNote,
-  type NoteDraftState,
-} from './reader-note-draft';
+import { type NoteDraftState } from './reader-note-draft';
 
 export {
   READER_INPUT_COMPACT_HEIGHT,
@@ -121,6 +115,14 @@ export interface ParagraphActionsPanelProps {
    * 并在旁边写明原因。缺省按最保守的「不能共享」处理。
    */
   readonly shareAvailability?: ShareAvailability;
+  /**
+   * 当前想法输入框草稿（T-M5-UX1-FIX-A）：由宿主 `BookReaderOverlay` 持有。
+   *
+   * 草稿不再存在面板局部 state：切换共享 / 章批注重载使面板重建或刷新目标时，
+   * 用户还没点保存的想法绝不丢。
+   */
+  readonly noteDraft: NoteDraftState;
+  readonly onChangeNote: (next: string) => void;
   readonly onToggleFavorite: () => void;
   readonly onToggleShared: () => void;
   readonly onSaveNote: (note: string) => void;
@@ -151,6 +153,8 @@ export function ParagraphActionsPanel({
   target,
   busy,
   shareAvailability = SHARE_UNAVAILABLE,
+  noteDraft,
+  onChangeNote,
   onToggleFavorite,
   onToggleShared,
   onSaveNote,
@@ -159,20 +163,15 @@ export function ParagraphActionsPanel({
 }: ParagraphActionsPanelProps): ReactElement {
   const keyboardHeight = useKeyboardHeight();
   const highlight = target.highlight;
-  const userNote = highlight === null ? '' : noteBody(highlight.notes, 'user');
   const aiNotes =
     highlight === null
       ? []
       : highlight.notes.filter((note) => note.source === 'ai_companion');
   /**
-   * 想法输入框草稿状态（M3.5-C / R-M03）：
-   * - 首屏划线异步回填有几百毫秒延迟：面板先以空想法打开、随后 `userNote` 才变真值；
-   * - 用户没动过输入框 → 异步补填旧想法（否则一按保存就误清空）；
-   * - 用户动过 → 绝不覆盖他的输入；
-   * - 换章 / 换段 → 重置编辑标记并用新目标的想法重新初始化。
+   * 想法输入框（T-M5-UX1-FIX-A / 原 R-M03）：文本由宿主持有并受控传入，
+   * 面板只负责展示与把用户输入回传，不自己保存草稿——切共享刷新目标不会清空输入。
    */
-  const [draft, setDraft] = useState<NoteDraftState>(() => initialNoteDraftState(userNote));
-  const note = draft.note;
+  const note = noteDraft.note;
   const favorite = highlight?.isFavorite ?? false;
   const shared = highlight?.sharedToClub ?? false;
   const keyboardOpen = keyboardHeight > 0;
@@ -180,20 +179,6 @@ export function ParagraphActionsPanel({
   const shareHint = shareDisabledHint(shareAvailability.reason);
   const wellBackground =
     theme.key === 'night' ? 'rgba(234,228,215,0.08)' : colors.wash;
-
-  // 目标段落变化（换章 / 换段）：重置编辑标记，并用当前快照重新初始化输入框。
-  useEffect(() => {
-    setDraft((previous) => resetNoteDraftForTarget(previous, userNote));
-  }, [target.chapterIndex, target.paragraphIndex]);
-
-  // 同一段落内 `userNote` 异步到货（首屏划线读取完成）：用户没动过就自动补填。
-  useEffect(() => {
-    setDraft((previous) => syncNoteDraftFromUserNote(previous, userNote));
-  }, [userNote]);
-
-  const handleNoteChange = useCallback((next: string) => {
-    setDraft((previous) => applyNoteDraftEdit(previous, next));
-  }, []);
 
   const handleSave = useCallback(() => {
     if (busy) {
@@ -294,7 +279,7 @@ export function ParagraphActionsPanel({
         </SansText>
         <TextInput
           value={note}
-          onChangeText={handleNoteChange}
+          onChangeText={onChangeNote}
           multiline
           placeholder="留空保存会清空这段想法"
           placeholderTextColor={theme.ink2}

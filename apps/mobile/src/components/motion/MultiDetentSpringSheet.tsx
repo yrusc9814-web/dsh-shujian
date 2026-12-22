@@ -58,8 +58,9 @@ import {
 import {
   clearPasteDraft,
   PASTE_DRAFT_DEBOUNCE_MS,
+  planPasteFormOpen,
   readPasteDraft,
-  shouldShowRestoredHint,
+  shouldFlushPasteDraftOnClose,
   writePasteDraft,
 } from '../../library/paste-draft';
 import { getMobileDatabase, initMobileLocalDatabase } from '../../db/init';
@@ -319,6 +320,23 @@ export const MultiDetentSpringSheet = forwardRef<
   }
   /** 草稿防抖计时器。 */
   const pasteDraftTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /**
+   * 粘贴表单的会话状态（第二轮-草稿提示）：
+   * - 抽屉常驻挂载，关掉再打开时旧 state 会残留，导致「内容在但没走草稿恢复、
+   *   不显示已恢复提示」；关闭时统一 flush 草稿并清空，下次打开一律从草稿恢复。
+   */
+  const pasteTitleRef = useRef('');
+  const pasteBodyRef = useRef('');
+  /** 本次会话是否真的打开 / 编辑过粘贴表单（只在这时关闭才写草稿，避免误清旧草稿）。 */
+  const pasteTouchedRef = useRef(false);
+  /** 表单打开代次：关闭 / 提交 / 重开时递增，迟到的草稿读取结果直接丢弃。 */
+  const pasteFormGenRef = useRef(0);
+  /** 串行化草稿写入 / 清除，保证「关闭 → 立刻重开」读到的永远是最后一次写入。 */
+  const draftWriteChainRef = useRef<Promise<void>>(Promise.resolve());
+  /** 当前是否停留在粘贴长文表单（关闭时据此决定下次打开仍回到表单并走草稿恢复）。 */
+  const pasteOpenRef = useRef(false);
+  /** 关闭时正停在粘贴长文表单：下次 `open()` 自动重新进入表单（从草稿恢复 + 显示已恢复提示）。 */
+  const pasteReopenPendingRef = useRef(false);
   // 键盘高度（含安全区之外的软键盘），用于给滚动内容补足底部内边距。
   const [keyboardHeight, setKeyboardHeight] = useState(0);
 
@@ -342,47 +360,148 @@ export const MultiDetentSpringSheet = forwardRef<
     };
   }, []);
 
+  const applyPasteFields = useCallback((title: string, body: string) => {
+    pasteTitleRef.current = title;
+    pasteBodyRef.current = body;
+    setPasteTitle(title);
+    setPasteBody(body);
+  }, []);
+
+  const setPasteOpenState = useCallback((next: boolean) => {
+    pasteOpenRef.current = next;
+    setPasteOpen(next);
+  }, []);
+
+  const cancelPasteDraftTimer = useCallback(() => {
+    if (pasteDraftTimerRef.current !== null) {
+      clearTimeout(pasteDraftTimerRef.current);
+      pasteDraftTimerRef.current = null;
+    }
+  }, []);
+
+  /** 串行写草稿：等上一次写 / 清完成后再执行，保证「关闭后立刻重开」读到最新内容。 */
+  const enqueuePasteDraftWrite = useCallback(
+    (title: string, body: string): Promise<void> => {
+      const next = draftWriteChainRef.current
+        .catch(() => undefined)
+        .then(() => resolveDraftDriver())
+        .then((driver) => writePasteDraft({ title, body }, driver));
+      draftWriteChainRef.current = next.catch(() => undefined);
+      return draftWriteChainRef.current;
+    },
+    [],
+  );
+
+  /** 串行清草稿：排在旧的草稿写入之后，避免迟到的写又把已保存成功的草稿写回来。 */
+  const enqueuePasteDraftClear = useCallback((): Promise<void> => {
+    const next = draftWriteChainRef.current
+      .catch(() => undefined)
+      .then(() => resolveDraftDriver())
+      .then((driver) => clearPasteDraft(driver));
+    draftWriteChainRef.current = next.catch(() => undefined);
+    return draftWriteChainRef.current;
+  }, []);
+
+  /** 把当前输入立刻落草稿（取消防抖计时器），不等 450ms 防抖。 */
+  const flushPasteDraftNow = useCallback((): Promise<void> => {
+    cancelPasteDraftTimer();
+    return enqueuePasteDraftWrite(pasteTitleRef.current, pasteBodyRef.current);
+  }, [cancelPasteDraftTimer, enqueuePasteDraftWrite]);
+
+  /**
+   * 抽屉关闭后复位粘贴表单（常驻组件不能把上一次内容带进下一次打开）：
+   * - 本次会话动过表单：先把内容刷进草稿，再清空内存字段（下次从草稿恢复并提示「已恢复」）；
+   * - 没动过表单：不碰数据库里的旧草稿，避免开关打卡抽屉误清草稿；
+   * - 关闭前正停在粘贴表单：记下 `pasteReopenPending`，下次打开仍直接进表单并走一次草稿恢复。
+   */
+  const resetPasteFormAfterClose = useCallback(() => {
+    if (shouldFlushPasteDraftOnClose({ formTouched: pasteTouchedRef.current })) {
+      void flushPasteDraftNow();
+    } else {
+      cancelPasteDraftTimer();
+    }
+    pasteReopenPendingRef.current = pasteOpenRef.current;
+    pasteFormGenRef.current += 1;
+    pasteTouchedRef.current = false;
+    applyPasteFields('', '');
+    setPasteRestored(false);
+    setPasteError(null);
+    setPasteBodyHeight(0);
+  }, [applyPasteFields, cancelPasteDraftTimer, flushPasteDraftNow]);
+
   const handleChange = useCallback(
     (index: number) => {
       setSheetIndex(index);
       onSheetIndexChange?.(index);
+      if (index < 0) {
+        resetPasteFormAfterClose();
+      }
     },
-    [onSheetIndexChange],
+    [onSheetIndexChange, resetPasteFormAfterClose],
   );
-
-  const open = useCallback((index: number = 1) => {
-    sheetRef.current?.snapToIndex(index);
-  }, []);
 
   const close = useCallback(() => {
     // 先收键盘再关抽屉：否则「键盘收起」事件会在关闭动画期间触发库的
     // keyboardBlurBehavior="restore" 分支，把抽屉重新顶回上一个档位（高频-3）。
     Keyboard.dismiss();
+    // 关闭前立刻落草稿（不等 450ms 防抖）：关掉马上重开也能从草稿恢复并显示提示。
+    if (shouldFlushPasteDraftOnClose({ formTouched: pasteTouchedRef.current })) {
+      void flushPasteDraftNow();
+    }
     sheetRef.current?.close();
-  }, []);
+  }, [flushPasteDraftNow]);
 
-  /** 直接进入导入模式并吸附到指定档位（纯题包待选书 / 详情页入口复用）。 */
-  const openImport = useCallback((index: number = 1) => {
-    setMode('import');
-    setPasteOpen(false);
-    sheetRef.current?.snapToIndex(index);
-  }, []);
-
-  /** 进入粘贴长文表单：恢复上次没保存的草稿（读失败静默，绝不阻塞）。 */
+  /**
+   * 进入粘贴长文表单：恢复上次没保存的草稿（读失败静默，绝不阻塞）。
+   * 先等队列里未完成的草稿写入，再读；读到什么显示什么，不再沿用内存残留。
+   */
   const enterPasteForm = useCallback(() => {
-    setPasteOpen(true);
+    const generation = pasteFormGenRef.current + 1;
+    pasteFormGenRef.current = generation;
+    pasteReopenPendingRef.current = false;
+    pasteTouchedRef.current = true;
+    setPasteOpenState(true);
     setPasteError(null);
-    void resolveDraftDriver()
+    setPasteRestored(false);
+    void draftWriteChainRef.current
+      .catch(() => undefined)
+      .then(() => resolveDraftDriver())
       .then((driver) => readPasteDraft(driver))
       .then((draft) => {
-        if (draft === null) {
+        if (generation !== pasteFormGenRef.current) {
           return;
         }
-        setPasteTitle(draft.title);
-        setPasteBody(draft.body);
-        setPasteRestored(shouldShowRestoredHint(draft));
+        const plan = planPasteFormOpen(draft);
+        applyPasteFields(plan.title, plan.body);
+        setPasteRestored(plan.restored);
+      })
+      .catch(() => {
+        // 读失败：保持空白表单，不把上一次内存残留当成草稿内容。
       });
-  }, []);
+  }, [applyPasteFields, setPasteOpenState]);
+
+  const open = useCallback(
+    (index: number = 1) => {
+      if (pasteReopenPendingRef.current) {
+        // 上次关抽屉时正停在粘贴长文表单：同一次使用中再打开也走草稿恢复，显示「已恢复」提示。
+        enterPasteForm();
+      }
+      sheetRef.current?.snapToIndex(index);
+    },
+    [enterPasteForm],
+  );
+
+  /** 直接进入导入模式并吸附到指定档位（纯题包待选书 / 详情页入口复用）。 */
+  const openImport = useCallback(
+    (index: number = 1) => {
+      setMode('import');
+      pasteReopenPendingRef.current = false;
+      pasteFormGenRef.current += 1;
+      setPasteOpenState(false);
+      sheetRef.current?.snapToIndex(index);
+    },
+    [setPasteOpenState],
+  );
 
   const openPaste = useCallback(() => {
     setMode('import');
@@ -414,13 +533,19 @@ export const MultiDetentSpringSheet = forwardRef<
     (next: SheetComposeMode) => {
       setMode(next);
       if (next === 'checkin') {
-        setPasteOpen(false);
+        // 离开粘贴表单前先把已输入的内容落草稿，下次点「粘贴长文」仍能恢复并提示。
+        if (shouldFlushPasteDraftOnClose({ formTouched: pasteTouchedRef.current })) {
+          void flushPasteDraftNow();
+        }
+        pasteReopenPendingRef.current = false;
+        pasteFormGenRef.current += 1;
+        setPasteOpenState(false);
       }
       if (sheetIndex >= 0 && sheetIndex < 1) {
         sheetRef.current?.snapToIndex(1);
       }
     },
-    [sheetIndex],
+    [flushPasteDraftNow, setPasteOpenState, sheetIndex],
   );
 
   /** 输入框聚焦：键盘弹起前先把抽屉抬到 88% 全幅档。 */
@@ -481,12 +606,16 @@ export const MultiDetentSpringSheet = forwardRef<
           outcome = 'error';
         }
         if (outcome === 'success') {
-          setPasteTitle('');
-          setPasteBody('');
+          cancelPasteDraftTimer();
+          pasteFormGenRef.current += 1;
+          pasteReopenPendingRef.current = false;
+          pasteTouchedRef.current = false;
+          applyPasteFields('', '');
           setPasteRestored(false);
-          setPasteOpen(false);
-          // 已入库：草稿没有用了。清失败不影响结果。
-          void resolveDraftDriver().then((driver) => clearPasteDraft(driver));
+          setPasteOpenState(false);
+          setPasteBodyHeight(0);
+          // 已入库：等队列里旧的草稿写入落定后再清，避免迟到的写把草稿又写回来。
+          void enqueuePasteDraftClear();
         } else {
           // 调用方返回 false → rejected；抛异常 → error。标题与正文原样保留供重试。
           setPasteError(outcome);
@@ -495,50 +624,67 @@ export const MultiDetentSpringSheet = forwardRef<
       .finally(() => {
         setPasteSubmitting(false);
       });
-  }, [onPasteArticle, pasteBody, pasteTitle]);
+  }, [
+    applyPasteFields,
+    cancelPasteDraftTimer,
+    enqueuePasteDraftClear,
+    onPasteArticle,
+    pasteBody,
+    pasteTitle,
+    setPasteOpenState,
+  ]);
 
   /** 标题 / 正文变化：约 450ms 防抖写草稿，写失败静默，绝不阻塞输入。 */
-  const schedulePasteDraft = useCallback((title: string, body: string) => {
-    if (pasteDraftTimerRef.current !== null) {
-      clearTimeout(pasteDraftTimerRef.current);
-    }
-    pasteDraftTimerRef.current = setTimeout(() => {
-      pasteDraftTimerRef.current = null;
-      void resolveDraftDriver().then((driver) => writePasteDraft({ title, body }, driver));
-    }, PASTE_DRAFT_DEBOUNCE_MS);
-  }, []);
+  const schedulePasteDraft = useCallback(
+    (title: string, body: string) => {
+      cancelPasteDraftTimer();
+      pasteDraftTimerRef.current = setTimeout(() => {
+        pasteDraftTimerRef.current = null;
+        void enqueuePasteDraftWrite(title, body);
+      }, PASTE_DRAFT_DEBOUNCE_MS);
+    },
+    [cancelPasteDraftTimer, enqueuePasteDraftWrite],
+  );
 
   const handlePasteTitleChange = useCallback(
     (text: string) => {
+      pasteTitleRef.current = text;
+      pasteTouchedRef.current = true;
       setPasteTitle(text);
       setPasteRestored(false);
-      schedulePasteDraft(text, pasteBody);
+      schedulePasteDraft(text, pasteBodyRef.current);
     },
-    [pasteBody, schedulePasteDraft],
+    [schedulePasteDraft],
   );
 
   const handlePasteBodyChange = useCallback(
     (text: string) => {
+      pasteBodyRef.current = text;
+      pasteTouchedRef.current = true;
       setPasteBody(text);
       setPasteRestored(false);
-      schedulePasteDraft(pasteTitle, text);
+      schedulePasteDraft(pasteTitleRef.current, text);
     },
-    [pasteTitle, schedulePasteDraft],
+    [schedulePasteDraft],
   );
 
   // 卸载时清掉草稿计时器。
   useEffect(
     () => () => {
-      if (pasteDraftTimerRef.current !== null) {
-        clearTimeout(pasteDraftTimerRef.current);
-      }
+      cancelPasteDraftTimer();
     },
-    [],
+    [cancelPasteDraftTimer],
   );
 
   const handleBackToImportList = useCallback(() => {
-    setPasteOpen(false);
-  }, []);
+    // 返回导入列表不清内存内容，但立刻落库：下次点粘贴长文能从草稿恢复并提示「已恢复」。
+    if (shouldFlushPasteDraftOnClose({ formTouched: pasteTouchedRef.current })) {
+      void flushPasteDraftNow();
+    }
+    pasteReopenPendingRef.current = false;
+    pasteFormGenRef.current += 1;
+    setPasteOpenState(false);
+  }, [flushPasteDraftNow, setPasteOpenState]);
 
   /** 背景层：appearsOnIndex 0，消失档位 -1，半透明遮罩可点关闭。 */
   const renderBackdrop = useCallback(

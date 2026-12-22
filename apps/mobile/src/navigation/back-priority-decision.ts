@@ -19,6 +19,14 @@
 /** 双击退出 App 的时间窗口（毫秒）。 */
 export const EXIT_CONFIRM_WINDOW_MS = 2000;
 
+/**
+ * 弹出「再按一次」后允许真正退出的最小间隔（毫秒）。
+ *
+ * 连按 3 次返回（尤其是刚关掉金句本 / 面板之后）时，按键间隔通常远小于该值：
+ * 落在最小间隔内的重复返回只续一次提示，绝不直接退出 App。
+ */
+export const EXIT_CONFIRM_MIN_GAP_MS = 700;
+
 /** 可停留页签。 */
 export type BackTabKey = 'today' | 'library' | 'practice' | 'club';
 
@@ -38,6 +46,8 @@ export interface BackPriorityState {
   readonly clubAdminOpen?: boolean;
   /** 周末限时冲榜赛全屏答题层是否展开（最高优先收起）。 */
   readonly sprintQuizOpen?: boolean;
+  /** 今日页打卡表单是否展开（返回键先收起表单，再走双击退出）。 */
+  readonly todayCheckinOpen?: boolean;
   /** 全屏阅读器是否打开。 */
   readonly readerOpen: boolean;
   /** 单书详情覆盖层是否打开。 */
@@ -73,7 +83,8 @@ export function resolveBackAction(state: BackPriorityState): BackAction {
     state.readerPanelOpen ||
     state.clubWelcomeOpen ||
     state.clubAdminOpen === true ||
-    state.sprintQuizOpen === true
+    state.sprintQuizOpen === true ||
+    state.todayCheckinOpen === true
   ) {
     return { kind: 'close_overlay_or_panel' };
   }
@@ -88,7 +99,7 @@ export function resolveBackAction(state: BackPriorityState): BackAction {
   }
   if (
     state.lastExitPromptAtMs !== null &&
-    state.nowMs - state.lastExitPromptAtMs >= 0 &&
+    state.nowMs - state.lastExitPromptAtMs >= EXIT_CONFIRM_MIN_GAP_MS &&
     state.nowMs - state.lastExitPromptAtMs < EXIT_CONFIRM_WINDOW_MS
   ) {
     return { kind: 'exit_app' };

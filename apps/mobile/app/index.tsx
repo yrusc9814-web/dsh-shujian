@@ -565,6 +565,10 @@ export default function ShowcaseScreen(): React.JSX.Element {
   const practiceRef = useRef<PracticeTabHandle>(null);
   /** 今日页刷新令牌：收藏 / 打卡 / 阅读进度变化后递增，驱动 TodayTab 重读本机快照。 */
   const [todayRefreshToken, setTodayRefreshToken] = useState(0);
+  /** 今日页打卡表单是否展开（问题 9：接入物理返回键优先级）。 */
+  const [todayCheckinOpen, setTodayCheckinOpen] = useState(false);
+  /** 宿主请求收起今日页打卡表单的令牌（递增一次 = 收起表单 + 收键盘）。 */
+  const [todayCheckinCloseToken, setTodayCheckinCloseToken] = useState(0);
   /** 设置页覆盖层（层级高于阅读器与单书详情，返回键只关它）。 */
   const [settingsOpen, setSettingsOpen] = useState(false);
   /** 书院管理页覆盖层（设置页内的子页面，层级高于设置页、低于新建抽屉）。 */
@@ -682,9 +686,10 @@ export default function ShowcaseScreen(): React.JSX.Element {
   const handleOpenFavoritesFromClub = useCallback(() => {
     handleOpenFavoritesFrom('club');
   }, [handleOpenFavoritesFrom]);
-  /** 关闭金句本：回到打开它的那个页签。 */
+  /** 关闭金句本：回到打开它的那个页签；来源一次性消费，下次打开重新记录。 */
   const handleCloseFavorites = useCallback(() => {
     const next = closeFavoritesState(favoritesOriginRef.current);
+    favoritesOriginRef.current = null;
     setFavoritesOpen(next.favoritesOpen);
     setActiveTab(next.activeTab);
   }, []);
@@ -1135,6 +1140,8 @@ export default function ShowcaseScreen(): React.JSX.Element {
       bookDetailOpen: detailBook !== null,
       activeTab,
       sprintQuizOpen: sprintQuizId !== null,
+      // 今日页打卡表单：返回键先收键盘（系统消费），再按一次收起表单（问题 9）。
+      todayCheckinOpen: activeTab === 'today' && todayCheckinOpen && reader.session === null,
       closeReaderPanel: () => readerRef.current?.closePanel() ?? false,
     },
     {
@@ -1162,6 +1169,9 @@ export default function ShowcaseScreen(): React.JSX.Element {
       },
       closeSprintQuiz: () => {
         requestCloseSprintQuiz();
+      },
+      closeTodayCheckin: () => {
+        setTodayCheckinCloseToken((previous) => previous + 1);
       },
       closeSettings: () => {
         // 收起设置页时一并收起书院管理页，避免孤立的 45 层悬浮。
@@ -1280,6 +1290,8 @@ export default function ShowcaseScreen(): React.JSX.Element {
               <TodayTab
                 refreshToken={todayRefreshToken}
                 onDataChanged={handleTodayDataChanged}
+                onCheckinExpandedChange={setTodayCheckinOpen}
+                closeCheckinToken={todayCheckinCloseToken}
                 onOpenBook={handleOpenBook}
                 onOpenReader={handleOpenReaderFromToday}
                 onOpenPractice={handleOpenPracticeFromToday}

@@ -64,6 +64,7 @@ import {
   readMonotonicNowMs,
   resolveSprintExitAction,
   restoreSprintQuizDraft,
+  shouldAutoSubmitSprintQuiz,
   shouldShowSprintBadge,
   sprintScoreLabel,
   SPRINT_INELIGIBLE_RESULT_COPY,
@@ -346,8 +347,9 @@ export function SprintQuizOverlayInner({
   }, [beginStart]);
 
   // 倒计时心跳：基于服务端基准 + 本机单调流逝。
-  // 展示值扣除 30 秒宽限并钳制到 05:00（computeSprintDisplayRemainingSeconds），
-  // 自动交卷仍以服务端 deadline（含宽限）为准：服务端剩余 <= 0 才交卷。
+  // 展示值扣除 30 秒宽限并钳制到 05:00（computeSprintDisplayRemainingSeconds）。
+  // 问题 8：显示走到 00:00 时立即自动交卷——此时仍在服务端截止时间（含 30 秒宽限）
+  // 之内，交卷照常计成绩并马上进入成绩页，不再多等整个宽限期。
   useEffect(() => {
     if (phase !== 'quiz') {
       return undefined;
@@ -356,21 +358,17 @@ export function SprintQuizOverlayInner({
       if (!mountedRef.current) {
         return;
       }
-      const serverRemaining = computeSprintRemainingSeconds(
-        deadlineRef.current,
-        serverNowRef.current,
-        elapsedMonotonicMs(),
-      );
+      const elapsed = elapsedMonotonicMs();
       setRemainingSec(
         computeSprintDisplayRemainingSeconds(
           deadlineRef.current,
           serverNowRef.current,
-          elapsedMonotonicMs(),
+          elapsed,
           SPRINT_GRACE_SECONDS,
           SPRINT_BASE_SECONDS,
         ),
       );
-      if (serverRemaining <= 0) {
+      if (shouldAutoSubmitSprintQuiz(deadlineRef.current, serverNowRef.current, elapsed)) {
         void doSubmit();
       }
     };

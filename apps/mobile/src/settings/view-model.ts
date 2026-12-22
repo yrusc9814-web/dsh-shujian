@@ -332,8 +332,11 @@ export function validateJoinForm(draft: JoinFormDraft): JoinFormErrors {
 /**
  * 键盘弹起 / 收起时 ScrollView 底部内边距。
  *
- * 键盘高度非法（NaN / 负数 / Infinity）一律回落安全区兜底；
- * 键盘弹起时按键盘高度 + 16 保障加入按钮完整可见。
+ * - 键盘高度非法（NaN / 负数 / Infinity）一律回落安全区兜底；
+ * - 键盘弹起时按「键盘高度 + 安全区底部 + 16」：
+ *   RN Android 的 `endCoordinates.height` 已扣除系统导航栏（bar inset），
+ *   而设置页 ScrollView 一直铺到屏幕底（bottomGap=0），必须把安全区加回来，
+ *   再加 16dp 留白，加入按钮底边才真正高于键盘顶边（不被导航栏高度吃掉）。
  */
 export function resolveFormBottomPadding(
   keyboardHeight: number,
@@ -350,5 +353,5 @@ export function resolveFormBottomPadding(
   ) {
     return safeInsets + 24;
   }
-  return Math.round(keyboardHeight) + 16;
+  return safeInsets + Math.round(keyboardHeight) + 16;
 }

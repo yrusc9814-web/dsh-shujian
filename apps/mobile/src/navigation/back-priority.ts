@@ -17,7 +17,11 @@ import {
   type BackTabKey,
 } from './back-priority-decision';
 
-export { EXIT_CONFIRM_WINDOW_MS, resolveBackAction } from './back-priority-decision';
+export {
+  EXIT_CONFIRM_MIN_GAP_MS,
+  EXIT_CONFIRM_WINDOW_MS,
+  resolveBackAction,
+} from './back-priority-decision';
 export type { BackAction, BackPriorityState, BackTabKey } from './back-priority-decision';
 
 /** `useBackPriority` 的副作用注入。 */
@@ -30,6 +34,8 @@ export interface BackPriorityHandlers {
   readonly closeClubAdmin?: () => void;
   /** 收起周末限时冲榜赛答题层。 */
   readonly closeSprintQuiz?: () => void;
+  /** 收起今日页展开中的打卡表单（问题 9：第 1 次返回收键盘，第 2 次收表单）。 */
+  readonly closeTodayCheckin?: () => void;
   /** 关闭当前最上层抽屉 / 面板 / 欢迎层，返回 true 表示确实关掉了东西。 */
   readonly closeOverlayOrPanel: () => boolean;
   /** 退出阅读器并保存进度（必须同步触发保存编排）。 */
@@ -58,6 +64,8 @@ export interface BackPrioritySnapshot {
   readonly clubAdminOpen?: boolean;
   /** 周末限时冲榜赛全屏答题层是否展开（最高优先收起）。 */
   readonly sprintQuizOpen?: boolean;
+  /** 今日页打卡表单是否展开（返回键先收起表单）。 */
+  readonly todayCheckinOpen?: boolean;
   /** 关闭阅读器内部面板（目录 / 外观）的专用回调；缺省退回到 `closeOverlayOrPanel`。 */
   readonly closeReaderPanel?: () => boolean;
   /** 关闭书院管理页的专用回调；缺省退回到 `closeOverlayOrPanel`。 */
@@ -137,6 +145,14 @@ export function useBackPriority(
           h.closeOverlayOrPanel();
           return true;
         }
+        if (current.todayCheckinOpen === true) {
+          if (h.closeTodayCheckin !== undefined) {
+            h.closeTodayCheckin();
+          } else {
+            h.closeOverlayOrPanel();
+          }
+          return true;
+        }
         // 其余（阅读器面板 / 书院欢迎）：面板专用回调成功则结束，否则兜底关闭。
         const closedByReader =
           current.readerPanelOpen && current.closeReaderPanel !== undefined
@@ -188,7 +204,8 @@ export function useBackPriority(
       state.favoritesOpen ||
       state.createSheetOpen ||
       state.clubWelcomeOpen ||
-      state.readerPanelOpen
+      state.readerPanelOpen ||
+      state.todayCheckinOpen === true
     ) {
       lastPromptAtRef.current = null;
     }
@@ -203,5 +220,6 @@ export function useBackPriority(
     state.readerOpen,
     state.readerPanelOpen,
     state.settingsOpen,
+    state.todayCheckinOpen,
   ]);
 }
