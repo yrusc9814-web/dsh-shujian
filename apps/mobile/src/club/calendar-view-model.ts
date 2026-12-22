@@ -60,3 +60,18 @@ export function buildCalendarModel(
     checkedDays: [...checked].sort((a, b) => a - b),
   };
 }
+
+/** 打卡日历色块图例：深绿色（colors.done）表示已打卡。 */
+export const CALENDAR_CHECKED_LEGEND_COPY = '深绿色表示已打卡';
+
+/** 点按日期格的反馈文案：已打卡给出确认，未打卡明确说「这天没有打卡」。 */
+export function describeCalendarDayTap(
+  monthLabel: string,
+  day: number,
+  checked: boolean,
+): string {
+  if (!checked) {
+    return '这天没有打卡';
+  }
+  return `${monthLabel}${day}日已打卡`;
+}

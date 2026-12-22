@@ -3,11 +3,11 @@
  *
  * 基于 @gorhom/bottom-sheet v5 的三档位（42% / 62% / 88%）新建抽屉：
  * - 两种内容模式：「书见于行打卡」与「导入书目与长文」，Chip 切换；
- * - 导入模式四个真入口：EPUB / TXT / `.glint.json` 题包 / 粘贴长文；
+ * - 导入模式主入口：EPUB / TXT / 粘贴长文；`.glint.json` 题包收进默认折叠的「高级导入」；
  * - 粘贴长文是抽屉内联表单（标题 + 多行正文），聚焦即抬到 88% 全幅档；
  * - 导入期间（含收起抽屉后）在抽屉内与书房顶部同步显示进度卡与「取消」；
  * - 纯题包需要选择绑定目标时，在抽屉内列出可绑定本地书；
- * - 顶行档位 Chip 快捷吸附；切换模式时若档位过低自动抬到 62%；
+ * - 42% / 62% / 88% 档位 Chip 收进默认折叠的「更多选项」；切换模式时若档位过低自动抬到 62%；
  * - 物理返回键在抽屉展开时拦截并收起；
  * - 键盘：keyboardBehavior="extend" + android_keyboardInputMode="adjustPan"，
  *   输入框获得焦点且档位低于全幅时主动抬到 88%，并用 Keyboard 事件记录
@@ -174,7 +174,7 @@ interface ImportItemDefinition {
   readonly icon: LucideIcon;
 }
 
-/** 「导入书目与长文」固定条目（四种真入口）。 */
+/** 「导入书目与长文」固定条目（主列表：EPUB / TXT / 粘贴长文）。 */
 const IMPORT_ITEMS: readonly ImportItemDefinition[] = [
   {
     kind: 'epub',
@@ -189,16 +189,20 @@ const IMPORT_ITEMS: readonly ImportItemDefinition[] = [
     icon: FileText,
   },
   {
-    kind: 'pack',
-    label: '题包 (.glint.json)',
-    meta: '完整书包升级 · 纯题包自动绑定本地书',
-    icon: FileJson,
-  },
-  {
     kind: 'article',
     label: '粘贴长文',
     meta: '直接贴进抽屉 · 长文自动分段成书',
     icon: ClipboardPaste,
+  },
+];
+
+/** 收进「高级导入」的条目（默认折叠）：题包 (.glint.json)。 */
+const ADVANCED_IMPORT_ITEMS: readonly ImportItemDefinition[] = [
+  {
+    kind: 'pack',
+    label: '题包 (.glint.json)',
+    meta: '完整书包升级 · 纯题包自动绑定本地书',
+    icon: FileJson,
   },
 ];
 
@@ -297,6 +301,10 @@ export const MultiDetentSpringSheet = forwardRef<
   const sheetRef = useRef<BottomSheetRef>(null);
   const [sheetIndex, setSheetIndex] = useState(-1);
   const [mode, setMode] = useState<SheetComposeMode>('checkin');
+  /** 档位快捷 Chip 收在「更多选项」里，默认折叠。 */
+  const [detentOptionsOpen, setDetentOptionsOpen] = useState(false);
+  /** 导入列表里的「高级导入」（题包 .glint.json）默认折叠。 */
+  const [advancedImportOpen, setAdvancedImportOpen] = useState(false);
   const [note, setNote] = useState('');
   // 绑定书院时默认开启「同步分享到书院动态」；未绑定不打扰。
   const [shareToClub, setShareToClub] = useState(true);
@@ -762,8 +770,29 @@ export const MultiDetentSpringSheet = forwardRef<
             <RoundKey icon={X} accessibilityLabel="关闭新建抽屉" onPress={close} />
           </View>
 
-          {/* 档位快捷切换行：粘贴长文 + 键盘弹起时折叠（保留模式 Chip 让用户仍知道在哪） */}
-          {!pasteCompact ? (
+          {/* 功能切换行（档位快捷 Chip 收进「更多选项」，默认折叠） */}
+          <View style={{ flexDirection: 'row', columnGap: 8, flexWrap: 'wrap', marginTop: 8 }}>
+            <Chip
+              label="读书打卡"
+              selected={isCheckin}
+              onPress={() => switchMode('checkin')}
+            />
+            <Chip
+              label="导入书目与长文"
+              selected={!isCheckin}
+              onPress={() => switchMode('import')}
+            />
+            <Chip
+              label="更多选项"
+              selected={detentOptionsOpen}
+              onPress={() => {
+                setDetentOptionsOpen((previous) => !previous);
+              }}
+            />
+          </View>
+
+          {/* 更多选项展开后才显示 42% / 62% / 88% 档位；粘贴长文 + 键盘弹起时折叠 */}
+          {detentOptionsOpen && !pasteCompact ? (
             <View
               style={{
                 flexDirection: 'row',
@@ -782,20 +811,6 @@ export const MultiDetentSpringSheet = forwardRef<
               ))}
             </View>
           ) : null}
-
-          {/* 功能切换行 */}
-          <View style={{ flexDirection: 'row', columnGap: 8, flexWrap: 'wrap', marginTop: 8 }}>
-            <Chip
-              label="书见于行打卡"
-              selected={isCheckin}
-              onPress={() => switchMode('checkin')}
-            />
-            <Chip
-              label="导入书目与长文"
-              selected={!isCheckin}
-              onPress={() => switchMode('import')}
-            />
-          </View>
 
           {/* 进行中的导入：抽屉保持打开时也看得到进度与取消 */}
           {showProgress ? (
@@ -837,16 +852,16 @@ export const MultiDetentSpringSheet = forwardRef<
           {isCheckin ? (
             <View style={{ marginTop: 10 }}>
               <SansText variant="meta" style={{ color: colors.ink2 }}>
-                记下今天读到的一句话，明日整理成书见。
+                记下今天读到的一句话，明天再来回看。
               </SansText>
               <BottomSheetTextInput
                 value={note}
                 onChangeText={setNote}
                 onFocus={handleInputFocus}
-                placeholder="写下今天的书见于行"
+                placeholder="写下今天的读书打卡"
                 placeholderTextColor={colors.ink3}
                 returnKeyType="done"
-                accessibilityLabel="书见于行打卡输入框"
+                accessibilityLabel="读书打卡输入框"
                 style={{
                   height: layout.inputHeight,
                   borderRadius: radii.input,
@@ -964,6 +979,35 @@ export const MultiDetentSpringSheet = forwardRef<
                   />
                 );
               })}
+              <StateRow
+                title="高级导入"
+                meta="题包 (.glint.json) · 完整书包升级或绑定本地书"
+                leading={<GlyphTile icon={FileJson} accessibilityLabel="高级导入" />}
+                showDivider={advancedImportOpen}
+                onPress={() => {
+                  setAdvancedImportOpen((previous) => !previous);
+                }}
+                trailing={
+                  <SansText variant="caption" style={{ color: colors.ink3 }}>
+                    {advancedImportOpen ? '收起' : '展开'}
+                  </SansText>
+                }
+              />
+              {advancedImportOpen
+                ? ADVANCED_IMPORT_ITEMS.map((item, i) => {
+                    const IconGlyph = item.icon;
+                    return (
+                      <StateRow
+                        key={item.kind}
+                        title={item.label}
+                        meta={item.meta}
+                        leading={<GlyphTile icon={IconGlyph} accessibilityLabel={item.label} />}
+                        showDivider={i < ADVANCED_IMPORT_ITEMS.length - 1}
+                        onPress={() => handleImportPress(item)}
+                      />
+                    );
+                  })
+                : null}
             </View>
           )}
         </BottomSheetScrollView>

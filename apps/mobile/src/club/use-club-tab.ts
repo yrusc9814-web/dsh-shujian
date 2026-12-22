@@ -91,6 +91,8 @@ export interface ClubTabController {
   readonly sprint: SprintCurrentResponse | null;
   readonly cloudPacks: readonly CloudPackManifestEntry[];
   readonly creatingSprint: boolean;
+  /** 离线中（当前展示的是上次缓存数据；在线刷新成功后归 false）。 */
+  readonly offline: boolean;
   /** 冲榜赛剩余秒数（服务端基准 + 本机单调流逝，每 500ms 更新）。 */
   readonly sprintRemainingSeconds: number;
   readonly calendarModel: ReturnType<typeof buildCalendarModel>;
@@ -114,6 +116,7 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
   const [sprint, setSprint] = useState<SprintCurrentResponse | null>(null);
   const [cloudPacks, setCloudPacks] = useState<readonly CloudPackManifestEntry[]>([]);
   const [creatingSprint, setCreatingSprint] = useState(false);
+  const [offline, setOffline] = useState(false);
   const [checkinDates, setCheckinDates] = useState<readonly string[]>([]);
   const [likeOverrides, setLikeOverrides] = useState<
     ReadonlyMap<string, { readonly liked: boolean; readonly likeCount: number }>
@@ -276,9 +279,15 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
         // 补传失败（离线）不阻塞总览拉取。
       }
       const result = await fetchClubOverview(driver, expoSecureSecretStore);
-      if (mountedRef.current && result.ok) {
-        setOverview(result.data);
-        setLikeOverrides(new Map());
+      if (mountedRef.current) {
+        if (result.ok) {
+          setOverview(result.data);
+          setLikeOverrides(new Map());
+          // `source === 'cache'` 说明在线拉取失败、回退到了上次缓存。
+          setOffline(result.source === 'cache');
+        } else if (result.kind === 'network' || result.kind === 'timeout') {
+          setOffline(true);
+        }
       }
       const sprintResult = await fetchCurrentSprint(driver, expoSecureSecretStore);
       if (mountedRef.current && sprintResult.ok) {
@@ -420,7 +429,7 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
               ),
             },
       );
-      showPillToast({ message: `已拍了拍${entry.displayName}，邀他今晚一起读书`, kind: 'poke' });
+      showPillToast({ message: `拍了拍 ${entry.displayName}`, kind: 'poke' });
       return;
     }
     if (result.errorCode === 'club.poke_daily_limit') {
@@ -488,20 +497,20 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
     }
     const firstPack = manifest.manifest.packs[0];
     if (firstPack === undefined) {
-      showPillToast({ message: '书院云端还没有书包，先上传一本再发起冲榜赛吧', kind: 'poke' });
+      showPillToast({ message: '书院云端还没有书包，先上传一本再发起答题赛吧', kind: 'poke' });
       return;
     }
     setCreatingSprint(true);
     try {
       const created = await createClubSprint(driver, expoSecureSecretStore, {
         packId: firstPack.packId,
-        title: `周末限时冲榜 · ${firstPack.title}`,
+        title: `周末答题赛 · ${firstPack.title}`,
       });
       if (!mountedRef.current) {
         return;
       }
       if (created.ok) {
-        showPillToast({ message: '本周周末冲榜赛已发起，书友可以来挑战了', kind: 'checkin' });
+        showPillToast({ message: '周末答题赛已发起，书友可以来挑战了', kind: 'checkin' });
         const sprintResult = await fetchCurrentSprint(driver, expoSecureSecretStore);
         if (mountedRef.current && sprintResult.ok) {
           setSprint(sprintResult.data);
@@ -540,6 +549,7 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
     sprint,
     cloudPacks,
     creatingSprint,
+    offline,
     sprintRemainingSeconds,
     calendarModel,
     feedItems,

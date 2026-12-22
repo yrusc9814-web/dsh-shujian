@@ -10,7 +10,7 @@
 import { useCallback } from 'react';
 import type { ReactElement } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
-import { BookOpen, Dumbbell, Plus, Sun, Users } from 'lucide-react-native';
+import { BookCheck, BookOpen, Plus, Sun, Users } from 'lucide-react-native';
 import type { LucideIcon } from 'lucide-react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
@@ -34,7 +34,7 @@ const TABS: readonly BaizeTabDefinition[] = [
   { key: 'today', label: '今日', icon: Sun },
   { key: 'library', label: '书房', icon: BookOpen },
   { key: 'create', icon: Plus },
-  { key: 'practice', label: '训练', icon: Dumbbell },
+  { key: 'practice', label: '练习', icon: BookCheck },
   { key: 'club', label: '书院', icon: Users },
 ];
 

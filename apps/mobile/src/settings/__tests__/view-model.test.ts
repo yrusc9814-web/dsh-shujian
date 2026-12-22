@@ -91,7 +91,7 @@ describe('REMINDER_TIME_PRESETS / isReminderPresetSelected', () => {
 
 describe('maskStoredApiKey', () => {
   it('两态文案', () => {
-    expect(maskStoredApiKey(true)).toBe('已存入系统安全存储（SQLite 零明文）');
+    expect(maskStoredApiKey(true)).toBe('已存入系统安全存储');
     expect(maskStoredApiKey(false)).toBe('尚未配置密钥');
   });
 });
@@ -135,12 +135,9 @@ describe('summarizeSyncStatus', () => {
     const summary = summarizeSyncStatus({
       pendingOutboxCount: 3,
       ackedEventCount: 12,
-      clientInstallId: 'abcdef1234567890',
     });
     expect(summary).toEqual({
-      modeLabel: '本机离线优先模式（SQLite WAL）',
       queueLabel: '3 条本地记录待同步',
-      deviceShortId: 'abcdef12',
     });
   });
 
@@ -148,20 +145,16 @@ describe('summarizeSyncStatus', () => {
     const summary = summarizeSyncStatus({
       pendingOutboxCount: 0,
       ackedEventCount: 42,
-      clientInstallId: 'short',
     });
     expect(summary.queueLabel).toBe('42 条记录已在本机妥善保存');
-    expect(summary.deviceShortId).toBe('short');
   });
 
-  it('负数 / 非整数按 0 处理，空安装 id 回落「本机设备」', () => {
+  it('负数 / 非整数按 0 处理', () => {
     const summary = summarizeSyncStatus({
       pendingOutboxCount: -5,
       ackedEventCount: 2.5,
-      clientInstallId: '',
     });
     expect(summary.queueLabel).toBe('0 条记录已在本机妥善保存');
-    expect(summary.deviceShortId).toBe('本机设备');
   });
 });
 

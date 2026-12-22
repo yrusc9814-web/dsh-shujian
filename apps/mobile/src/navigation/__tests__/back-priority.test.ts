@@ -365,6 +365,63 @@ describe('书院管理页优先级（T-M4-B4 追加）', () => {
   });
 });
 
+describe('设置页「退出书院」确认框优先级（T-M5-UX2 追加）', () => {
+  it('settingsLogoutConfirmOpen: true → close_overlay_or_panel，而不是直接关设置页或退出 App', () => {
+    expect(
+      resolveBackAction(baseState({ settingsOpen: true, settingsLogoutConfirmOpen: true })),
+    ).toEqual({ kind: 'close_overlay_or_panel' });
+    expect(
+      resolveBackAction(
+        baseState({
+          settingsLogoutConfirmOpen: true,
+          lastExitPromptAtMs: 5_000,
+          nowMs: 5_400,
+        }),
+      ),
+    ).toEqual({ kind: 'close_overlay_or_panel' });
+  });
+
+  it('确认框展开时仍让位给更高层的冲榜赛 / 书院管理页', () => {
+    expect(
+      resolveBackAction(
+        baseState({
+          settingsOpen: true,
+          settingsLogoutConfirmOpen: true,
+          sprintQuizOpen: true,
+        }),
+      ),
+    ).toEqual({ kind: 'close_overlay_or_panel' });
+    expect(
+      resolveBackAction(
+        baseState({
+          settingsOpen: true,
+          settingsLogoutConfirmOpen: true,
+          clubAdminOpen: true,
+        }),
+      ),
+    ).toEqual({ kind: 'close_overlay_or_panel' });
+  });
+
+  it('Hook 分发：确认框分支位于设置页之前；并支持设置页内注册的拦截器', () => {
+    const hookUrl = new URL('../back-priority.ts', import.meta.url);
+    const hookPath = decodeURIComponent(hookUrl.pathname).replace(/^\/([A-Za-z]:)/, '$1');
+    const hookSource = readFileSync(hookPath, 'utf8');
+    const confirmIndex = hookSource.indexOf('if (current.settingsLogoutConfirmOpen === true)');
+    const interceptIndex = hookSource.indexOf('if (current.settingsOpen && settingsDialogIntercept !== null)');
+    const settingsIndex = hookSource.indexOf('if (current.settingsOpen) {');
+    expect(confirmIndex).toBeGreaterThan(0);
+    expect(interceptIndex).toBeGreaterThan(confirmIndex);
+    expect(settingsIndex).toBeGreaterThan(interceptIndex);
+    expect(hookSource).toContain('h.closeSettingsLogoutConfirm()');
+    // 设置页注册 / 注销自己的确认框拦截。
+    const settingsUrl = new URL('../../settings/SettingsOverlay.tsx', import.meta.url);
+    const settingsPath = decodeURIComponent(settingsUrl.pathname).replace(/^\/([A-Za-z]:)/, '$1');
+    const settingsSource = readFileSync(settingsPath, 'utf8');
+    expect(settingsSource).toContain('registerSettingsDialogBackIntercept({ close: closeLogoutConfirm })');
+    expect(settingsSource).toContain('closeLogoutConfirm');
+  });
+});
+
 describe('冲榜赛答题层优先级（T-M4-B5a-round2 追加）', () => {
   it('activeTab: club + sprintQuizOpen: true → close_overlay_or_panel，而不是切回今日 Tab', () => {
     expect(

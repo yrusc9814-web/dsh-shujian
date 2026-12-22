@@ -22,7 +22,7 @@ export const REMINDER_CHANNEL_ID = 'daily-study-reminder';
 export const REMINDER_NOTIFICATION_TITLE = '今日轻读';
 
 /** 提醒正文。 */
-export const REMINDER_NOTIFICATION_BODY = '留三分钟，读一段书见的句子。';
+export const REMINDER_NOTIFICATION_BODY = '留三分钟，读一段今天的句子。';
 
 /** 每日提醒配置（持久化形态）。 */
 export interface DailyReminderConfig {

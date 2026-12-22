@@ -35,7 +35,7 @@ import { lockBootTiming, type BootTiming } from '../src/probe/boot-timing';
 import { runSqliteWalProbe, type SqliteProbeResult } from '../src/probe/sqlite';
 import { round1 } from '../src/probe/stats';
 import { pickImportFile } from '../src/library/file-picker';
-import { useLibrary } from '../src/library/use-library';
+import { useLibrary, type SaveCheckinShareChoice } from '../src/library/use-library';
 import { BookReaderOverlay } from '../src/reader/BookReaderOverlay';
 import type { BookReaderOverlayHandle } from '../src/reader/BookReaderOverlay';
 import { useReader } from '../src/reader/use-reader';
@@ -58,6 +58,11 @@ import { ClubAdminOverlay, ClubTabView, SprintQuizOverlay } from '../src/club';
 import type { SprintQuizOverlayHandle } from '../src/club';
 import { expoSecureSecretStore } from '../src/ai';
 import { getMobileDatabase } from '../src/db/init';
+import {
+  bindLatestCheckinBook,
+  hasLocalCheckinSince,
+  localDateOf,
+} from '../src/db/checkin-store';
 import { syncClubNow } from '../src/sync';
 import type { CloudPackViewItem, CloudPacksStatus } from '../src/library/types';
 import { useBackPriority } from '../src/navigation/back-priority';
@@ -118,7 +123,6 @@ interface ProbeEntry {
   readonly href: '/reader-probe' | '/safe-area-probe' | '/sheet-probe';
   readonly title: string;
   readonly caption: string;
-  readonly eyebrow: string;
 }
 
 const PROBE_ENTRIES: readonly ProbeEntry[] = [
@@ -126,19 +130,16 @@ const PROBE_ENTRIES: readonly ProbeEntry[] = [
     href: '/reader-probe',
     title: '阅读负载与墨滴',
     caption: '2 万字中文 · 思源宋体 · Skia 快照连测',
-    eyebrow: 'READER',
   },
   {
     href: '/safe-area-probe',
     title: '全面屏安全区',
     caption: 'targetSdk 36 · edge-to-edge 四向 insets',
-    eyebrow: 'SAFE AREA',
   },
   {
     href: '/sheet-probe',
     title: '多档抽屉',
     caption: 'BottomSheet v5 · 键盘避让 · 返回键',
-    eyebrow: 'BOTTOM SHEET',
   },
 ];
 
@@ -395,9 +396,6 @@ function ProbeLinks(): React.JSX.Element {
                 {entry.caption}
               </SansText>
             </View>
-            <SansText variant="eyebrow" style={styles.probeEyebrow}>
-              {entry.eyebrow}
-            </SansText>
           </Pressable>
         </Link>
       ))}
@@ -421,9 +419,6 @@ function ClubWelcome({
   return (
     <FullBaizeScreen bottomGap={0} statusBarStyle={null}>
       <View style={styles.welcomeBody}>
-        <SansText variant="eyebrow" style={styles.welcomeEyebrow}>
-          GLINT FOLIO
-        </SansText>
         <SerifText
           style={[styles.welcomeLine, { fontSize: welcome.fontSize, lineHeight: welcome.lineHeight }]}
         >
@@ -565,7 +560,7 @@ export default function ShowcaseScreen(): React.JSX.Element {
   const practiceRef = useRef<PracticeTabHandle>(null);
   /** 今日页刷新令牌：收藏 / 打卡 / 阅读进度变化后递增，驱动 TodayTab 重读本机快照。 */
   const [todayRefreshToken, setTodayRefreshToken] = useState(0);
-  /** 今日页打卡表单是否展开（问题 9：接入物理返回键优先级）。 */
+  /** 今日页内联打卡回看面板是否展开（问题 9：接入物理返回键优先级）。 */
   const [todayCheckinOpen, setTodayCheckinOpen] = useState(false);
   /** 宿主请求收起今日页打卡表单的令牌（递增一次 = 收起表单 + 收键盘）。 */
   const [todayCheckinCloseToken, setTodayCheckinCloseToken] = useState(0);
@@ -1062,6 +1057,43 @@ export default function ShowcaseScreen(): React.JSX.Element {
     [library],
   );
 
+  /**
+   * 今日页打卡（T-M5-UX2 / E + F1）：
+   * - 统一走数据层 `saveCheckin(note, shareChoice)`：已加入书院由今日页传
+   *   `{ sharedToClub: !onlyMe }`，未加入书院传 `undefined`（数据层默认 false）；
+   * - 保存完成后把这条本地打卡关联到当前续读书，供「我的打卡」回看显示书名；
+   * - `sinceMs` 限定只关联本次新写入的行，写入失败时安静跳过。
+   */
+  const handleTodaySaveCheckin = useCallback(
+    async (
+      note: string,
+      shareChoice: SaveCheckinShareChoice | undefined,
+      bookId: string | null,
+    ): Promise<boolean> => {
+      const sinceMs = Date.now();
+      await library.saveCheckin(note, shareChoice);
+      const localDate = localDateOf();
+      const driver = getMobileDatabase();
+      if (driver === null) {
+        return false;
+      }
+      let saved = false;
+      if (bookId !== null) {
+        try {
+          saved = await bindLatestCheckinBook(driver, { bookId, sinceMs, localDate });
+        } catch {
+          // 打卡本身已经落库；书名关联失败不影响记录与回看列表主数据。
+          saved = false;
+        }
+      }
+      if (!saved) {
+        saved = await hasLocalCheckinSince(driver, { sinceMs, localDate });
+      }
+      return saved;
+    },
+    [library],
+  );
+
   /** 抽屉导入条目：按 kind 打开系统文件选择器，导入在后台非阻塞进行。 */
   const handleImportItemPress = useCallback(
     (kind: SheetImportKind, label: string) => {
@@ -1140,7 +1172,7 @@ export default function ShowcaseScreen(): React.JSX.Element {
       bookDetailOpen: detailBook !== null,
       activeTab,
       sprintQuizOpen: sprintQuizId !== null,
-      // 今日页打卡表单：返回键先收键盘（系统消费），再按一次收起表单（问题 9）。
+      // 今日页「我的打卡」回看面板：返回键先收键盘（系统消费），再按一次收起内联面板（问题 9）。
       todayCheckinOpen: activeTab === 'today' && todayCheckinOpen && reader.session === null,
       closeReaderPanel: () => readerRef.current?.closePanel() ?? false,
     },
@@ -1244,7 +1276,7 @@ export default function ShowcaseScreen(): React.JSX.Element {
       previous.has('practice') ? previous : new Set([...previous, 'practice']),
     );
     showPillToast({
-      message: mode === 'review' ? '已切到训练场，去复习到期错题' : '已切到训练场，做一组随堂微练',
+      message: mode === 'review' ? '已切到练习，去复习到期错题' : '已切到练习，做一组小测',
       kind: 'checkin',
     });
   }, []);
@@ -1292,7 +1324,7 @@ export default function ShowcaseScreen(): React.JSX.Element {
                 onDataChanged={handleTodayDataChanged}
                 onCheckinExpandedChange={setTodayCheckinOpen}
                 closeCheckinToken={todayCheckinCloseToken}
-                onOpenBook={handleOpenBook}
+                onSaveCheckin={handleTodaySaveCheckin}
                 onOpenReader={handleOpenReaderFromToday}
                 onOpenPractice={handleOpenPracticeFromToday}
                 onOpenFavorites={handleOpenFavorites}

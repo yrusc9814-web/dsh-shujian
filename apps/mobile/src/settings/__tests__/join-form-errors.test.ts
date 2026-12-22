@@ -273,44 +273,29 @@ describe('resolveFormBottomPadding', () => {
   });
 });
 
-describe('设置页同步状态行（第 10 项 m4-02：重复行去重）', () => {
-  it('key 唯一且固定为 mode / queue / device', () => {
-    expect(SETTINGS_SYNC_ROW_KEYS).toEqual(['mode', 'queue', 'device']);
-    const rows = buildSettingsSyncRows({
-      modeLabel: 'a',
-      queueLabel: 'b',
-      deviceShortId: 'c',
-    });
-    expect(rows.map((row) => row.key)).toEqual(['mode', 'queue', 'device']);
+describe('设置页同步状态行', () => {
+  it('只保留待同步队列一行', () => {
+    expect(SETTINGS_SYNC_ROW_KEYS).toEqual(['queue']);
+    const rows = buildSettingsSyncRows({ queueLabel: 'b' });
+    expect(rows.map((row) => row.key)).toEqual(['queue']);
     expect(new Set(rows.map((row) => row.key)).size).toBe(rows.length);
   });
 
   it('title 唯一且与组件文案一致', () => {
-    const rows = buildSettingsSyncRows({
-      modeLabel: 'a',
-      queueLabel: 'b',
-      deviceShortId: 'c',
-    });
+    const rows = buildSettingsSyncRows({ queueLabel: 'b' });
     const titles = rows.map((row) => row.title);
     expect(new Set(titles).size).toBe(titles.length);
-    expect(titles).toEqual([
-      SETTINGS_SYNC_ROW_TITLES.mode,
-      SETTINGS_SYNC_ROW_TITLES.queue,
-      SETTINGS_SYNC_ROW_TITLES.device,
-    ]);
+    expect(titles).toEqual([SETTINGS_SYNC_ROW_TITLES.queue]);
     expect(SETTINGS_SYNC_ROW_TITLES.queue).toBe('待同步队列');
-    expect(SETTINGS_SYNC_ROW_TITLES.device).toBe('本机设备');
   });
 
-  it('源码断言：SettingsOverlay 里「待同步队列」「本机设备」各只出现一次（title=）', () => {
+  it('源码断言：同步状态区走 buildSettingsSyncRows，不再出现本机设备', () => {
     const overlayUrl = new URL('../SettingsOverlay.tsx', import.meta.url);
     const overlayPath = decodeURIComponent(overlayUrl.pathname).replace(/^\/([A-Za-z]:)/, '$1');
     const source = readFileSync(overlayPath, 'utf8');
-    // 同步状态区走 buildSettingsSyncRows（title 来自 SETTINGS_SYNC_ROW_TITLES）。
-    expect(source).not.toContain('title="待同步队列" meta={deviceShortCode}');
+    expect(source).toContain('buildSettingsSyncRows');
+    expect(source).not.toContain('本机设备');
     const titleFromRows = [...source.matchAll(/title=\{row\.title\}/g)];
     expect(titleFromRows).toHaveLength(1);
-    // 书院卡不再出现重复行（绑定卡区域没有这两个 title 字面量）。
-    expect(source).not.toContain('title="待同步队列" meta={deviceShortCode}');
   });
 });

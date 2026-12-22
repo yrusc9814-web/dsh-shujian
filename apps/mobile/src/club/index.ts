@@ -33,6 +33,13 @@ export {
   buildClubAdminOverviewView,
   describeInlineConfirmLabel,
   describeLogoutAllLabel,
+  CLUB_LOGOUT_BUTTON_LABEL,
+  CLUB_LOGOUT_IMPACT_COPY,
+  CLUB_LOGOUT_ALL_OPTION_LABEL,
+  CLUB_LOGOUT_CONFIRM_TITLE,
+  CLUB_LOGOUT_CONFIRM_ACTION_LABEL,
+  CLUB_LOGOUT_CANCEL_LABEL,
+  CLUB_OFFLINE_BANNER_COPY,
   formatDeviceShortCode,
   shouldRenderDevProbe,
   buildSprintInProgressCopy,
@@ -71,7 +78,11 @@ export type { ClubAdminOverlayProps } from './ClubAdminOverlay';
 export { ClubTabView } from './ClubTabView';
 export type { ClubTabViewProps } from './ClubTabView';
 export { useClubTab, readLocalCheckinDates, resolveClubDriver } from './use-club-tab';
-export { buildCalendarModel } from './calendar-view-model';
+export {
+  buildCalendarModel,
+  CALENDAR_CHECKED_LEGEND_COPY,
+  describeCalendarDayTap,
+} from './calendar-view-model';
 export type { ClubCalendarModel } from './calendar-view-model';
 export type {
   ClubTabController,

@@ -58,8 +58,13 @@ import {
 } from './sprint-view-model';
 import {
   buildSprintInProgressCopy,
+  CLUB_OFFLINE_BANNER_COPY,
   shouldRenderDevProbe,
 } from './view-model';
+import {
+  CALENDAR_CHECKED_LEGEND_COPY,
+  describeCalendarDayTap,
+} from './calendar-view-model';
 import { useClubTab } from './use-club-tab';
 import type { ClubFeedItem, ClubLeaderboardEntry } from '../sync';
 
@@ -115,7 +120,7 @@ function ClubLeaderboardRow({
         ? `在读《${reading.title}》第 ${reading.chapterIndex + 1} 章`
         : `在读第 ${reading.chapterIndex + 1} 章`;
   const bonusLabel =
-    entry.sprintBonusPoints > 0 ? ` · 冲榜 +${entry.sprintBonusPoints}` : '';
+    entry.sprintBonusPoints > 0 ? ` · 答题赛 +${entry.sprintBonusPoints}` : '';
   return (
     <View style={styles.leaderboardRow}>
       <SerifText variant="name" style={styles.rankNumber}>
@@ -170,9 +175,7 @@ function ClubFeedRow({
           {item.displayName}
         </SerifText>
         <SansText style={styles.feedNote}>
-          {item.note !== null && item.note.trim().length > 0
-            ? item.note
-            : item.title ?? '今日书见于行'}
+          {item.note !== null && item.note.trim().length > 0 ? item.note : '今日读书打卡'}
         </SansText>
         <SansText variant="caption" style={styles.feedMeta}>
           {item.scoringDate}
@@ -182,6 +185,7 @@ function ClubFeedRow({
         active={item.likedByMe}
         count={item.likeCount}
         label={item.likedByMe ? `收回给${item.displayName}的点赞` : `给${item.displayName}点一颗心`}
+        hitSlop={8}
         onToggle={(nextActive) => {
           onToggleLike(item, nextActive);
         }}
@@ -337,6 +341,7 @@ export function ClubTabView({
     sprint,
     cloudPacks,
     creatingSprint,
+    offline,
     sprintRemainingSeconds,
     calendarModel,
     feedItems,
@@ -388,7 +393,7 @@ export function ClubTabView({
               把一个人的阅读，变成一群人的灯火
             </SerifText>
             <SansText style={styles.unboundBody}>
-              加入亲友的书院，可以看见彼此本周的读书积分、书见于行打卡与共享划线；周末还有限时 10 题冲榜赛。加入后，本机已读的书与笔记会自动带给书院，不会丢失。
+              加入亲友的书院，可以看见彼此本周的读书积分、读书打卡与共享划线；周末还有 10 题答题赛。加入后，本机已读的书与笔记会自动带给书院，不会丢失。
             </SansText>
             <View style={styles.unboundActions}>
               <KeyCapsule label="去设置页加入书院" onPress={onOpenSettings} />
@@ -454,6 +459,13 @@ export function ClubTabView({
       }
     >
       <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollBody}>
+        {offline ? (
+          <View collapsable={false} style={styles.offlineBanner}>
+            <SansText variant="meta" style={styles.offlineBannerText}>
+              {CLUB_OFFLINE_BANNER_COPY}
+            </SansText>
+          </View>
+        ) : null}
         {/* 顶部我的大号本周总分：全页唯一 1 块滚筒 Skia 画布 */}
         <View style={styles.summaryRow}>
           <View style={styles.summaryLeft}>
@@ -469,7 +481,7 @@ export function ClubTabView({
             <SansText variant="caption" style={styles.summarySub}>
               {me === null
                 ? '本周还没有学习记录'
-                : `本周学习 ${me.studyDayCount} 天${me.sprintBonusPoints > 0 ? ` · 含冲榜加分 +${me.sprintBonusPoints}` : ''}`}
+                : `本周学习 ${me.studyDayCount} 天${me.sprintBonusPoints > 0 ? ` · 含答题赛加分 +${me.sprintBonusPoints}` : ''}`}
             </SansText>
           </View>
           <View style={styles.summaryActions}>
@@ -479,15 +491,15 @@ export function ClubTabView({
                 void handleManualRefresh();
               }}
             />
-            <Chip label="我的金句本" onPress={onOpenFavorites} />
+            <Chip label="我的金句" onPress={onOpenFavorites} />
             {isAdmin ? <Chip label="书院管理" onPress={onOpenClubAdmin} /> : null}
           </View>
         </View>
         <Hairline style={styles.sectionDivider} />
 
-        {/* 周末限时 10 题冲榜赛卡片 */}
+        {/* 周末 10 题答题赛卡片 */}
         <SectionHead
-          title="周末限时冲榜赛"
+          title="周末答题赛"
           count="10 题 · 5 分钟"
           subtitle="答对越多、用时越短，得分越高；前三名周榜加 +50 / +30 / +20。"
         />
@@ -511,7 +523,7 @@ export function ClubTabView({
             </SansText>
             {sprintCard.windowLabel.length > 0 ? (
               <SansText variant="caption" style={styles.sprintWindow}>
-                {`时间窗口：${sprintCard.windowLabel}`}
+                {`答题时间：${sprintCard.windowLabel}`}
               </SansText>
             ) : null}
             {sprintCard.canStart && sprint !== null && sprint.sprint !== null ? (
@@ -519,7 +531,7 @@ export function ClubTabView({
                 label={
                   sprintCard.phase === 'in_progress'
                     ? buildSprintInProgressCopy(sprintRemainingSeconds).buttonLabel
-                    : '开启 5 分钟限时冲榜'
+                    : '开启 5 分钟限时答题'
                 }
                 onPress={() => {
                   if (sprint?.sprint != null) {
@@ -531,7 +543,7 @@ export function ClubTabView({
             ) : null}
             {sprintCard.canCreate || (isAdmin && sprintCard.phase === 'none') ? (
               <KeyCapsule
-                label={creatingSprint ? '正在发起…' : '发起本周冲榜赛'}
+                label={creatingSprint ? '正在发起…' : '发起周末答题赛'}
                 disabled={creatingSprint || cloudPacks.length === 0}
                 onPress={() => {
                   void handleCreateSprint();
@@ -576,7 +588,7 @@ export function ClubTabView({
         <SectionHead
           title="本周亲友积分榜"
           count={`${overview?.leaderboard.length ?? 0} 位书友`}
-          subtitle="总分 = 日常学习分 + 已结算冲榜加分。"
+          subtitle="总分 = 日常学习分 + 已结算答题赛加分。"
         />
         <View style={styles.sectionGap}>
           {overview === null || overview.leaderboard.length === 0 ? (
@@ -605,7 +617,7 @@ export function ClubTabView({
         {/* 个人周 / 月打卡日历 */}
         <SectionHead
           title="我的打卡日历"
-          subtitle="本机真实「书见于行」打卡日期，点按日期格可切换查看。"
+          subtitle="本机真实「读书打卡」日期，点按日期格查看当天打卡。"
         />
         <View style={styles.sectionGap}>
           <CalendarWeekMonthMorph
@@ -613,21 +625,22 @@ export function ClubTabView({
             daysInMonth={calendarModel.daysInMonth}
             today={calendarModel.today}
             initialCheckedDays={calendarModel.checkedDays}
-            onToggleDay={(day, checked) => {
+            onDayPress={(day, checked) => {
               showPillToast({
-                message: checked
-                  ? `已记下${calendarModel.monthLabel}${day}日的共读打卡`
-                  : `已取消${calendarModel.monthLabel}${day}日的打卡`,
-                kind: 'checkin',
+                message: describeCalendarDayTap(calendarModel.monthLabel, day, checked),
+                kind: checked ? 'checkin' : 'poke',
               });
             }}
           />
+          <SansText variant="caption" style={styles.calendarLegend}>
+            {CALENDAR_CHECKED_LEGEND_COPY}
+          </SansText>
         </View>
         <Hairline style={styles.sectionDivider} />
 
-        {/* 亲友书见于行打卡墙（云端已过滤 historical: true） */}
+        {/* 亲友读书打卡墙（云端已过滤 historical: true） */}
         <SectionHead
-          title="亲友书见于行"
+          title="亲友读书打卡"
           count={feedItems.length > 0 ? `${feedItems.length} 条` : undefined}
           subtitle="只展示真实的当周打卡，历史补录不会混进来。"
         />
@@ -678,6 +691,20 @@ export function ClubTabView({
 const styles = StyleSheet.create({
   scrollBody: {
     paddingBottom: 24,
+  },
+  offlineBanner: {
+    marginBottom: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 12,
+    backgroundColor: colors.wash,
+  },
+  offlineBannerText: {
+    color: colors.ink2,
+  },
+  calendarLegend: {
+    marginTop: 8,
+    color: colors.ink3,
   },
   summaryRow: {
     flexDirection: 'row',

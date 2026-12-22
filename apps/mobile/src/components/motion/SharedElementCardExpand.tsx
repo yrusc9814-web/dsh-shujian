@@ -132,7 +132,7 @@ export function SharedElementCardExpand({
   bookId = 'shan-yue-ji',
   hue = 'orange',
   motif = 'overlapping_discs',
-  insightTitle = '每日书见',
+  insightTitle = '每日一句',
   insightBody,
   onFavorite,
   trailingAction,

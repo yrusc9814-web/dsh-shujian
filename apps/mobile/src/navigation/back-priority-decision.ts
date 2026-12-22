@@ -44,6 +44,8 @@ export interface BackPriorityState {
   readonly clubWelcomeOpen: boolean;
   /** 书院管理页（设置页内的子页面）是否展开。 */
   readonly clubAdminOpen?: boolean;
+  /** 设置页内「退出书院」确认框是否展开（返回键先关确认框，再关设置页）。 */
+  readonly settingsLogoutConfirmOpen?: boolean;
   /** 周末限时冲榜赛全屏答题层是否展开（最高优先收起）。 */
   readonly sprintQuizOpen?: boolean;
   /** 今日页打卡表单是否展开（返回键先收起表单，再走双击退出）。 */
@@ -83,6 +85,7 @@ export function resolveBackAction(state: BackPriorityState): BackAction {
     state.readerPanelOpen ||
     state.clubWelcomeOpen ||
     state.clubAdminOpen === true ||
+    state.settingsLogoutConfirmOpen === true ||
     state.sprintQuizOpen === true ||
     state.todayCheckinOpen === true
   ) {

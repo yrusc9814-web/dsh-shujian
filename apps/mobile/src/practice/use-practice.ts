@@ -447,7 +447,7 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
           return;
         }
         setStatus('error');
-        setErrorMessage('训练场加载失败，稍后再试一次。');
+        setErrorMessage('练习加载失败，稍后再试一次。');
       }
     },
     [resolveDriver],

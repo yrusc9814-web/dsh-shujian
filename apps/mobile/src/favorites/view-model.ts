@@ -121,7 +121,7 @@ export function splitFavoriteNotes(
 
 /** 空状态文案：「还没有收藏的句子。阅读时点按段落收藏，或在今日书见点亮红心，都会收进这里。」 */
 export function favoriteEmptyCopy(): string {
-  return '还没有收藏的句子。阅读时点按段落收藏，或在今日书见点亮红心，都会收进这里。';
+  return '还没有收藏的句子。阅读时点按段落收藏，或在每日一句点亮红心，都会收进这里。';
 }
 
 /** 总条数标签：`共 N 条金句`（负数 / 非整数按 0）。 */

@@ -1392,11 +1392,11 @@ export class ClubApiClient {
       return result;
     }
     if (!isRecord(result.data)) {
-      return INVALID_RESPONSE('发起冲榜赛响应结构不合法');
+      return INVALID_RESPONSE('发起答题赛响应结构不合法');
     }
     const sprint = parseSprintEvent(result.data.sprint);
     if (sprint === null) {
-      return INVALID_RESPONSE('发起冲榜赛响应结构不合法');
+      return INVALID_RESPONSE('发起答题赛响应结构不合法');
     }
     return { ok: true, status: result.status, data: { ok: true, sprint } };
   }
@@ -1408,7 +1408,7 @@ export class ClubApiClient {
       return result;
     }
     const parsed = parseSprintCurrent(result.status, result.data);
-    return parsed ?? INVALID_RESPONSE('冲榜赛响应结构不合法');
+    return parsed ?? INVALID_RESPONSE('答题赛响应结构不合法');
   }
 
   /** `POST /api/v1/sprints/:sprintId/start`。 */
@@ -1426,7 +1426,7 @@ export class ClubApiClient {
       return result;
     }
     const parsed = parseSprintStart(result.status, result.data);
-    return parsed ?? INVALID_RESPONSE('开启冲榜赛响应结构不合法');
+    return parsed ?? INVALID_RESPONSE('开启答题赛响应结构不合法');
   }
 
   /** `POST /api/v1/sprints/:sprintId/submit`。 */

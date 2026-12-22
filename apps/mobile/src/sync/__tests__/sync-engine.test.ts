@@ -209,7 +209,7 @@ describe('① sync_outbox 全程 0 物理删行 + 私密保护 + 归一写回', 
     }
   });
 
-  it('纯本地书（pack_id IS NULL）的 highlight_upsert / action_checkin 强制 sharedToClub=false 并写回 outbox', async () => {
+  it('纯本地书（pack_id IS NULL）的 highlight_upsert 强制 sharedToClub=false，action_checkin 保留用户选择', async () => {
     const { driver, cloud, engine, now } = await setupDevice();
     try {
       const localBookId = 'local-txt-book';
@@ -255,8 +255,17 @@ describe('① sync_outbox 全程 0 物理删行 + 私密保护 + 归一写回', 
           saved.clientEventId,
         ]);
       });
-      // 手工补一条 sharedToClub=true 的 action_checkin（模拟历史载荷）。
-      await writeBookActionCheckin(driver, '本地打卡', { localDate: LOCAL_DATE, nowMs: now.value });
+      // 本地书打卡（T-M5-UX2）：用户选「对书友可见」时保留 true；选「仅自己可见」保持 false。
+      await writeBookActionCheckin(driver, '本地打卡-共享', {
+        localDate: LOCAL_DATE,
+        nowMs: now.value,
+        sharedToClub: true,
+      });
+      await writeBookActionCheckin(driver, '本地打卡-私密', {
+        localDate: LOCAL_DATE,
+        nowMs: now.value,
+        sharedToClub: false,
+      });
 
       const result = await engine.syncNow();
       expect(result.status).toBe('synced');
@@ -266,12 +275,31 @@ describe('① sync_outbox 全程 0 物理删行 + 私密保护 + 归一写回', 
       if (highlightPayload?.event.type === 'highlight_upsert') {
         expect(highlightPayload.event.payload.sharedToClub).toBe(false);
       }
-      const outboxRows = await driver.getAll<{ payload_json: string }>(
-        "SELECT payload_json FROM sync_outbox WHERE event_type IN ('highlight_upsert', 'action_checkin')",
+      const checkinEvents = cloud.events.filter((row) => row.event.type === 'action_checkin');
+      expect(checkinEvents).toHaveLength(2);
+      const pushedCheckins = checkinEvents.flatMap((row) =>
+        row.event.type === 'action_checkin'
+          ? [{ note: row.event.payload.note, sharedToClub: row.event.payload.sharedToClub }]
+          : [],
+      );
+      expect(pushedCheckins).toEqual(
+        expect.arrayContaining([
+          { note: '本地打卡-共享', sharedToClub: true },
+          { note: '本地打卡-私密', sharedToClub: false },
+        ]),
+      );
+      const outboxRows = await driver.getAll<{ event_type: string; payload_json: string }>(
+        "SELECT event_type, payload_json FROM sync_outbox WHERE event_type IN ('highlight_upsert', 'action_checkin')",
       );
       for (const row of outboxRows) {
-        const payload = JSON.parse(row.payload_json) as { sharedToClub?: unknown };
-        expect(payload.sharedToClub).toBe(false);
+        const payload = JSON.parse(row.payload_json) as { sharedToClub?: unknown; note?: unknown };
+        if (row.event_type === 'highlight_upsert') {
+          expect(payload.sharedToClub).toBe(false);
+        } else if (payload.note === '本地打卡-共享') {
+          expect(payload.sharedToClub).toBe(true);
+        } else {
+          expect(payload.sharedToClub).toBe(false);
+        }
       }
       // 本地业务行与云端一致：不再出现「界面显示已共享、云端全是 false」。
       const localRow = await driver.getFirst<{ shared_to_club: number }>(
@@ -279,6 +307,11 @@ describe('① sync_outbox 全程 0 物理删行 + 私密保护 + 归一写回', 
         [saved.highlightId],
       );
       expect(localRow?.shared_to_club).toBe(0);
+      const sharedCheckinRow = await driver.getFirst<{ shared_to_club: number }>(
+        'SELECT shared_to_club FROM action_checkins WHERE note = ?',
+        ['本地打卡-共享'],
+      );
+      expect(sharedCheckinRow?.shared_to_club).toBe(1);
     } finally {
       await driver.close();
     }

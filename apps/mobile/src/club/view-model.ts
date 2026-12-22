@@ -393,10 +393,28 @@ export function describeLogoutAllLabel(confirming: boolean): string {
   return confirming ? '再次点击确认退出全部设备' : '退出我的全部设备';
 }
 
-/** 设备短码：安装 id 前 8 位；空值回落「本机设备」。 */
+/** 合并后的「退出书院」按钮文案。 */
+export const CLUB_LOGOUT_BUTTON_LABEL = '退出书院';
+
+/** 退出书院二次确认的影响说明。 */
+export const CLUB_LOGOUT_IMPACT_COPY =
+  '本机的书和记录会保留，不再和书友同步；如需在其它手机上也退出，勾选『同时退出我所有设备』';
+
+/** 退出书院确认框里的「同时退出我所有设备」选项文案。 */
+export const CLUB_LOGOUT_ALL_OPTION_LABEL = '同时退出我所有设备';
+
+/** 退出书院确认框的标题与按钮文案。 */
+export const CLUB_LOGOUT_CONFIRM_TITLE = '退出书院';
+export const CLUB_LOGOUT_CONFIRM_ACTION_LABEL = '确认退出';
+export const CLUB_LOGOUT_CANCEL_LABEL = '取消';
+
+/** 书院页离线提示（仅在展示缓存数据时出现）。 */
+export const CLUB_OFFLINE_BANNER_COPY = '离线中，显示的是上次的数据';
+
+/** 设备短码：安装 id 前 8 位；空值返回空串（不展示任何设备标识）。 */
 export function formatDeviceShortCode(clientInstallId: string): string {
   const trimmed = typeof clientInstallId === 'string' ? clientInstallId.trim() : '';
-  return trimmed.length > 0 ? trimmed.slice(0, 8) : '本机设备';
+  return trimmed.length > 0 ? trimmed.slice(0, 8) : '';
 }
 
 // ---------------------------------------------------------------------------

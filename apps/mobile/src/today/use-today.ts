@@ -19,10 +19,16 @@ import { AppState } from 'react-native';
 
 import { expoSecureSecretStore } from '../ai';
 import { showPillToast } from '../components';
-import { localDateOf, writeBookActionCheckin } from '../db/checkin-store';
+import {
+  localDateOf,
+  readCheckinHistory,
+  writeBookActionCheckin,
+  type CheckinHistoryRecord,
+} from '../db/checkin-store';
 import type { SqliteDriver } from '../db/driver';
 import { getMobileDatabase, initMobileLocalDatabase } from '../db/init';
 import { countPendingSyncOutbox } from '../db/outbox';
+import { hasJoinedClub } from '../library/use-library';
 import {
   bumpTodayRotationIndex,
   readTodayRotationIndex,
@@ -49,12 +55,21 @@ export interface UseTodayOptions {
   readonly refreshToken?: number;
 }
 
+/** 打卡回看列表加载状态。 */
+export type CheckinHistoryStatus = 'idle' | 'loading' | 'ready' | 'error';
+
 /** 今日页控制器。 */
 export interface TodayController {
   readonly status: 'loading' | 'ready' | 'error';
   readonly snapshot: TodaySnapshot | null;
   readonly errorMessage: string | null;
   readonly busy: boolean;
+  /** 本机当前是否已加入书院（决定打卡表单是否显示「仅自己可见」开关）。 */
+  readonly joinedClub: boolean;
+  /** 自己的本地打卡回看记录（F1，按日期倒序）。 */
+  readonly checkinHistory: readonly CheckinHistoryRecord[];
+  readonly checkinHistoryStatus: CheckinHistoryStatus;
+  readonly loadCheckinHistory: () => Promise<void>;
   readonly refresh: () => Promise<void>;
   readonly rotateInspiration: () => Promise<void>;
   readonly toggleFavorite: () => Promise<void>;
@@ -85,6 +100,10 @@ export function useToday(options: UseTodayOptions = {}): TodayController {
   const syncSchedulerRef = useRef<PendingSyncScheduler | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [joinedClub, setJoinedClub] = useState(false);
+  const [checkinHistory, setCheckinHistory] = useState<readonly CheckinHistoryRecord[]>([]);
+  const [checkinHistoryStatus, setCheckinHistoryStatus] =
+    useState<CheckinHistoryStatus>('idle');
 
   const onChangedRef = useRef(options.onChanged);
   useEffect(() => {
@@ -146,6 +165,18 @@ export function useToday(options: UseTodayOptions = {}): TodayController {
         setHasPendingSync(pendingCount > 0);
         setStatus('ready');
         setErrorMessage(null);
+        // 是否已加入书院：与书院页同口径（服务地址 + 成员资料 + 会话 Token）。
+        // 读取失败一律按「未加入」处理，绝不误把打卡默认公开；不阻塞快照先展示。
+        let joined = false;
+        try {
+          joined = await hasJoinedClub(driver, expoSecureSecretStore);
+        } catch {
+          joined = false;
+        }
+        if (!mountedRef.current || token !== tokenRef.current) {
+          return;
+        }
+        setJoinedClub(joined);
       } catch {
         if (!mountedRef.current || token !== tokenRef.current) {
           return;
@@ -396,7 +427,7 @@ export function useToday(options: UseTodayOptions = {}): TodayController {
             return;
           }
           if (outcome.kind !== 'saved') {
-            showPillToast({ message: '这条灵感暂无原文落点，感悟还存不进金句本', kind: 'poke' });
+            showPillToast({ message: '这条灵感暂无原文落点，感悟还存不进我的金句', kind: 'poke' });
             return;
           }
           saved = true;
@@ -438,7 +469,7 @@ export function useToday(options: UseTodayOptions = {}): TodayController {
           syncSchedulerRef.current?.triggerNowSafe();
           if (result.awardedPoints > 0) {
             showPillToast({
-              message: note.trim().length > 0 ? '已记进书见于行' : '今天也算落下了一笔',
+              message: note.trim().length > 0 ? '已打卡' : '今天也算落下了一笔',
               kind: 'checkin',
               points: '+5',
             });
@@ -446,7 +477,7 @@ export function useToday(options: UseTodayOptions = {}): TodayController {
             showPillToast({
               message:
                 note.trim().length > 0
-                  ? '已记进书见于行（今日打卡积分已满）'
+                  ? '已打卡（今日打卡积分已满）'
                   : '今天也算落下了一笔（今日打卡积分已满）',
               kind: 'checkin',
             });
@@ -464,11 +495,40 @@ export function useToday(options: UseTodayOptions = {}): TodayController {
     [refresh, resolveDriver, runBusy],
   );
 
+  /** 读取自己的打卡回看列表（F1）：只在需要时查本地 `action_checkins`，失败温和降级。 */
+  const loadCheckinHistory = useCallback(async (): Promise<void> => {
+    const driver = await resolveDriver();
+    if (!mountedRef.current) {
+      return;
+    }
+    if (driver === null) {
+      setCheckinHistoryStatus('error');
+      return;
+    }
+    setCheckinHistoryStatus('loading');
+    try {
+      const rows = await readCheckinHistory(driver);
+      if (!mountedRef.current) {
+        return;
+      }
+      setCheckinHistory(rows);
+      setCheckinHistoryStatus('ready');
+    } catch {
+      if (mountedRef.current) {
+        setCheckinHistoryStatus('error');
+      }
+    }
+  }, [resolveDriver]);
+
   return {
     status,
     snapshot,
     errorMessage,
     busy,
+    joinedClub,
+    checkinHistory,
+    checkinHistoryStatus,
+    loadCheckinHistory,
     refresh,
     rotateInspiration,
     toggleFavorite,

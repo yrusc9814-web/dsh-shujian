@@ -132,7 +132,7 @@ export function SprintQuizOverlayInner({
   const insets = useSafeAreaInsets();
   const [phase, setPhase] = useState<QuizPhase>('loading');
   const [errorText, setErrorText] = useState<string>('');
-  const [title, setTitle] = useState<string>('周末限时冲榜赛');
+  const [title, setTitle] = useState<string>('周末答题赛');
   const [bookTitle, setBookTitle] = useState<string>('');
   const [questions, setQuestions] = useState<readonly SprintQuestion[]>([]);
   const [index, setIndex] = useState(0);
@@ -332,7 +332,7 @@ export function SprintQuizOverlayInner({
       setPhase('quiz');
     } catch {
       if (mountedRef.current) {
-        setErrorText('开启冲榜赛没有成功，请稍后再试。');
+        setErrorText('开启答题赛没有成功，请稍后再试。');
         setPhase('error');
       }
     }
@@ -512,7 +512,7 @@ export function SprintQuizOverlayInner({
       <View style={styles.topBar}>
         <RoundKey
           icon={ArrowLeft}
-          accessibilityLabel={phase === 'quiz' ? '收起冲榜赛（会先确认）' : '收起冲榜赛'}
+          accessibilityLabel={phase === 'quiz' ? '收起答题赛（会先确认）' : '收起答题赛'}
           onPress={handleTopBarBack}
         />
         <View style={styles.topBarBody}>
@@ -521,7 +521,7 @@ export function SprintQuizOverlayInner({
           </SerifText>
           {bookTitle.length > 0 ? (
             <SansText variant="caption" numberOfLines={1} style={styles.topBarSubtitle}>
-              {`《${bookTitle}》 · 10 题限时冲榜`}
+              {`《${bookTitle}》 · 10 题限时答题`}
             </SansText>
           ) : null}
         </View>
@@ -535,7 +535,7 @@ export function SprintQuizOverlayInner({
 
       {phase === 'loading' ? (
         <View style={styles.centerBox}>
-          <SansText style={styles.centerText}>正在进入冲榜赛，请稍候…</SansText>
+          <SansText style={styles.centerText}>正在进入答题赛，请稍候…</SansText>
         </View>
       ) : null}
 
@@ -603,7 +603,7 @@ export function SprintQuizOverlayInner({
             </View>
             <WashWell style={styles.tipWell}>
               <SansText style={styles.tipText}>
-                冲榜成绩独立计分，不影响今日日常打卡与刷题积分；超时交卷仅作练习不入榜。
+                答题赛成绩独立计分，不影响今日日常打卡与刷题积分；超时交卷仅作练习不入榜。
               </SansText>
             </WashWell>
           </ScrollView>
@@ -643,12 +643,12 @@ export function SprintQuizOverlayInner({
                 active
                 title={
                   submission.rank === 1
-                    ? '周末冲榜 · 第一名'
+                    ? '周末答题赛 · 第一名'
                     : submission.rank === 2
-                      ? '周末冲榜 · 第二名'
+                      ? '周末答题赛 · 第二名'
                       : submission.rank === 3
-                        ? '周末冲榜 · 第三名'
-                        : '周末冲榜 · 入榜纪念'
+                        ? '周末答题赛 · 第三名'
+                        : '周末答题赛 · 入榜纪念'
                 }
                 subtitle={`答对 ${submission.correctCount} 题 · 用时 ${submission.effectiveElapsedSec} 秒`}
                 titleColor={colors.onBaize}
@@ -657,7 +657,7 @@ export function SprintQuizOverlayInner({
             </View>
           ) : null}
           <View style={styles.resultCard}>
-            <SansText style={styles.resultEyebrow}>本次冲榜成绩</SansText>
+            <SansText style={styles.resultEyebrow}>本次答题赛成绩</SansText>
             <SerifText variant="factFigure" style={styles.resultScore}>
               {`${sprintScoreLabel(submission.score)} 分`}
             </SerifText>
@@ -674,7 +674,7 @@ export function SprintQuizOverlayInner({
           </View>
           {leaderboard.length > 0 ? (
             <View style={styles.resultCard}>
-              <SansText style={styles.resultEyebrow}>本期冲榜小榜单</SansText>
+              <SansText style={styles.resultEyebrow}>本期答题赛小榜单</SansText>
               {leaderboard.slice(0, 5).map((entry) => (
                 <View key={entry.memberId} style={styles.resultRow}>
                   <SerifText variant="name" style={styles.resultRank}>

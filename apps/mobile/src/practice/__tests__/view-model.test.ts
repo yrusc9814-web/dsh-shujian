@@ -257,14 +257,14 @@ describe('眉题文案 quizEyebrowLabel', () => {
     ).toBe('第 1 / 5 题 · 单选题');
   });
 
-  it('判断题 + 到期错题复习', () => {
+  it('判断题 + 到期错题', () => {
     expect(
       quizEyebrowLabel({
         index: 2,
         total: 5,
         question: makeQuestion({ type: 'true_false', source: 'due' }),
       }),
-    ).toBe('第 3 / 5 题 · 判断题 · 到期错题复习');
+    ).toBe('第 3 / 5 题 · 判断题 · 到期错题');
   });
 
   it('seed 来源 + stale 的顺序固定：进度 → 题型 → 来源 → stale', () => {
@@ -284,7 +284,7 @@ describe('眉题文案 quizEyebrowLabel', () => {
         total: 5,
         question: makeQuestion({ type: 'subjective', source: 'due', stale: true }),
       }),
-    ).toBe('第 2 / 5 题 · 简答题 · 到期错题复习 · 题包已更新');
+    ).toBe('第 2 / 5 题 · 简答题 · 到期错题 · 题包已更新');
   });
 });
 
@@ -427,7 +427,7 @@ describe('小结文案', () => {
   });
 
   it('新增与到期都大于 0：用「；」拼接', () => {
-    expect(summaryDetail(makeSummary())).toBe('新收进错题复习 2 道；复习了 1 道到期错题');
+    expect(summaryDetail(makeSummary())).toBe('新收进错题本 2 道；复习了 1 道到期错题');
   });
 
   it('只有到期复习时只出现一段', () => {
@@ -578,29 +578,32 @@ describe('复习进度标签 reviewScheduleLabel', () => {
     expect(reviewScheduleLabel(makeReviewItem({ status: 'paused' }))).toBe('已暂停复习');
   });
 
-  it('isDue → 今日到期 + 第 N 阶', () => {
+  it('isDue → 今日到期 + 第 N 次复习', () => {
     expect(reviewScheduleLabel(makeReviewItem({ isDue: true }))).toBe(
-      '今日到期 · 第 2 阶（4 天）',
+      '今日到期 · 第 2 次复习（4 天后）',
     );
     expect(reviewScheduleLabel(makeReviewItem({ isDue: true, stage: 3, intervalDays: 16 }))).toBe(
-      '今日到期 · 第 4 阶（16 天）',
+      '今日到期 · 第 4 次复习（16 天后）',
     );
   });
 
-  it('stage 0..4：stage 0 → 第 1 阶', () => {
+  it('stage 0..4：stage 0 → 第 1 次复习，天数按实际排期动态展示', () => {
     for (const stage of [0, 1, 2, 3, 4] as const) {
       expect(reviewScheduleLabel(makeReviewItem({ stage }))).toBe(
-        `下次复习 2026-12-15 · 第 ${stage + 1} 阶（4 天）`,
+        `下次复习 2026-12-15 · 第 ${stage + 1} 次复习（4 天后）`,
       );
     }
+    expect(
+      reviewScheduleLabel(makeReviewItem({ stage: 0, intervalDays: 2, nextReviewDate: '2026-12-17' })),
+    ).toBe('下次复习 2026-12-17 · 第 1 次复习（2 天后）');
   });
 
   it('nextReviewDate 为 null：只输出阶段', () => {
-    expect(reviewScheduleLabel(makeReviewItem({ nextReviewDate: null }))).toBe('第 2 阶（4 天）');
+    expect(reviewScheduleLabel(makeReviewItem({ nextReviewDate: null }))).toBe('第 2 次复习（4 天后）');
   });
 
   it('有日期：下次复习 + 日期 + 阶段', () => {
-    expect(reviewScheduleLabel(makeReviewItem())).toBe('下次复习 2026-12-15 · 第 2 阶（4 天）');
+    expect(reviewScheduleLabel(makeReviewItem())).toBe('下次复习 2026-12-15 · 第 2 次复习（4 天后）');
   });
 });
 
@@ -630,12 +633,12 @@ describe('复习队列汇总 reviewQueueSummaryLabel', () => {
       reviewQueueSummaryLabel(
         makeSummary({ dueCount: 3, scheduledCount: 5, pausedCount: 1, masteredCount: 9 }),
       ),
-    ).toBe('待复习 3 道 · 排期中 5 道 · 已暂停 1 道');
+    ).toBe('待复习 3 道 · 等待复习 5 道 · 已暂停 1 道');
   });
 
   it('只到期 / 只排期 / 只暂停', () => {
     expect(reviewQueueSummaryLabel(makeSummary({ dueCount: 2 }))).toBe('待复习 2 道');
-    expect(reviewQueueSummaryLabel(makeSummary({ scheduledCount: 7 }))).toBe('排期中 7 道');
+    expect(reviewQueueSummaryLabel(makeSummary({ scheduledCount: 7 }))).toBe('等待复习 7 道');
     expect(reviewQueueSummaryLabel(makeSummary({ pausedCount: 4 }))).toBe('已暂停 4 道');
   });
 });
@@ -733,12 +736,12 @@ describe('主观题文案', () => {
 describe('模式与题型标签（VAN-245）', () => {
   it('practiceModeLabel：deck / quiz 固定文案', () => {
     expect(practiceModeLabel('deck' satisfies PracticeMode, 0)).toBe('知识卡组');
-    expect(practiceModeLabel('quiz' satisfies PracticeMode, 0)).toBe('随堂问答');
+    expect(practiceModeLabel('quiz' satisfies PracticeMode, 0)).toBe('小测');
   });
 
   it('practiceModeLabel：review 无到期无角标，有到期带角标', () => {
-    expect(practiceModeLabel('review' satisfies PracticeMode, 0)).toBe('错题复习');
-    expect(practiceModeLabel('review' satisfies PracticeMode, 6)).toBe('错题复习 · 6');
+    expect(practiceModeLabel('review' satisfies PracticeMode, 0)).toBe('错题本');
+    expect(practiceModeLabel('review' satisfies PracticeMode, 6)).toBe('错题本 · 6');
   });
 
   it('questionTypeLabel：三种题型中文标签', () => {

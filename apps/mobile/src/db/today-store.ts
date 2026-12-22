@@ -862,7 +862,9 @@ export async function readTodaySnapshot(
   const readingDone = activeSeconds >= TODAY_READING_TARGET_SECONDS;
   const practiceDone = practiceRow.attempt_count + practiceRow.roleplay_count > 0;
   const checkinDone = checkinRow.count > 0;
-  const latestCheckinText = trimmedOrNull(checkinRow.latest_note) ?? trimmedOrNull(checkinRow.latest_title);
+  const latestCheckinText =
+    trimmedOrNull(checkinRow.latest_note) ??
+    (trimmedOrNull(checkinRow.latest_title) === null ? null : '读书打卡');
 
   return {
     asOfLocalDate,
@@ -892,7 +894,7 @@ export async function readTodaySnapshot(
         roleplayCount: practiceRow.roleplay_count,
         meta: practiceDone
           ? `今日已答 ${practiceRow.attempt_count} 题 · 对练 ${practiceRow.roleplay_count} 场`
-          : '今日还没有练习记录，去训练场做一组微练',
+          : '今日还没有练习记录，去练习页做一组小测',
       },
       checkin: {
         done: checkinDone,

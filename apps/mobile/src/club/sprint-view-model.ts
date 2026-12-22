@@ -344,13 +344,13 @@ export function buildSprintCardView(
     return {
       phase: 'none',
       phaseLabel: '未开赛',
-      title: '周末限时冲榜赛',
+      title: '周末答题赛',
       bookTitle: '',
       statusLine: options.isAdmin
         ? options.hasCloudPacks
-          ? '院长可从云端已装书包发起一场 10 题冲榜赛'
-          : '请先在书院管理上传云端书包，再发起冲榜赛'
-        : '等院长发起本周冲榜赛，周末来拼手速',
+          ? '院长可从云端已装书包发起一场 10 题答题赛'
+          : '请先在书院管理上传云端书包，再发起答题赛'
+        : '等院长发起周末答题赛，周末来拼手速',
       windowLabel: '',
       canStart: false,
       canCreate: options.isAdmin && options.hasCloudPacks,
@@ -411,12 +411,12 @@ export function buildSprintCardView(
   let badgeSubtitle: string | null = null;
   if (showBadge && submission !== null) {
     badgeTitle = submission.rank === 1
-      ? '周末冲榜 · 第一名'
+      ? '周末答题赛 · 第一名'
       : submission.rank === 2
-        ? '周末冲榜 · 第二名'
+        ? '周末答题赛 · 第二名'
         : submission.rank === 3
-          ? '周末冲榜 · 第三名'
-          : '周末冲榜 · 入榜纪念';
+          ? '周末答题赛 · 第三名'
+          : '周末答题赛 · 入榜纪念';
     badgeSubtitle = `答对 ${submission.correctCount} 题 · 用时 ${submission.effectiveElapsedSec} 秒`;
   }
   return {

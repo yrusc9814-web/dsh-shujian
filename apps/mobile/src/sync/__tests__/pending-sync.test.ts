@@ -260,8 +260,8 @@ describe('飞行模式打卡 → 恢复联网自动补传', () => {
       const pushed = device.cloud.events.filter((row) => row.event.type === 'action_checkin');
       expect(pushed).toHaveLength(1);
       if (pushed[0]?.event.type === 'action_checkin') {
-        // 本地书的 action_checkin 强制 sharedToClub=false，但仍正常推送（不被丢弃）。
-        expect(pushed[0].event.payload.sharedToClub).toBe(false);
+        // 本地书的 action_checkin 不再被强制改为 false，按用户选择保留 sharedToClub=true 并正常推送。
+        expect(pushed[0].event.payload.sharedToClub).toBe(true);
       }
       expect(await listPendingSyncOutbox(driver)).toHaveLength(0);
 

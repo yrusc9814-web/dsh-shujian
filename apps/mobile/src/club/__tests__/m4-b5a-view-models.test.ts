@@ -152,7 +152,7 @@ describe('冲榜赛卡片视图模型', () => {
     );
     expect(submitted.phase).toBe('submitted');
     expect(submitted.showBadge).toBe(true);
-    expect(submitted.badgeTitle).toBe('周末冲榜 · 第一名');
+    expect(submitted.badgeTitle).toBe('周末答题赛 · 第一名');
     expect(submitted.statusLine).toContain('第 1 名');
 
     const lateSubmission: SprintSubmissionView = {

@@ -110,7 +110,7 @@ export function buildTodaySubtitle(input: {
   const activeBooks = safeCount(input.activeBookCount);
   const answered = safeCount(input.cumulative?.answeredAttemptCount);
   const understood = safeCount(input.cumulative?.understoodCardCount);
-  return `${date} · ${activeBooks} 册在读 · 累计已练 ${answered} 题 · 领悟 ${understood} 卡`;
+  return `${date} · 在读 ${activeBooks} 本 · 累计已练 ${answered} 题 · 知识卡 ${understood} 张`;
 }
 
 /** 三列数字：连续学习（天）/ 本周积分（分）/ 到期复习（道）。 */
@@ -152,7 +152,7 @@ export function buildSecondaryCta(
     return { kind: 'review', label: `复习 ${due} 道到期错题` };
   }
   const limit = positiveIntOrNull(snapshot.quickPracticeLimit) ?? FALLBACK_QUICK_PRACTICE_LIMIT;
-  return { kind: 'quick', label: `${limit} 题随堂微练` };
+  return { kind: 'quick', label: `${limit} 题小测` };
 }
 
 /** 书见卡眉题：无章节落点时只给书名，有落点时追加章节标签。 */
@@ -162,8 +162,8 @@ export function buildInspirationTitle(
   const bookTitle = trimmedOrNull(inspiration.bookTitle) ?? '这本书';
   const chapterLabel = trimmedOrNull(inspiration.chapterLabel);
   return chapterLabel === null
-    ? `每日书见 · 《${bookTitle}》`
-    : `每日书见 · 《${bookTitle}》 · ${chapterLabel}`;
+    ? `每日一句 · 《${bookTitle}》`
+    : `每日一句 · 《${bookTitle}》 · ${chapterLabel}`;
 }
 
 /** 导读正文：用户感悟优先于书里自带的导读；都为空返回 null（不渲染空段）。 */
@@ -196,14 +196,14 @@ export function buildFavoriteToast(input: {
 }): { readonly message: string; readonly kind: 'score' | 'poke' } {
   if (input.kind === 'saved') {
     return {
-      message: `已把这句收进金句本：「${toastQuote(input.quote)}」`,
+      message: `已把这句收进我的金句：「${toastQuote(input.quote)}」`,
       kind: 'score',
     };
   }
   if (input.kind === 'removed') {
-    return { message: '已把这句移出金句本', kind: 'poke' };
+    return { message: '已把这句移出我的金句', kind: 'poke' };
   }
-  return { message: '这句暂无原文落点，暂时收不进金句本', kind: 'poke' };
+  return { message: '这句暂无原文落点，暂时收不进我的金句', kind: 'poke' };
 }
 
 /** 感悟保存的胶囊回执：空感悟由调用方提前拦截，这里只给文案。 */
@@ -212,10 +212,10 @@ export function buildNoteToast(input: {
   readonly quote: string;
 }): { readonly message: string; readonly kind: 'score' | 'poke' } {
   if (!input.saved) {
-    return { message: '先写几句感悟，再收进金句本', kind: 'poke' };
+    return { message: '先写几句感悟，再收进我的金句', kind: 'poke' };
   }
   return {
-    message: `感悟已收进金句本，这句也一起收藏了：「${toastQuote(input.quote)}」`,
+    message: `感悟已收进我的金句，这句也一起收藏了：「${toastQuote(input.quote)}」`,
     kind: 'score',
   };
 }
@@ -224,7 +224,7 @@ export function buildNoteToast(input: {
 const ACTION_TITLES = {
   reading: '读满 3 分钟',
   practice: '完成今日练习',
-  checkin: '记一条「书见于行」',
+  checkin: '记一条「读书打卡」',
 } as const;
 
 /** 三项轻行动行：标题固定，meta 直接取快照，顺序固定。 */
@@ -265,6 +265,110 @@ export function canRotateInspiration(
   return inspiration !== null && safeCount(inspiration.totalCount) > 1;
 }
 
+/* ------------------------------------------------------------------ */
+/* 我的打卡回看（T-M5-UX2 / F1）                                       */
+/* ------------------------------------------------------------------ */
+
+/** 非法回看日期回落文案。 */
+export const CHECKIN_HISTORY_DATE_FALLBACK = '日期未知';
+
+/** 回看列表日期：`2026年12月22日 · 周二`（含年份，跨年回看不会混淆）。 */
+export function formatCheckinHistoryDate(localDate: string): string {
+  const parts = parseLocalDate(localDate);
+  if (parts === null) {
+    return CHECKIN_HISTORY_DATE_FALLBACK;
+  }
+  const year = localDate.slice(0, 4);
+  const weekday = WEEKDAY_LABELS[parts.weekdayIndex];
+  return weekday === undefined
+    ? `${year}年${parts.month}月${parts.day}日`
+    : `${year}年${parts.month}月${parts.day}日 · ${weekday}`;
+}
+
+/** 回看列表数据源（来自 `db/checkin-store` 的本地打卡记录）。 */
+export interface CheckinHistorySource {
+  readonly clientEventId: string;
+  readonly localDate: string;
+  readonly bookTitle: string | null;
+  readonly note: string | null;
+  readonly sharedToClub: boolean;
+}
+
+/** 回看列表展示行。 */
+export interface CheckinHistoryRow {
+  readonly id: string;
+  readonly dateLabel: string;
+  readonly bookLabel: string;
+  readonly noteLabel: string;
+  readonly shareLabel: string;
+  readonly sharedToClub: boolean;
+}
+
+/**
+ * 把本地打卡记录映射成回看列表展示行（保持传入的日期倒序）。
+ * - 书名缺失时回落「未关联书目」；
+ * - 内容为空时回落「没有附文字」；
+ * - 是否可见按真实落库的 `sharedToClub` 展示。
+ */
+export function buildCheckinHistoryRows(
+  entries: readonly CheckinHistorySource[],
+): readonly CheckinHistoryRow[] {
+  return entries.map((entry) => {
+    const bookTitle = trimmedOrNull(entry.bookTitle);
+    const note = trimmedOrNull(entry.note);
+    return {
+      id: entry.clientEventId,
+      dateLabel: formatCheckinHistoryDate(entry.localDate),
+      bookLabel: bookTitle === null ? '未关联书目' : `《${bookTitle}》`,
+      noteLabel: note === null ? '没有附文字' : note,
+      shareLabel: entry.sharedToClub ? '对书友可见' : '仅自己可见',
+      sharedToClub: entry.sharedToClub,
+    };
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* 打卡提交（T-M5-UX2 / F6 + E）                                       */
+/* ------------------------------------------------------------------ */
+
+/** 打卡分享选择：与 `saveCheckin` 的选项对象结构一致。 */
+export interface CheckinShareChoice {
+  readonly sharedToClub: boolean;
+}
+
+/** 打卡提交判定结果。 */
+export type CheckinSubmitRequest =
+  | {
+      readonly kind: 'empty';
+      readonly toast: { readonly message: string; readonly kind: 'poke' };
+    }
+  | {
+      readonly kind: 'save';
+      readonly note: string;
+      readonly shareChoice: CheckinShareChoice | undefined;
+    };
+
+/**
+ * 打卡提交纯判定（F6 空打卡提示 + E 组可见性）：
+ * - 去空白后为空：不发请求，返回「先写一句再保存」提示；
+ * - 已加入书院：默认共享给书友，`onlyMe` 打开时显式 `{ sharedToClub: false }`；
+ * - 未加入书院：不传分享选择，由数据层默认保存为 `false`。
+ */
+export function buildCheckinSubmitRequest(input: {
+  readonly draft: string;
+  readonly joinedClub: boolean;
+  readonly onlyMe: boolean;
+}): CheckinSubmitRequest {
+  const note = typeof input.draft === 'string' ? input.draft.trim() : '';
+  if (note.length === 0) {
+    return { kind: 'empty', toast: { message: '先写一句再保存', kind: 'poke' } };
+  }
+  if (input.joinedClub) {
+    return { kind: 'save', note, shareChoice: { sharedToClub: !input.onlyMe } };
+  }
+  return { kind: 'save', note, shareChoice: undefined };
+}
+
 /** 累计沉淀行：`累计已练 34 题 · 领悟 6 卡 · 完成 3 场对练 · 收藏 12 句`，全 0 返回 ''。 */
 export function buildCumulativeLine(cumulative: TodayCumulativeStats): string {
   const parts: string[] = [];
@@ -276,7 +380,7 @@ export function buildCumulativeLine(cumulative: TodayCumulativeStats): string {
     parts.push(`累计已练 ${answered} 题`);
   }
   if (understood > 0) {
-    parts.push(`领悟 ${understood} 卡`);
+    parts.push(`知识卡 ${understood} 张`);
   }
   if (roleplay > 0) {
     parts.push(`完成 ${roleplay} 场对练`);

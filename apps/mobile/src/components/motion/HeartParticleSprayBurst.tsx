@@ -99,6 +99,8 @@ export interface HeartParticleSprayBurstProps {
   readonly onToggle?: (nextActive: boolean) => void;
   /** 宿主底面：纸面 paper（默认）或台呢 felt。 */
   readonly surface?: 'paper' | 'felt';
+  /** 额外热区（dp，四边同值），在 48×48dp 最小点击区之外继续放大命中范围。 */
+  readonly hitSlop?: number;
   readonly style?: StyleProp<ViewStyle>;
 }
 
@@ -202,6 +204,7 @@ export function HeartParticleSprayBurst({
   label = '收藏',
   onToggle,
   surface = 'paper',
+  hitSlop = 0,
   style,
 }: HeartParticleSprayBurstProps): ReactElement {
   const reduceMotion = useEffectiveReducedMotion();
@@ -283,6 +286,7 @@ export function HeartParticleSprayBurst({
         accessibilityRole="button"
         accessibilityLabel={label}
         accessibilityState={{ selected: active }}
+        hitSlop={hitSlop > 0 ? { top: hitSlop, bottom: hitSlop, left: hitSlop, right: hitSlop } : undefined}
         style={styles.pressable}
       >
         {/* 24×24 心形锚点：粒子层挂在锚点内部，使迸发原点与图标几何中心精确重合 */}

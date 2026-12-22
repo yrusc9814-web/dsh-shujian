@@ -85,7 +85,7 @@ export function isReminderPresetSelected(
 
 /** 密钥状态文案：只说「存在哪里」，绝不回显任何字符。 */
 export function maskStoredApiKey(hasApiKey: boolean): string {
-  return hasApiKey ? '已存入系统安全存储（SQLite 零明文）' : '尚未配置密钥';
+  return hasApiKey ? '已存入系统安全存储' : '尚未配置密钥';
 }
 
 /** 厂商中文名；未知值回落「OpenAI 兼容」。 */
@@ -128,29 +128,23 @@ export function placeholderModel(provider: string): string {
 
 /** 同步状态三行摘要。 */
 export interface SyncStatusSummary {
-  readonly modeLabel: string;
   readonly queueLabel: string;
-  readonly deviceShortId: string;
 }
 
 function toNonNegativeInt(value: number): number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0;
 }
 
-/** 同步状态文案：模式固定、队列按待同步条数、设备取安装 id 前 8 位。 */
+/** 同步状态文案：队列按待同步条数（不再展示模式与设备标识）。 */
 export function summarizeSyncStatus(input: {
   readonly pendingOutboxCount: number;
   readonly ackedEventCount: number;
-  readonly clientInstallId: string;
 }): SyncStatusSummary {
   const pending = toNonNegativeInt(input.pendingOutboxCount);
   const acked = toNonNegativeInt(input.ackedEventCount);
-  const installId = typeof input.clientInstallId === 'string' ? input.clientInstallId.trim() : '';
   return {
-    modeLabel: '本机离线优先模式（SQLite WAL）',
     queueLabel:
       pending > 0 ? `${pending} 条本地记录待同步` : `${acked} 条记录已在本机妥善保存`,
-    deviceShortId: installId.length > 0 ? installId.slice(0, 8) : '本机设备',
   };
 }
 
@@ -202,38 +196,30 @@ export function describeClubSyncStatusLine(status: {
 /** 昵称最大码点数（UI 计数与服务端校验共用同一口径）。 */
 export const JOIN_NAME_MAX_CODE_POINTS = 20;
 
-/** 键盘行 key（设置页同步状态区展示的三行）。 */
-export const SETTINGS_SYNC_ROW_KEYS = Object.freeze(['mode', 'queue', 'device'] as const);
+/** 同步状态区行 key（只保留待同步队列；模式与设备标识属于技术信息，不展示）。 */
+export const SETTINGS_SYNC_ROW_KEYS = Object.freeze(['queue'] as const);
 
 export type SettingsSyncRowKey = (typeof SETTINGS_SYNC_ROW_KEYS)[number];
 
-/** 同步状态区三行标签（title 全页唯一，书院卡不再重复展示）。 */
+/** 同步状态区行标签（title 全页唯一）。 */
 export const SETTINGS_SYNC_ROW_TITLES: Readonly<
   Record<SettingsSyncRowKey, string>
 > = Object.freeze({
-  mode: '同步模式',
   queue: '待同步队列',
-  device: '本机设备',
 });
 
 /**
- * 构建同步状态区三行：key 唯一、title 唯一。
- *
- * 待同步队列 / 本机设备只在同步状态区出现一次，绑定态书院卡不再重复。
+ * 构建同步状态区行：key 唯一、title 唯一。
  */
 export function buildSettingsSyncRows(input: {
-  readonly modeLabel: string;
   readonly queueLabel: string;
-  readonly deviceShortId: string;
 }): readonly {
   readonly key: SettingsSyncRowKey;
   readonly title: string;
   readonly meta: string;
 }[] {
   const metas: Readonly<Record<SettingsSyncRowKey, string>> = {
-    mode: input.modeLabel,
     queue: input.queueLabel,
-    device: input.deviceShortId,
   };
   return SETTINGS_SYNC_ROW_KEYS.map((key) => ({
     key,

@@ -237,7 +237,7 @@ export function FavoriteQuotesOverlay({
         chapterIndex: item.chapterIndex,
         paragraphIndex: item.paragraphIndex,
         quote: item.quote,
-        returnLabel: '返回金句本',
+        returnLabel: '返回我的金句',
       });
     },
     [onOpenSource],
@@ -290,8 +290,8 @@ export function FavoriteQuotesOverlay({
       statusBarStyle={null}
       sheetBar={
         <SheetBar
-          title="收藏金句本"
-          mark={<RoundKey icon={ArrowLeft} accessibilityLabel="关闭收藏金句本" onPress={onClose} />}
+          title="我的金句"
+          mark={<RoundKey icon={ArrowLeft} accessibilityLabel="关闭我的金句" onPress={onClose} />}
           trailing={<SansText variant="meta">{favoriteCountLabel(total)}</SansText>}
         />
       }
@@ -308,12 +308,12 @@ export function FavoriteQuotesOverlay({
       >
         {status === 'loading' ? (
           <SansText variant="meta" style={styles.centeredText}>
-            正在读本机金句…
+            正在读取我的金句…
           </SansText>
         ) : status === 'error' ? (
           <View style={styles.centeredBlock}>
             <SansText variant="meta" style={styles.centeredText}>
-              本机金句暂时读不出来，稍后再试
+              我的金句暂时读不出来，稍后再试
             </SansText>
             <QuietCapsule
               size="small"

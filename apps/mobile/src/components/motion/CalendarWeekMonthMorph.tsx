@@ -51,6 +51,8 @@ export interface CalendarWeekMonthMorphProps {
   readonly initialCheckedDays?: readonly number[];
   /** 点按日期格后回调，参数为日期与切换后的打卡状态。 */
   readonly onToggleDay?: (day: number, checked: boolean) => void;
+  /** 展示型日历的日期点按回调：传入后只上报当前日期是否已打卡，不改变色块状态。 */
+  readonly onDayPress?: (day: number, checked: boolean) => void;
   readonly style?: StyleProp<ViewStyle>;
 }
 
@@ -142,6 +144,7 @@ export function CalendarWeekMonthMorph({
   today = 11,
   initialCheckedDays = DEFAULT_CHECKED_DAYS,
   onToggleDay,
+  onDayPress,
   style,
 }: CalendarWeekMonthMorphProps): ReactElement {
   const reduceMotion = useEffectiveReducedMotion();
@@ -190,9 +193,13 @@ export function CalendarWeekMonthMorph({
       : withSpring(target, { damping: 20, stiffness: 180 });
   }, [expand, mode, reduceMotion]);
 
-  /** 切换单格打卡状态，并把结果回调给父级。 */
+  /** 切换单格打卡状态，并把结果回调给父级；展示模式下只上报当前是否已打卡。 */
   const toggleDay = useCallback(
     (day: number) => {
+      if (onDayPress !== undefined) {
+        onDayPress(day, checkedDays.has(day));
+        return;
+      }
       const willCheck = !checkedDays.has(day);
       setCheckedDays((previous) => {
         const next = new Set(previous);
@@ -205,7 +212,7 @@ export function CalendarWeekMonthMorph({
       });
       onToggleDay?.(day, willCheck);
     },
-    [checkedDays, onToggleDay],
+    [checkedDays, onDayPress, onToggleDay],
   );
 
   const isMonth = mode === 'month';
@@ -288,7 +295,7 @@ export function CalendarWeekMonthMorph({
                     <Pressable
                       key={`day-${day}`}
                       onPress={() => toggleDay(day)}
-                      accessibilityRole="checkbox"
+                      accessibilityRole={onDayPress !== undefined ? 'button' : 'checkbox'}
                       accessibilityState={{ checked }}
                       accessibilityLabel={`${monthLabel}${day}日`}
                       // 7 列排在 320dp 内容宽内，单格实际宽约 45.7dp；水平各补 1.5dp

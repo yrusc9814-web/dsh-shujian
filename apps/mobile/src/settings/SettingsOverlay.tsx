@@ -18,7 +18,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactElement, RefObject } from 'react';
-import { ScrollView, StyleSheet, TextInput, View } from 'react-native';
+import { Pressable, ScrollView, StyleSheet, TextInput, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ArrowLeft } from 'lucide-react-native';
 
@@ -26,6 +26,7 @@ import type { AiProvider } from '@glint/core';
 
 import {
   Chip,
+  CheckRing,
   Hairline,
   KeyCapsule,
   Portrait,
@@ -46,13 +47,17 @@ import { getMobileDatabase, initMobileLocalDatabase } from '../db/init';
 import { readLocalSyncStatus } from '../db/today-store';
 import type { LocalSyncStatus } from '../db/today-store';
 import {
-  INLINE_CONFIRM_RESET_MS,
+  CLUB_LOGOUT_ALL_OPTION_LABEL,
+  CLUB_LOGOUT_BUTTON_LABEL,
+  CLUB_LOGOUT_CANCEL_LABEL,
+  CLUB_LOGOUT_CONFIRM_ACTION_LABEL,
+  CLUB_LOGOUT_CONFIRM_TITLE,
+  CLUB_LOGOUT_IMPACT_COPY,
   POSTER_HUE_CHOICES,
   degreesToPosterHue,
   describeClubApiError,
   describeJoinError,
   describeJoinQueueCopy,
-  describeLogoutAllLabel,
   formatClubCode,
   formatTransferCodeHint,
   isClubCodeComplete,
@@ -60,6 +65,7 @@ import {
   normalizeClubCode,
   posterHueToDegrees,
 } from '../club';
+import { registerSettingsDialogBackIntercept } from '../navigation/back-priority';
 import {
   bootstrapNewClub,
   generateMyTransferCode,
@@ -490,7 +496,7 @@ export function SettingsOverlay({
       setHasApiKey(false);
       setApiKeyDraft('');
       onAiSettingsChanged?.(false);
-      showPillToast({ message: '已清除本机安全存储中的密钥', kind: 'checkin' });
+      showPillToast({ message: '已清除保存的密钥', kind: 'checkin' });
     } catch {
       if (mountedRef.current) {
         showPillToast({ message: '没能清除密钥，请稍后再试', kind: 'poke' });
@@ -631,6 +637,8 @@ export function SettingsOverlay({
   const [clubStatus, setClubStatus] = useState<ClubSyncStatus | null>(null);
   const [serverUrlDraft, setServerUrlDraft] = useState('');
   const [joinMode, setJoinMode] = useState<ClubJoinMode>('invite');
+  /** 「更多方式」默认收起：只露出「邀请码加入」，换机码恢复 / 创建新书院收在里面。 */
+  const [moreJoinModesOpen, setMoreJoinModesOpen] = useState(false);
   const [inviteCodeDraft, setInviteCodeDraft] = useState('');
   const [nameDraft, setNameDraft] = useState('');
   /** 加入表单各字段错误：红字显示在对应输入框下方，直到用户改动该框。 */
@@ -648,8 +656,10 @@ export function SettingsOverlay({
     'none' | 'join' | 'transfer' | 'bootstrap' | 'sync' | 'code' | 'logout' | 'logoutAll'
   >('none');
   const [myTransferCode, setMyTransferCode] = useState<MyTransferCodeView | null>(null);
-  const [logoutAllConfirming, setLogoutAllConfirming] = useState(false);
-  const logoutAllConfirmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** 「退出书院」二次确认框是否展开。 */
+  const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
+  /** 确认框里是否勾选「同时退出我所有设备」（默认不勾）。 */
+  const [logoutAllChoice, setLogoutAllChoice] = useState(false);
   /** F-01：换绑新成员时的行内二次确认态（`auth.member_mismatch` 后展示）。 */
   const [accountSwitchConfirming, setAccountSwitchConfirming] = useState<
     'none' | 'join' | 'transfer' | 'bootstrap'
@@ -679,32 +689,30 @@ export function SettingsOverlay({
     }
   }, [driver]);
 
+  /** 收起「退出书院」确认框并复位勾选。 */
+  const closeLogoutConfirm = useCallback(() => {
+    setLogoutConfirmOpen(false);
+    setLogoutAllChoice(false);
+  }, []);
+
   /** 鉴权 / 登出成功的公共尾部：清敏感草稿 + 刷新 + 通知宿主。 */
   const afterClubAuthChange = useCallback(() => {
     clearSensitiveDrafts();
     setMyTransferCode(null);
-    resetLogoutAllConfirm();
+    setMoreJoinModesOpen(false);
+    setJoinMode('invite');
+    closeLogoutConfirm();
     onClubStateChanged?.();
     void refreshClubStatus();
-  }, [clearSensitiveDrafts, onClubStateChanged, refreshClubStatus]);
+  }, [clearSensitiveDrafts, closeLogoutConfirm, onClubStateChanged, refreshClubStatus]);
 
-  /** 清掉「退出全部设备」的行内确认定时器。 */
-  function resetLogoutAllConfirm(): void {
-    if (logoutAllConfirmTimerRef.current !== null) {
-      clearTimeout(logoutAllConfirmTimerRef.current);
-      logoutAllConfirmTimerRef.current = null;
-    }
-    setLogoutAllConfirming(false);
-  }
-
+  // 确认框展开时注册返回键拦截：物理返回只关确认框，不关整个设置页。
   useEffect(() => {
-    return () => {
-      if (logoutAllConfirmTimerRef.current !== null) {
-        clearTimeout(logoutAllConfirmTimerRef.current);
-        logoutAllConfirmTimerRef.current = null;
-      }
-    };
-  }, []);
+    if (!logoutConfirmOpen) {
+      return undefined;
+    }
+    return registerSettingsDialogBackIntercept({ close: closeLogoutConfirm });
+  }, [closeLogoutConfirm, logoutConfirmOpen]);
 
   /** 只清某个字段的加入错误（用户改动该框时调用）。 */
   const clearJoinFieldError = useCallback((field: keyof JoinFormErrors): void => {
@@ -993,27 +1001,60 @@ export function SettingsOverlay({
     }
   }, [clubBusyKind, driver, onClubStateChanged, refreshClubStatus]);
 
-  /** 退出本机：无论服务端是否确认，本地均已尽力清 Token。 */
-  const handleLogoutCurrent = useCallback(async () => {
+  /**
+   * 退出书院：按确认框里的勾选沿用两个底层接口。
+   * - 未勾选：只退出本机（`logoutCurrentDevice`）；
+   * - 勾选「同时退出我所有设备」：调用 `logoutAllMyDevices`。
+   * 无论走哪条，本机书籍与学习记录都不删除。
+   */
+  const handleConfirmLogout = useCallback(async () => {
     if (driver === null || clubBusyKind !== 'none') {
       return;
     }
-    setClubBusyKind('logout');
+    const allDevices = logoutAllChoice;
+    setClubBusyKind(allDevices ? 'logoutAll' : 'logout');
     try {
+      if (allDevices) {
+        const outcome = await logoutAllMyDevices(driver, expoSecureSecretStore);
+        if (!mountedRef.current) {
+          return;
+        }
+        const serverConfirmed = outcome.ok === true || outcome.kind === 'unauthorized';
+        if (serverConfirmed && outcome.localTokenCleared) {
+          closeLogoutConfirm();
+          setMyTransferCode(null);
+          onClubStateChanged?.();
+          await refreshClubStatus();
+          showPillToast({
+            message: '已退出全部设备，本机所有书籍与学习记录完整保留',
+            kind: 'checkin',
+          });
+        } else if (serverConfirmed) {
+          showPillToast({ message: '未能清除本机凭证，请稍后再试', kind: 'poke' });
+        } else {
+          showPillToast({
+            message: '网络未连通，未能退出全部设备，请稍后重试',
+            kind: 'poke',
+          });
+        }
+        return;
+      }
       const outcome = await logoutCurrentDevice(driver, expoSecureSecretStore);
       if (!mountedRef.current) {
         return;
       }
-      resetLogoutAllConfirm();
-      setMyTransferCode(null);
-      onClubStateChanged?.();
-      await refreshClubStatus();
-      showPillToast({
-        message: outcome.localTokenCleared
-          ? '已退出本机，本机书籍与学习记录完整保留'
-          : '未能清除本机凭证，请稍后再试',
-        kind: outcome.localTokenCleared ? 'checkin' : 'poke',
-      });
+      if (outcome.localTokenCleared) {
+        closeLogoutConfirm();
+        setMyTransferCode(null);
+        onClubStateChanged?.();
+        await refreshClubStatus();
+        showPillToast({
+          message: '已退出书院，本机书籍与学习记录完整保留',
+          kind: 'checkin',
+        });
+      } else {
+        showPillToast({ message: '未能清除本机凭证，请稍后再试', kind: 'poke' });
+      }
     } catch {
       if (mountedRef.current) {
         showPillToast({ message: '退出没有完成，请稍后再试', kind: 'poke' });
@@ -1023,56 +1064,14 @@ export function SettingsOverlay({
         setClubBusyKind('none');
       }
     }
-  }, [clubBusyKind, driver, onClubStateChanged, refreshClubStatus]);
-
-  /** 「退出我的全部设备」：首次点击进入确认态，再次点击才真正调用。 */
-  const handleLogoutAllTap = useCallback(async () => {
-    if (driver === null || clubBusyKind !== 'none') {
-      return;
-    }
-    if (!logoutAllConfirming) {
-      resetLogoutAllConfirm();
-      setLogoutAllConfirming(true);
-      logoutAllConfirmTimerRef.current = setTimeout(() => {
-        if (logoutAllConfirmTimerRef.current !== null) {
-          clearTimeout(logoutAllConfirmTimerRef.current);
-          logoutAllConfirmTimerRef.current = null;
-        }
-        setLogoutAllConfirming(false);
-      }, INLINE_CONFIRM_RESET_MS);
-      return;
-    }
-    resetLogoutAllConfirm();
-    setClubBusyKind('logoutAll');
-    try {
-      const outcome = await logoutAllMyDevices(driver, expoSecureSecretStore);
-      if (!mountedRef.current) {
-        return;
-      }
-      const serverConfirmed = outcome.ok === true || outcome.kind === 'unauthorized';
-      if (serverConfirmed && outcome.localTokenCleared) {
-        setMyTransferCode(null);
-        onClubStateChanged?.();
-        await refreshClubStatus();
-        showPillToast({ message: '已退出全部设备，本机所有书籍与学习记录完整保留', kind: 'checkin' });
-      } else if (serverConfirmed) {
-        showPillToast({ message: '未能清除本机凭证，请稍后再试', kind: 'poke' });
-      } else {
-        showPillToast({
-          message: '网络未连通，未能退出全部设备，请稍后重试',
-          kind: 'poke',
-        });
-      }
-    } catch {
-      if (mountedRef.current) {
-        showPillToast({ message: '退出全部设备没有完成，请稍后再试', kind: 'poke' });
-      }
-    } finally {
-      if (mountedRef.current) {
-        setClubBusyKind('none');
-      }
-    }
-  }, [clubBusyKind, driver, logoutAllConfirming, onClubStateChanged, refreshClubStatus]);
+  }, [
+    clubBusyKind,
+    closeLogoutConfirm,
+    driver,
+    logoutAllChoice,
+    onClubStateChanged,
+    refreshClubStatus,
+  ]);
 
   const aiReady = driverReady && driver !== null && aiHydrated;
   const reminderReady = driverReady && driver !== null;
@@ -1083,13 +1082,9 @@ export function SettingsOverlay({
   const syncSummary = summarizeSyncStatus({
     pendingOutboxCount: clubBound ? clubPending : (syncStatus?.pendingOutboxCount ?? 0),
     ackedEventCount: syncStatus?.ackedEventCount ?? 0,
-    clientInstallId: clubStatus?.clientInstallId ?? syncStatus?.clientInstallId ?? '',
   });
   const clubBusy = clubBusyKind !== 'none';
   const clubInputsDisabled = clubBusy || driver === null;
-  const logoutAllLabel = logoutAllConfirming
-    ? describeLogoutAllLabel(true)
-    : describeLogoutAllLabel(false);
 
   const renderUnboundClub = (): ReactElement => {
     const queueCopy = describeJoinQueueCopy(clubPending);
@@ -1124,20 +1119,35 @@ export function SettingsOverlay({
             }}
           />
           <Chip
-            label="换机码恢复"
-            selected={joinMode === 'transfer'}
+            label="更多方式"
+            selected={moreJoinModesOpen}
             onPress={() => {
-              setJoinMode('transfer');
-            }}
-          />
-          <Chip
-            label="创建新书院"
-            selected={joinMode === 'bootstrap'}
-            onPress={() => {
-              setJoinMode('bootstrap');
+              const next = !moreJoinModesOpen;
+              setMoreJoinModesOpen(next);
+              if (!next) {
+                setJoinMode('invite');
+              }
             }}
           />
         </View>
+        {moreJoinModesOpen ? (
+          <View style={styles.chipRow}>
+            <Chip
+              label="换机码恢复"
+              selected={joinMode === 'transfer'}
+              onPress={() => {
+                setJoinMode('transfer');
+              }}
+            />
+            <Chip
+              label="创建新书院"
+              selected={joinMode === 'bootstrap'}
+              onPress={() => {
+                setJoinMode('bootstrap');
+              }}
+            />
+          </View>
+        ) : null}
         {joinMode === 'invite' ? (
           <>
             <SettingsField
@@ -1439,20 +1449,12 @@ export function SettingsOverlay({
         </SansText>
         <View style={styles.logoutRow}>
           <QuietCapsule
-            label="退出本机"
+            label={CLUB_LOGOUT_BUTTON_LABEL}
             size="small"
+            accessibilityLabel={CLUB_LOGOUT_BUTTON_LABEL}
             onPress={() => {
-              void handleLogoutCurrent();
-            }}
-            disabled={clubBusy}
-          />
-          <QuietCapsule
-            label={logoutAllLabel}
-            size="small"
-            accessibilityLabel="退出我的全部设备"
-            onPress={() => {
-              resetLogoutAllConfirm();
-              void handleLogoutAllTap();
+              setLogoutAllChoice(false);
+              setLogoutConfirmOpen(true);
             }}
             disabled={clubBusy}
           />
@@ -1462,7 +1464,8 @@ export function SettingsOverlay({
   };
 
   return (
-    <SheetLedScreen
+    <View style={styles.root}>
+      <SheetLedScreen
       contentPadding="feed"
       bottomGap={0}
       statusBarStyle={null}
@@ -1497,7 +1500,7 @@ export function SettingsOverlay({
         showsVerticalScrollIndicator={false}
       >
         {/* 1. AI 伴读与简评 */}
-        <SectionHead title="AI 伴读与简评" subtitle="密钥只存进系统安全存储，SQLite 零明文。" />
+        <SectionHead title="AI 伴读与简评" subtitle="密钥只存进系统安全存储。" />
         <View style={styles.sectionBody}>
           <SansText variant="meta" style={styles.statusLine}>
             {maskStoredApiKey(hasApiKey)}
@@ -1574,7 +1577,7 @@ export function SettingsOverlay({
           ) : (
             <>
               <SansText variant="meta" style={styles.placeholderCopy}>
-                {driverReady ? '本机数据库正在准备，请稍后再试' : '正在准备本机数据库…'}
+                {driverReady ? '数据正在准备，请稍后再试' : '正在准备…'}
               </SansText>
               <KeyCapsule label="保存配置" onPress={() => {}} disabled />
               <QuietCapsule label="清除密钥" size="small" style={styles.clearKey} onPress={() => {}} disabled />
@@ -1653,7 +1656,7 @@ export function SettingsOverlay({
           ) : null}
           {reminderReady ? null : (
             <SansText variant="meta" style={styles.placeholderCopy}>
-              {driverReady ? '本机数据库正在准备，请稍后再试' : '正在准备本机数据库…'}
+              {driverReady ? '数据正在准备，请稍后再试' : '正在准备…'}
             </SansText>
           )}
         </View>
@@ -1674,15 +1677,13 @@ export function SettingsOverlay({
             })}
           </SansText>
           {buildSettingsSyncRows({
-            modeLabel: syncSummary.modeLabel,
             queueLabel: syncSummary.queueLabel,
-            deviceShortId: syncSummary.deviceShortId,
           }).map((row) => (
             <StateRow
               key={row.key}
               title={row.title}
               meta={row.meta}
-              showDivider={row.key !== 'device'}
+              showDivider={false}
             />
           ))}
           {clubReady ? (
@@ -1693,21 +1694,89 @@ export function SettingsOverlay({
             )
           ) : (
             <SansText variant="meta" style={styles.placeholderCopy}>
-              {driverReady ? '本机数据库正在准备，请稍后再试' : '正在准备本机数据库…'}
+              {driverReady ? '数据正在准备，请稍后再试' : '正在准备…'}
             </SansText>
           )}
           {!clubBound && !serverUrlTouched && serverUrlDraft.length === 0 && driverReady ? (
             <SansText variant="caption" style={styles.syncFootnote}>
-              无需登录即可完整使用全部离线阅读与训练功能。
+              无需登录即可完整使用全部离线阅读与练习功能。
             </SansText>
           ) : null}
         </View>
       </ScrollView>
-    </SheetLedScreen>
+      </SheetLedScreen>
+      {logoutConfirmOpen ? (
+        <View
+          collapsable={false}
+          style={[StyleSheet.absoluteFill, styles.logoutDialogLayer]}
+        >
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="关闭退出书院确认"
+            disabled={clubBusy}
+            onPress={closeLogoutConfirm}
+            style={[StyleSheet.absoluteFill, styles.logoutDialogScrim]}
+          />
+          <View collapsable={false} style={styles.logoutDialogCard}>
+            <SerifText variant="sectionHead" style={styles.logoutDialogTitle}>
+              {CLUB_LOGOUT_CONFIRM_TITLE}
+            </SerifText>
+            <SansText variant="body" style={styles.logoutDialogBody}>
+              {CLUB_LOGOUT_IMPACT_COPY}
+            </SansText>
+            <Pressable
+              onPress={() => {
+                setLogoutAllChoice((previous) => !previous);
+              }}
+              disabled={clubBusy}
+              accessibilityRole="checkbox"
+              accessibilityState={{ checked: logoutAllChoice, disabled: clubBusy }}
+              accessibilityLabel={CLUB_LOGOUT_ALL_OPTION_LABEL}
+              style={({ pressed }) => [
+                styles.logoutDialogOption,
+                pressed ? styles.logoutDialogPressed : null,
+              ]}
+            >
+              <CheckRing
+                checked={logoutAllChoice}
+                accessibilityLabel={CLUB_LOGOUT_ALL_OPTION_LABEL}
+                disabled={clubBusy}
+              />
+              <SansText style={styles.logoutDialogOptionText}>
+                {CLUB_LOGOUT_ALL_OPTION_LABEL}
+              </SansText>
+            </Pressable>
+            <View style={styles.logoutDialogActions}>
+              <QuietCapsule
+                label={CLUB_LOGOUT_CANCEL_LABEL}
+                size="small"
+                onPress={closeLogoutConfirm}
+                disabled={clubBusy}
+              />
+              <KeyCapsule
+                label={
+                  clubBusyKind === 'logout' || clubBusyKind === 'logoutAll'
+                    ? '正在退出…'
+                    : CLUB_LOGOUT_CONFIRM_ACTION_LABEL
+                }
+                size="small"
+                onPress={() => {
+                  void handleConfirmLogout();
+                }}
+                disabled={clubBusy || driver === null}
+              />
+            </View>
+          </View>
+        </View>
+      ) : null}
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
+  root: {
+    flex: 1,
+  },
   barMark: {
     marginRight: 10,
     marginLeft: -4,
@@ -1886,5 +1955,48 @@ const styles = StyleSheet.create({
     columnGap: 10,
     rowGap: 8,
     marginTop: 4,
+  },
+  logoutDialogLayer: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 24,
+  },
+  logoutDialogScrim: {
+    backgroundColor: colors.ink,
+    opacity: 0.28,
+  },
+  logoutDialogCard: {
+    width: '100%',
+    maxWidth: 360,
+    borderRadius: radii.sheet,
+    backgroundColor: colors.sheet,
+    paddingHorizontal: 18,
+    paddingVertical: 18,
+    rowGap: 12,
+  },
+  logoutDialogTitle: {
+    color: colors.ink,
+  },
+  logoutDialogBody: {
+    color: colors.ink2,
+  },
+  logoutDialogOption: {
+    minHeight: 48,
+    flexDirection: 'row',
+    alignItems: 'center',
+    columnGap: 10,
+  },
+  logoutDialogOptionText: {
+    flex: 1,
+    color: colors.ink,
+  },
+  logoutDialogActions: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    alignItems: 'center',
+    columnGap: 10,
+  },
+  logoutDialogPressed: {
+    opacity: 0.75,
   },
 });

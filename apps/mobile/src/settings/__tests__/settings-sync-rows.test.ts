@@ -1,9 +1,8 @@
 /**
- * 设置页同步状态行唯一性测试（第 10 项 m4-02）。
+ * 设置页同步状态行测试。
  *
- * buildSettingsSyncRows 的 key / title 必须唯一；SettingsOverlay 源码里
- * 「待同步队列」「本机设备」两个 title 各只出现一次（同步状态区保留一份，
- * 绑定态书院卡不再重复）。
+ * 同步状态区只保留「待同步队列」：同步模式（SQLite WAL）与设备短码属于技术信息，
+ * 正式包里一律不展示。
  */
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
@@ -16,69 +15,51 @@ import {
 } from '../view-model';
 
 describe('SETTINGS_SYNC_ROW_KEYS', () => {
-  it('固定为 mode / queue / device 三键', () => {
-    expect(SETTINGS_SYNC_ROW_KEYS).toEqual(['mode', 'queue', 'device']);
-    expect(new Set(SETTINGS_SYNC_ROW_KEYS).size).toBe(3);
+  it('只保留待同步队列一行', () => {
+    expect(SETTINGS_SYNC_ROW_KEYS).toEqual(['queue']);
+    expect(SETTINGS_SYNC_ROW_TITLES).toEqual({ queue: '待同步队列' });
   });
 });
 
 describe('buildSettingsSyncRows', () => {
-  it('三行 key 唯一、title 唯一、meta 与输入对应', () => {
+  it('输出待同步队列行，meta 与输入对应', () => {
     const rows = buildSettingsSyncRows({
-      modeLabel: '本机离线优先模式（SQLite WAL）',
       queueLabel: '3 条本地记录待同步',
-      deviceShortId: '3c88a3fa',
     });
-    expect(rows.map((row) => row.key)).toEqual(['mode', 'queue', 'device']);
-    expect(new Set(rows.map((row) => row.key)).size).toBe(3);
-    const titles = rows.map((row) => row.title);
-    expect(new Set(titles).size).toBe(3);
-    expect(titles).toEqual(['同步模式', '待同步队列', '本机设备']);
-    expect(rows.map((row) => row.meta)).toEqual([
-      '本机离线优先模式（SQLite WAL）',
-      '3 条本地记录待同步',
-      '3c88a3fa',
+    expect(rows).toEqual([
+      { key: 'queue', title: '待同步队列', meta: '3 条本地记录待同步' },
     ]);
-  });
-
-  it('SETTINGS_SYNC_ROW_TITLES 常量与行一致', () => {
-    expect(SETTINGS_SYNC_ROW_TITLES.mode).toBe('同步模式');
-    expect(SETTINGS_SYNC_ROW_TITLES.queue).toBe('待同步队列');
-    expect(SETTINGS_SYNC_ROW_TITLES.device).toBe('本机设备');
   });
 
   it('与 summarizeSyncStatus 输出衔接', () => {
     const summary = summarizeSyncStatus({
       pendingOutboxCount: 2,
       ackedEventCount: 10,
-      clientInstallId: 'abcdef123456',
     });
-    const rows = buildSettingsSyncRows({
-      modeLabel: summary.modeLabel,
-      queueLabel: summary.queueLabel,
-      deviceShortId: summary.deviceShortId,
-    });
-    expect(rows).toHaveLength(3);
-    expect(rows.every((row) => row.meta.length > 0)).toBe(true);
+    const rows = buildSettingsSyncRows({ queueLabel: summary.queueLabel });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.meta).toBe('2 条本地记录待同步');
   });
 });
 
-describe('SettingsOverlay 源码断言：重复行已删除', () => {
+describe('SettingsOverlay 源码断言：技术信息不再展示', () => {
   const overlayUrl = new URL('../SettingsOverlay.tsx', import.meta.url);
-    const overlayPath = decodeURIComponent(overlayUrl.pathname).replace(/^\/([A-Za-z]:)/, '$1');
+  const overlayPath = decodeURIComponent(overlayUrl.pathname).replace(/^\/([A-Za-z]:)/, '$1');
   const source = readFileSync(overlayPath, 'utf8');
 
-  it('同步状态区走 buildSettingsSyncRows，不再有重复 title 字面量', () => {
-    const titleLiterals = [...source.matchAll(/title="([^"]+)"/g)].map((match) => match[1]);
-    expect(titleLiterals.filter((title) => title === '待同步队列')).toHaveLength(0);
-    expect(titleLiterals.filter((title) => title === '本机设备')).toHaveLength(0);
-    // 这两行 title 现在由 SETTINGS_SYNC_ROW_TITLES 提供，组件里 title={row.title} 只出现一次。
-    expect([...source.matchAll(/title=\{row\.title\}/g)]).toHaveLength(1);
+  it('同步状态区走 buildSettingsSyncRows，且不再有同步模式 / 本机设备行', () => {
+    expect(source).toContain('buildSettingsSyncRows');
+    expect(source).not.toContain('SETTINGS_SYNC_ROW_TITLES');
+    expect(source).not.toContain('title="本机设备"');
+    expect(source).not.toContain('本机离线优先模式');
+    expect(source).not.toContain('SQLite WAL');
   });
 
-  it('绑定态书院卡不再直接渲染这两行（走 buildSettingsSyncRows）', () => {
-    expect(source).toContain('buildSettingsSyncRows');
-    expect(source).not.toContain('title="待同步队列" meta={syncSummary.queueLabel} />');
-    expect(source).not.toContain('title="本机设备" meta={deviceShortCode}');
+  it('设置页 UI 文案不再出现 SQLite / 本机设备 / 离线优先 / 本机数据库', () => {
+    expect(source).not.toContain('SQLite 零明文');
+    expect(source).not.toContain('本机设备');
+    expect(source).not.toContain('离线优先');
+    expect(source).not.toContain('本机数据库正在准备');
+    expect(source).not.toContain('正在准备本机数据库');
   });
 });

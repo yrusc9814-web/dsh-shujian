@@ -133,7 +133,6 @@ export default function SheetProbeScreen(): React.JSX.Element {
         contentContainerStyle={[styles.bodyContent, { paddingBottom: insets.bottom + 24 }]}
       >
         <View style={styles.card}>
-          <Text style={styles.eyebrow}>SNAP POINTS</Text>
           <SerifText style={styles.cardTitle}>当前档位：{isOpen ? (SNAP_LABELS[sheetIndex] ?? `index ${sheetIndex}`) : '已关闭'}</SerifText>
           <Text style={styles.cardBody}>
             {`抽屉内置 BottomSheetTextInput，键盘弹起时用 interactive 行为 + adjustResize 验证避让。`}
@@ -168,7 +167,6 @@ export default function SheetProbeScreen(): React.JSX.Element {
         </View>
 
         <View style={styles.card}>
-          <Text style={styles.eyebrow}>EVENT LOG</Text>
           <SerifText style={styles.cardTitle}>交互读数</SerifText>
           {log.length === 0 ? (
             <Text style={styles.cardBody}>还没有交互。打开抽屉、拖档位、按返回键，这里会按时间倒序记录。</Text>

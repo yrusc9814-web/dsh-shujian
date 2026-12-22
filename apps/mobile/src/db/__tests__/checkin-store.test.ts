@@ -10,7 +10,14 @@
 import { describe, expect, it } from 'vitest';
 
 import type { SqliteDriver } from '../driver';
-import { BOOK_ACTION_ID, localDateOf, writeBookActionCheckin } from '../checkin-store';
+import {
+  bindLatestCheckinBook,
+  BOOK_ACTION_ID,
+  hasLocalCheckinSince,
+  localDateOf,
+  readCheckinHistory,
+  writeBookActionCheckin,
+} from '../checkin-store';
 import { runLocalMigrations } from '../migrations';
 import { openNodeSqliteTestDriver } from './node-sqlite-driver';
 
@@ -45,7 +52,7 @@ describe('VAN-240：书见于行打卡原子落库', () => {
       expect(checkin?.client_event_id).toBe(result.clientEventId);
       expect(checkin?.local_seq).toBe(result.localSeq);
       expect(checkin?.action_id).toBe(BOOK_ACTION_ID);
-      expect(checkin?.title).toBe('书见于行');
+      expect(checkin?.title).toBe('读书打卡');
       expect(checkin?.note).toBe('读到一句好话');
       expect(checkin?.local_date).toBe('2026-12-13');
       expect(checkin?.shared_to_club).toBe(0);
@@ -178,6 +185,127 @@ describe('VAN-240：书见于行打卡原子落库', () => {
       const first = await writeBookActionCheckin(driver, '第一条', { localDate, nowMs: 1_000 });
       const second = await writeBookActionCheckin(driver, '第二条', { localDate, nowMs: 2_000 });
       expect([first.awardedPoints, second.awardedPoints]).toEqual([5, 5]);
+    } finally {
+      await driver.close();
+    }
+  });
+});
+
+describe('T-M5-UX2 F1：我的打卡本地回看', () => {
+  it('按日期倒序返回自己的打卡，真实带出 shared_to_club 与关联书名', async () => {
+    const driver = await openMigratedDriver();
+    try {
+      await driver.run(
+        `INSERT INTO books (id, source_type, kind, title, author, imported_at_ms, updated_at_ms)
+         VALUES ('book-shan', 'txt', 'literary', '山月记', '中岛敦', 1, 1)`,
+      );
+      await writeBookActionCheckin(driver, '昨天这条只有自己看', {
+        localDate: '2026-12-21',
+        nowMs: 1_000,
+        sharedToClub: false,
+      });
+      const target = await writeBookActionCheckin(driver, '今天这条分享给书友', {
+        localDate: '2026-12-22',
+        nowMs: 2_000,
+        sharedToClub: true,
+      });
+      await driver.run('UPDATE action_checkins SET book_id = ? WHERE client_event_id = ?', [
+        'book-shan',
+        target.clientEventId,
+      ]);
+      // 历史归档行不进入回看。
+      await driver.run(
+        `INSERT INTO action_checkins (
+           client_event_id, local_seq, action_id, title, note,
+           shared_to_club, local_date, historical, created_at_ms
+         ) VALUES ('hist-old', 999, 'book_action', '读书打卡', '旧数据', 1, '2026-12-20', 1, 10)`,
+      );
+
+      const rows = await readCheckinHistory(driver);
+      expect(rows).toHaveLength(2);
+      expect(rows[0]).toEqual({
+        clientEventId: target.clientEventId,
+        localDate: '2026-12-22',
+        bookId: 'book-shan',
+        bookTitle: '山月记',
+        note: '今天这条分享给书友',
+        sharedToClub: true,
+        createdAtMs: 2_000,
+      });
+      expect(rows[1]).toMatchObject({
+        localDate: '2026-12-21',
+        bookTitle: null,
+        note: '昨天这条只有自己看',
+        sharedToClub: false,
+      });
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('同一天多条按写入时间倒序；limit 生效', async () => {
+    const driver = await openMigratedDriver();
+    try {
+      await writeBookActionCheckin(driver, '早', { localDate: '2026-12-22', nowMs: 1_000 });
+      await writeBookActionCheckin(driver, '晚', { localDate: '2026-12-22', nowMs: 2_000 });
+      const all = await readCheckinHistory(driver);
+      expect(all.map((row) => row.note)).toEqual(['晚', '早']);
+      const limited = await readCheckinHistory(driver, { limit: 1 });
+      expect(limited.map((row) => row.note)).toEqual(['晚']);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('bindLatestCheckinBook 只关联本次新写入且未关联书目的那条', async () => {
+    const driver = await openMigratedDriver();
+    try {
+      await driver.run(
+        `INSERT INTO books (id, source_type, kind, title, author, imported_at_ms, updated_at_ms)
+         VALUES ('book-shan', 'txt', 'literary', '山月记', '中岛敦', 1, 1)`,
+      );
+      await writeBookActionCheckin(driver, '旧打卡', { localDate: '2026-12-22', nowMs: 1_000 });
+      const sinceMs = 1_500;
+      await writeBookActionCheckin(driver, '新打卡', { localDate: '2026-12-22', nowMs: 2_000 });
+
+      const bound = await bindLatestCheckinBook(driver, {
+        bookId: 'book-shan',
+        sinceMs,
+        localDate: '2026-12-22',
+      });
+      expect(bound).toBe(true);
+
+      const rows = await readCheckinHistory(driver);
+      expect(rows[0]?.note).toBe('新打卡');
+      expect(rows[0]?.bookTitle).toBe('山月记');
+      expect(rows[1]?.note).toBe('旧打卡');
+      expect(rows[1]?.bookTitle).toBeNull();
+
+      // 没有本次新写入的行时不再改动旧行。
+      const again = await bindLatestCheckinBook(driver, {
+        bookId: 'book-shan',
+        sinceMs: 9_999,
+        localDate: '2026-12-22',
+      });
+      expect(again).toBe(false);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('hasLocalCheckinSince 区分本次写入与未写入', async () => {
+    const driver = await openMigratedDriver();
+    try {
+      expect(
+        await hasLocalCheckinSince(driver, { sinceMs: 1_500, localDate: '2026-12-22' }),
+      ).toBe(false);
+      await writeBookActionCheckin(driver, '本次', { localDate: '2026-12-22', nowMs: 2_000 });
+      expect(
+        await hasLocalCheckinSince(driver, { sinceMs: 1_500, localDate: '2026-12-22' }),
+      ).toBe(true);
+      expect(
+        await hasLocalCheckinSince(driver, { sinceMs: 2_500, localDate: '2026-12-22' }),
+      ).toBe(false);
     } finally {
       await driver.close();
     }

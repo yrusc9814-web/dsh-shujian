@@ -426,7 +426,7 @@ describe('describeInlineConfirmLabel / describeLogoutAllLabel / formatDeviceShor
   it('设备短码', () => {
     expect(formatDeviceShortCode('abcdefghijk')).toBe('abcdefgh');
     expect(formatDeviceShortCode('  abcd  ')).toBe('abcd');
-    expect(formatDeviceShortCode('   ')).toBe('本机设备');
-    expect(formatDeviceShortCode('')).toBe('本机设备');
+    expect(formatDeviceShortCode('   ')).toBe('');
+    expect(formatDeviceShortCode('')).toBe('');
   });
 });

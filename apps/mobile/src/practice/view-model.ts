@@ -171,7 +171,7 @@ export function quizEyebrowLabel(input: {
     questionTypeLabel(input.question.type),
   ];
   if (input.question.source === 'due') {
-    segments.push('到期错题复习');
+    segments.push('到期错题');
   } else if (input.question.source === 'seed') {
     segments.push('知识卡关联');
   } else if (input.question.source === 'drill') {
@@ -281,7 +281,7 @@ export function summaryHeadline(summary: PracticeSessionSummary): string {
 export function summaryDetail(summary: PracticeSessionSummary): string {
   const segments: string[] = [];
   if (summary.newMistakeCount > 0) {
-    segments.push(`新收进错题复习 ${summary.newMistakeCount} 道`);
+    segments.push(`新收进错题本 ${summary.newMistakeCount} 道`);
   }
   if (summary.dueCount > 0) {
     segments.push(`复习了 ${summary.dueCount} 道到期错题`);
@@ -370,10 +370,10 @@ export function reviewScheduleLabel(
   if (item.status === 'paused') {
     return '已暂停复习';
   }
+  const stageText = `第 ${item.stage + 1} 次复习（${item.intervalDays} 天后）`;
   if (item.isDue) {
-    return `今日到期 · 第 ${item.stage + 1} 阶（${item.intervalDays} 天）`;
+    return `今日到期 · ${stageText}`;
   }
-  const stageText = `第 ${item.stage + 1} 阶（${item.intervalDays} 天）`;
   if (item.nextReviewDate === null) {
     return stageText;
   }
@@ -390,7 +390,7 @@ export function reviewQueueSummaryLabel(summary: PracticeReviewQueueSummary): st
     segments.push(`待复习 ${summary.dueCount} 道`);
   }
   if (summary.scheduledCount > 0) {
-    segments.push(`排期中 ${summary.scheduledCount} 道`);
+    segments.push(`等待复习 ${summary.scheduledCount} 道`);
   }
   if (summary.pausedCount > 0) {
     segments.push(`已暂停 ${summary.pausedCount} 道`);
@@ -574,12 +574,12 @@ export function practiceModeLabel(mode: PracticeMode, dueCount: number): string 
     return '知识卡组';
   }
   if (mode === 'quiz') {
-    return '随堂问答';
+    return '小测';
   }
   if (mode === 'roleplay') {
     return '情境对练';
   }
-  return dueCount > 0 ? `错题复习 · ${dueCount}` : '错题复习';
+  return dueCount > 0 ? `错题本 · ${dueCount}` : '错题本';
 }
 
 /* ------------------------------------------------------------------ */

@@ -127,13 +127,15 @@ function positiveInt(value: number | undefined, fallback: number): number {
  * 将出站事件归一为云端口径并写回 `sync_outbox.payload_json`：
  * - `payload.bookId` 若对应本地书存在非空 `pack_id` 且 `bookId !== pack_id`，
  *   归一为 `pack_id`（`highlight_upsert` 同步补齐 `packId`）；
- * - 本地书 `pack_id IS NULL`（纯本地导入）时，`highlight_upsert` 与
- *   `action_checkin` 强制 `sharedToClub = false`。
+ * - 本地书 `pack_id IS NULL`（纯本地导入）时，`highlight_upsert` 仍强制
+ *   `sharedToClub = false`；`action_checkin` 不再强制，按用户选择的
+ *   `sharedToClub` 原样上传（T-M5-UX2：已加入书院时打卡默认对书友可见）。
  *
- * 一致性红线（T-M5-UX1 / 高频-1）：payload 被强制改成 `sharedToClub = false` 时，
- * 必须在同一笔事务里把对应 `highlights.shared_to_club` 也归零。否则本地行停在 1、
- * 面板读本地行显示「已共享」，而云端收到的永远是 false——本地库 / 界面 / 实际同步值
- * 三者分叉。只改共享位，绝不动 `sync_outbox` / `sync_acked_events` 的行本身。
+ * 一致性红线（T-M5-UX1 / 高频-1）：`highlight_upsert` payload 被强制改成
+ * `sharedToClub = false` 时，必须在同一笔事务里把对应 `highlights.shared_to_club`
+ * 也归零。否则本地行停在 1、面板读本地行显示「已共享」，而云端收到的永远是
+ * false——本地库 / 界面 / 实际同步值三者分叉。只改共享位，绝不动
+ * `sync_outbox` / `sync_acked_events` 的行本身。
  */
 async function normalizePendingPayloads(
   driver: SqliteDriver,
@@ -167,15 +169,14 @@ async function normalizePendingPayloads(
             ? book.pack_id
             : null;
         if (book !== null && book.pack_id === null) {
-          if (item.eventType === 'highlight_upsert' || item.eventType === 'action_checkin') {
+          if (item.eventType === 'highlight_upsert') {
             if (record.sharedToClub !== false) {
               record.sharedToClub = false;
               changed = true;
             }
-          }
-          if (item.eventType === 'highlight_upsert') {
             await clearLocalBookHighlightShare(tx, record.highlightId);
           }
+          // action_checkin：不再强制 false，保留用户选择（打卡默认值由写入端决定）。
         } else if (resolvedPackId !== null && rawBookId !== resolvedPackId) {
           record.bookId = resolvedPackId;
           if (item.eventType === 'highlight_upsert') {

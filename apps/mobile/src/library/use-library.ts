@@ -19,7 +19,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { getErrorCopy, type ErrorCode } from '@glint/core';
 
-import { expoSecureSecretStore } from '../ai';
+import { expoSecureSecretStore, type SecretKeyValueStore } from '../ai';
 import { showPillToast } from '../components';
 import { describeClubApiError } from '../club';
 import {
@@ -50,6 +50,7 @@ import {
   fetchCloudPackManifest,
   readClubServerUrl,
   readClubSessionToken,
+  readClubSyncStatus,
   syncClubNow,
   type CloudPackLocalBook,
 } from '../sync';
@@ -92,6 +93,53 @@ export interface UseLibraryOptions {
 /** 数据库就绪状态。 */
 export type LibraryStatus = 'loading' | 'ready' | 'error';
 
+/**
+ * `saveCheckin` 打卡分享选项（T-M5-UX2）。
+ *
+ * 第二个参数同时兼容旧的 `boolean` 形式与新的选项对象，并可省略：
+ * - 已加入书院：省略时默认 `sharedToClub = true`；
+ * - 未加入书院：省略时默认 `sharedToClub = false`（不会因以后入院而自动公开）；
+ * - 显式传入 `sharedToClub` 时一律按传入值保存。
+ */
+export interface SaveCheckinOptions {
+  readonly sharedToClub?: boolean;
+}
+
+/** `saveCheckin` 第二个参数：旧布尔形式或选项对象。 */
+export type SaveCheckinShareChoice = boolean | SaveCheckinOptions;
+
+/** 解析本次打卡是否分享到书院动态（纯函数，便于单测）。 */
+export function resolveCheckinSharedToClub(
+  choice: SaveCheckinShareChoice | undefined,
+  isClubMember: boolean,
+): boolean {
+  if (typeof choice === 'boolean') {
+    return choice;
+  }
+  if (choice !== undefined && typeof choice.sharedToClub === 'boolean') {
+    return choice.sharedToClub;
+  }
+  return isClubMember;
+}
+
+/**
+ * 本机当前是否已加入书院（与书院页 `use-club-tab` 口径一致）：
+ * 已配置服务地址与成员资料，且安全存储里持有会话 Token。
+ *
+ * 读取失败一律按「未加入」处理，避免误把打卡默认公开。
+ */
+export async function hasJoinedClub(
+  driver: SqliteDriver,
+  secretStore: SecretKeyValueStore,
+): Promise<boolean> {
+  try {
+    const status = await readClubSyncStatus(driver, secretStore);
+    return status.configured && status.hasToken && status.member !== null;
+  } catch {
+    return false;
+  }
+}
+
 /** hook 返回值。 */
 export interface LibraryController {
   readonly status: LibraryStatus;
@@ -121,8 +169,8 @@ export interface LibraryController {
   readonly bindPendingPackTo: (bookId: string) => Promise<void>;
   /** 放弃本次绑定选择。 */
   readonly dismissPendingBinding: () => void;
-  /** 保存一次「书见于行」打卡（原子写 `action_checkins` + `sync_outbox`）。 */
-  readonly saveCheckin: (note: string, sharedToClub?: boolean) => Promise<void>;
+  /** 保存一次「书见于行」打卡（原子写 `action_checkins` + `sync_outbox`）。省略分享选择时按是否已加入书院取默认值。 */
+  readonly saveCheckin: (note: string, shareChoice?: SaveCheckinShareChoice) => Promise<void>;
   /** 书院云端书包三态条目（未绑定书院时为空数组）。 */
   readonly cloudPacks: readonly CloudPackViewItem[];
   readonly cloudPacksStatus: CloudPacksStatus;
@@ -811,7 +859,7 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
    * 绝不显示一个根本没到账的 +5。
    */
   const saveCheckin = useCallback(
-    async (note: string, sharedToClub: boolean = false): Promise<void> => {
+    async (note: string, shareChoice?: SaveCheckinShareChoice): Promise<void> => {
       let driver: SqliteDriver | null = driverRef.current ?? getMobileDatabase();
       if (driver === null) {
         const init = await initMobileLocalDatabase();
@@ -823,13 +871,22 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
       }
       const trimmed = note.trim();
       try {
+        const explicitShare =
+          typeof shareChoice === 'boolean'
+            ? shareChoice
+            : shareChoice !== undefined && typeof shareChoice.sharedToClub === 'boolean'
+              ? shareChoice.sharedToClub
+              : undefined;
+        const joinedClub =
+          explicitShare === undefined ? await hasJoinedClub(driver, expoSecureSecretStore) : false;
+        const sharedToClub = resolveCheckinSharedToClub(shareChoice, joinedClub);
         const result = await writeBookActionCheckin(driver, trimmed, { sharedToClub });
         if (result.awardedPoints > 0) {
           showPillToast({
             message:
               trimmed.length === 0
-                ? '已记下今日书见于行 · 空白的也算数'
-                : `已记下今日书见于行：${trimmed}`,
+                ? '已打卡 · 空白的也算数'
+                : `已打卡：${trimmed}`,
             kind: 'checkin',
             points: '+5',
           });
@@ -837,8 +894,8 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
           showPillToast({
             message:
               trimmed.length === 0
-                ? '已记下今日书见于行（今日打卡积分已满）'
-                : `已记下今日书见于行：${trimmed}（今日打卡积分已满）`,
+                ? '已打卡（今日打卡积分已满）'
+                : `已打卡：${trimmed}（今日打卡积分已满）`,
             kind: 'checkin',
           });
         }

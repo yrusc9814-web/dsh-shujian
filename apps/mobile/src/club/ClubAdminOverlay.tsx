@@ -307,7 +307,7 @@ export function ClubAdminOverlay({
         return;
       }
       if (resolved === null) {
-        showPillToast({ message: '本机数据库尚未就绪，请稍后再试', kind: 'poke' });
+        showPillToast({ message: '数据还没准备好，请稍后再试', kind: 'poke' });
         return;
       }
       setDriver(resolved);
@@ -332,7 +332,7 @@ export function ClubAdminOverlay({
 
   const guardDriver = useCallback((): SqliteDriver | null => {
     if (driver === null) {
-      showPillToast({ message: '本机数据库尚未就绪，请稍后再试', kind: 'poke' });
+      showPillToast({ message: '数据还没准备好，请稍后再试', kind: 'poke' });
       return null;
     }
     return driver;

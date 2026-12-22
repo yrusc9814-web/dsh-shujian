@@ -87,7 +87,6 @@ export default function SafeAreaProbeScreen(): React.JSX.Element {
         </Text>
 
         <View style={styles.sheet}>
-          <Text style={styles.eyebrow}>SAFE AREA INSETS</Text>
           <View style={styles.tableHeaderRow}>
             <Text style={[styles.tableHeadCell, styles.tableFlex]}>方向</Text>
             <Text style={[styles.tableHeadCell, styles.tableValueCell]}>实测 dp</Text>
@@ -131,7 +130,7 @@ export default function SafeAreaProbeScreen(): React.JSX.Element {
           <SerifText style={styles.diagramTitle}>防遮挡可视化</SerifText>
           <View style={styles.diagramFrame}>
             <View style={[styles.diagramBar, { height: Math.max(insets.top, 6), backgroundColor: colors.rust }]}>
-              <Text style={styles.diagramBarText}>top</Text>
+              <Text style={styles.diagramBarText}>顶部</Text>
             </View>
             <View style={styles.diagramBody}>
               <View style={[styles.diagramSide, { width: Math.max(insets.left, 4), backgroundColor: colors.cobalt }]} />
@@ -141,7 +140,7 @@ export default function SafeAreaProbeScreen(): React.JSX.Element {
               <View style={[styles.diagramSide, { width: Math.max(insets.right, 4), backgroundColor: colors.cobalt }]} />
             </View>
             <View style={[styles.diagramBar, { height: Math.max(insets.bottom, 6), backgroundColor: colors.leaf }]}>
-              <Text style={styles.diagramBarText}>bottom</Text>
+              <Text style={styles.diagramBarText}>底部</Text>
             </View>
           </View>
           <Text style={styles.diagramHint}>

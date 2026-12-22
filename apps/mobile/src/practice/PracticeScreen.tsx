@@ -150,6 +150,12 @@ export const PRACTICE_CARD_STATUS_LABEL: Readonly<Record<PracticeCardItem['statu
 const DRAFT_DEBOUNCE_MS = 600;
 
 /**
+ * 情境对练入口开关（T-M5-UX2）：暂时隐藏 UI 入口，roleplay 逻辑 / store / 测试全部保留。
+ * 后续要恢复入口时改回 true 即可。
+ */
+const ROLEPLAY_ENTRY_VISIBLE = false;
+
+/**
  * 训练场主视图。
  *
  * 组件自身只管纯 UI 状态（模式、翻面、小结可见性、草稿防抖、键盘高度）；
@@ -639,19 +645,19 @@ export function PracticeScreen({
   // 对练局的轮次与复盘视图（saved 非空 = 整场已收尾，标题切到「对练复盘」）。
   const roleplaySavedSummary = roleplaySession?.saved ?? null;
   const roleplayHeaderLabel = roleplaySession === null
-    ? '训练 · 情境对练'
+    ? '练习 · 情境对练'
     : roleplaySavedSummary !== null
-      ? '训练 · 对练复盘'
-      : `训练 · 对练 ${roleplayRoundLabel(roleplaySession.round)}`;
+      ? '练习 · 对练复盘'
+      : `练习 · 对练 ${roleplayRoundLabel(roleplaySession.round)}`;
   const headerLabel = isDeck
-    ? '训练 · 知识卡组'
+    ? '练习 · 知识卡组'
     : isRoleplay
       ? roleplayHeaderLabel
       : isReview
-        ? '训练 · 错题复习'
+        ? '练习 · 错题本'
         : showSummary
-          ? '训练 · 本轮小结'
-          : `训练 · 第 ${Math.min(currentIndex + 1, Math.max(1, questions.length))} 题`;
+          ? '练习 · 本轮小结'
+          : `练习 · 第 ${Math.min(currentIndex + 1, Math.max(1, questions.length))} 题`;
 
   /** 返回今日：离开前先放弃在途对练（abort + 失效），绝不后台跑完再写库。 */
   const handleBack = useCallback((): void => {
@@ -930,12 +936,14 @@ export function PracticeScreen({
           selected={isReview}
           onPress={handleSelectReview}
         />
-        <Chip
-          label={practiceModeLabel('roleplay', dueCount)}
-          surface="felt"
-          selected={isRoleplay}
-          onPress={handleSelectRoleplay}
-        />
+        {ROLEPLAY_ENTRY_VISIBLE ? (
+          <Chip
+            label={practiceModeLabel('roleplay', dueCount)}
+            surface="felt"
+            selected={isRoleplay}
+            onPress={handleSelectRoleplay}
+          />
+        ) : null}
       </ScrollView>
       {scopeChips}
 
@@ -957,7 +965,7 @@ export function PracticeScreen({
       ) : status === 'error' ? (
         <View style={styles.noticeBlock}>
           <SansText variant="meta" style={styles.noticeText}>
-            {errorMessage ?? '训练场加载失败，稍后再试一次。'}
+            {errorMessage ?? '练习加载失败，稍后再试一次。'}
           </SansText>
         </View>
       ) : isReview ? (
@@ -989,9 +997,6 @@ export function PracticeScreen({
       ) : showEmpty ? (
         <View style={styles.emptyWrap}>
           <FreeCard>
-            <SansText variant="eyebrow" style={styles.cardEyebrow}>
-              {isDeck ? 'KNOWLEDGE DECK' : 'QUICK PRACTICE'}
-            </SansText>
             <SerifText variant="sectionHead" style={styles.emptyTitle}>
               {emptyState?.title ??
                 (scopeBookId !== null
@@ -1057,9 +1062,6 @@ export function PracticeScreen({
       ) : showSummary && summary !== null ? (
         <View style={styles.summaryWrap}>
           <FreeCard>
-            <SansText variant="eyebrow" style={styles.cardEyebrow}>
-              PRACTICE COMPLETE
-            </SansText>
             <SerifText variant="name" style={styles.summaryTitle}>
               {summaryHeadline(summary)}
             </SerifText>
@@ -1103,7 +1105,7 @@ export function PracticeScreen({
       ) : currentQuestion === undefined ? (
         <View style={styles.noticeBlock}>
           <SansText variant="meta" style={styles.noticeText}>
-            正在组本轮微练…
+            正在组本轮小测…
           </SansText>
         </View>
       ) : currentQuestion.type === 'subjective' ? (
@@ -1285,9 +1287,6 @@ function RoleplayPanel({
       {/* 2. 当前情境卡（开局后出现）。 */}
       {session === null ? null : (
         <FreeCard>
-          <SansText variant="eyebrow" style={styles.cardEyebrow}>
-            ROLEPLAY SCENARIO
-          </SansText>
           <SansText variant="meta" style={styles.roleplayBookTitle}>
             {`《${session.bookTitle}》`}
           </SansText>
@@ -1436,9 +1435,6 @@ function RoleplayPanel({
       {/* 6. 终局复盘卡（terminal 已拿到或 saved 已落库）。 */}
       {review === null ? null : (
         <FreeCard>
-          <SansText variant="eyebrow" style={styles.cardEyebrow}>
-            ROLEPLAY REVIEW
-          </SansText>
           <SerifText variant="name" style={styles.roleplayReviewTitle}>
             {roleplaySummaryHeadline()}
           </SerifText>
@@ -1691,12 +1687,12 @@ function SubjectiveQuizCard({
         ) : null}
         {answer.aiScore !== null && !answer.isCorrect && !drill ? (
           <SansText variant="meta" style={styles.subjectiveMistakeNote}>
-            这道题已放进错题复习，2 天后见。
+            这道题已放进错题本，2 天后见。
           </SansText>
         ) : null}
         {selfNeedsReview && !drill ? (
           <SansText variant="meta" style={styles.subjectiveMistakeNote}>
-            已放进错题复习，2 天后见。
+            已放进错题本，2 天后见。
           </SansText>
         ) : null}
         <SubjectiveReferenceWell
@@ -2011,8 +2007,13 @@ function QuizCard({
             variant="meta"
             style={[styles.feedback, answer.isCorrect ? styles.feedbackCorrect : styles.feedbackWrong]}
           >
-            {answer.isCorrect ? '答对了。看清这道题的依据，再走下一题。' : '再想想：锈橙只描边这一项，正确项已用墨绿勾环标出。'}
+            {answer.isCorrect ? '答对了。看清这道题的依据，再走下一题。' : '你选的不对，绿色圈出的是正确答案'}
           </SansText>
+          {!answer.isCorrect ? (
+            <SansText variant="meta" style={styles.feedbackMistakeNote}>
+              {question.source === 'drill' ? '练习模式不会记进错题本' : '已记进错题本'}
+            </SansText>
+          ) : null}
           <WashWell style={styles.explainWell}>
             <SansText variant="meta" style={styles.explainLabel}>
               解析
@@ -2062,8 +2063,8 @@ function ReviewPanel({
           <View style={styles.reviewEmptyActions}>
             <QuietCapsule
               size="small"
-              label="去随堂问答"
-              accessibilityLabel="切到随堂问答"
+              label="去小测"
+              accessibilityLabel="切到小测"
               onPress={onSelectQuiz}
             />
             <QuietCapsule
@@ -2093,9 +2094,6 @@ function ReviewPanel({
   return (
     <View style={styles.reviewWrap}>
       <FreeCard>
-        <SansText variant="eyebrow" style={styles.cardEyebrow}>
-          REVIEW QUEUE
-        </SansText>
         <SerifText variant="sectionHead" style={styles.emptyTitle}>
           {headline.length > 0 ? headline : '复习计划已经清空'}
         </SerifText>
@@ -2331,6 +2329,10 @@ const styles = StyleSheet.create({
   },
   feedbackWrong: {
     color: colors.warning,
+  },
+  feedbackMistakeNote: {
+    marginTop: 4,
+    color: colors.ink3,
   },
   explainWell: {
     marginTop: 12,

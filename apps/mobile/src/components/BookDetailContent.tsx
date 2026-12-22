@@ -276,7 +276,7 @@ export function BookDetailContent({
         <Hairline style={styles.listDivider} />
         {pack === null ? (
           <SansText variant="meta" style={styles.packHint}>
-            尚未绑定练习题包 · 绑定后即可开启这本书的知识卡与随堂练习。
+            尚未绑定练习题包 · 绑定后即可开启这本书的知识卡与小测。
           </SansText>
         ) : (
           <View style={styles.packStatsRow}>
