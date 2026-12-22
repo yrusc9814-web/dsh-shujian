@@ -3,8 +3,8 @@
  *
  * 结构：`SheetLedScreen`（白纸 + 顶栏返回圆键）+ 单个 `ScrollView`；
  * 键盘弹起时按 `keyboardDidShow` 的 `endCoordinates.height` 抬高内容底部内边距
- * （键盘高度 + 安全区底部 + 16），并在 padding 生效、内容尺寸更新后滚到底，
- * 收起后回到 `insets.bottom + 24`，保证输入框与底部按钮永不被键盘遮挡。
+ * （键盘高度 + 安全区底部 + 16），并以当前表单最下方提交按钮为锚点精确滚动：
+ * 按钮底边停在键盘顶上方 16dp、聚焦输入框不被顶出视口；收起后回到 `insets.bottom + 24`。
  *
  * 第三节为书院连接与会话中心：未绑定时提供 服务地址 + 三种加入方式
  * （邀请码 / 换机码 / 建院密钥），已绑定时提供 立即同步 / 换机码 / 退出会话。
@@ -17,7 +17,7 @@
  * - 任何数据库 / 网络 / 通知异常都收敛为温和文案与胶囊提示，绝不让设置页崩溃。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { ReactElement } from 'react';
+import type { ReactElement, RefObject } from 'react';
 import { ScrollView, StyleSheet, TextInput, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ArrowLeft } from 'lucide-react-native';
@@ -139,6 +139,7 @@ function SettingsField({
   editable,
   error = null,
   onFocus,
+  onBlur,
   maxLength,
 }: {
   readonly label: string;
@@ -152,10 +153,13 @@ function SettingsField({
   readonly editable: boolean;
   /** 该字段的校验 / 提交错误：红字显示在输入框正下方，直到用户改动该框。 */
   readonly error?: string | null;
-  readonly onFocus?: () => void;
+  /** 输入框聚焦 / 失焦：传入该输入框自己的 ref，供键盘避让测量顶边。 */
+  readonly onFocus?: (input: RefObject<TextInput | null>) => void;
+  readonly onBlur?: (input: RefObject<TextInput | null>) => void;
   /** 透传 TextInput.maxLength（昵称按 UTF-16 上限放宽，钳制在 onChangeText 内做）。 */
   readonly maxLength?: number;
 }): ReactElement {
+  const inputRef = useRef<TextInput | null>(null);
   const showPlaceholder = value.length === 0 && placeholder.length > 0;
   return (
     <View style={styles.field}>
@@ -164,6 +168,7 @@ function SettingsField({
       </SansText>
       <View style={styles.inputShell}>
         <TextInput
+          ref={inputRef}
           value={value}
           onChangeText={onChangeText}
           autoCapitalize={autoCapitalize ?? 'none'}
@@ -174,7 +179,8 @@ function SettingsField({
           editable={editable}
           accessibilityLabel={accessibilityLabel}
           accessibilityHint={error ?? undefined}
-          onFocus={onFocus}
+          onFocus={onFocus === undefined ? undefined : () => onFocus(inputRef)}
+          onBlur={onBlur === undefined ? undefined : () => onBlur(inputRef)}
           {...(maxLength !== undefined ? { maxLength } : {})}
           maxFontSizeMultiplier={1}
           style={styles.input}
@@ -294,15 +300,19 @@ export function SettingsOverlay({
     setReminderEnabled(enabled);
   }, []);
 
-  // 键盘高度与贴底滚动：旧实现在 `keyboardDidShow` 里 setState 后立刻
-  // `scrollToEnd()`，早于新增的 paddingBottom 生效，真机上按钮仍被键盘挡住；
-  // 现在统一走 `useKeyboardAvoidScroll`，等内容尺寸更新后再滚到底。
+  // 键盘高度与精确避让：以当前表单最下方提交按钮为锚点测量底边，精确定位滚动偏移；
+  // 聚焦输入框的顶边作为滚动上限，避免把输入框顶出视口；键盘弹起后的系统聚焦滚动
+  // 由 hook 内的延迟重测覆盖。
   const {
     keyboardHeight,
     scrollRef,
+    targetRef: joinSubmitTargetRef,
     onInputFocus: scrollFieldIntoView,
-    onScrollContentSizeChange: handleScrollContentSizeChange,
-  } = useKeyboardAvoidScroll();
+    onInputBlur: handleFieldBlur,
+    onScroll: handleScroll,
+    onLayout: handleScrollLayout,
+    onContentSizeChange: handleScrollContentSizeChange,
+  } = useKeyboardAvoidScroll({ bottomInset: insets.bottom });
 
   // 首屏加载：驱动 → AI 配置 → 提醒配置 → 本机同步状态 → 书院状态与服务地址。
   useEffect(() => {
@@ -1099,6 +1109,7 @@ export function SettingsOverlay({
             clearJoinFieldError('serverUrl');
           }}
           onFocus={scrollFieldIntoView}
+          onBlur={handleFieldBlur}
           placeholder="https://你的书院服务地址"
           accessibilityLabel="书院服务地址"
           editable={!clubInputsDisabled}
@@ -1138,6 +1149,7 @@ export function SettingsOverlay({
                 clearJoinFieldError('inviteCode');
               }}
               onFocus={scrollFieldIntoView}
+              onBlur={handleFieldBlur}
               placeholder="例如 ABCD-EFGH"
               accessibilityLabel="书院邀请码"
               autoCapitalize="characters"
@@ -1160,6 +1172,7 @@ export function SettingsOverlay({
                   clearJoinFieldError('name');
                 }}
                 onFocus={scrollFieldIntoView}
+                onBlur={handleFieldBlur}
                 placeholder="书友怎么称呼"
                 accessibilityLabel="加入书院昵称"
                 editable={!clubInputsDisabled}
@@ -1196,19 +1209,21 @@ export function SettingsOverlay({
                 {joinGeneralError}
               </SansText>
             ) : null}
-            <KeyCapsule
-              label={
-                driver === null
-                  ? '正在准备…'
-                  : clubBusyKind === 'join'
-                    ? '正在加入…'
-                    : '加入书院并同步'
-              }
-              onPress={() => {
-                void handleJoinClub();
-              }}
-              disabled={clubBusy || driver === null}
-            />
+            <View ref={joinSubmitTargetRef} collapsable={false}>
+              <KeyCapsule
+                label={
+                  driver === null
+                    ? '正在准备…'
+                    : clubBusyKind === 'join'
+                      ? '正在加入…'
+                      : '加入书院并同步'
+                }
+                onPress={() => {
+                  void handleJoinClub();
+                }}
+                disabled={clubBusy || driver === null}
+              />
+            </View>
           </>
         ) : null}
         {joinMode === 'transfer' ? (
@@ -1218,6 +1233,8 @@ export function SettingsOverlay({
               hint="旧设备「生成我的换机码」得到的 8 位码，例如 ABCD-EFGH。"
               value={transferCodeDraft}
               onChangeText={setTransferCodeDraft}
+              onFocus={scrollFieldIntoView}
+              onBlur={handleFieldBlur}
               placeholder="例如 ABCD-EFGH"
               accessibilityLabel="换机码"
               autoCapitalize="characters"
@@ -1237,22 +1254,26 @@ export function SettingsOverlay({
                 <SansText variant="meta" style={styles.codePreview}>
                   本机已绑定旧书友身份，确认换新身份后将清空书院同步游标与缓存。
                 </SansText>
+                <View ref={joinSubmitTargetRef} collapsable={false}>
+                  <KeyCapsule
+                    label="确认换新身份并恢复"
+                    onPress={() => {
+                      void handleRecoverClub();
+                    }}
+                    disabled={clubBusy}
+                  />
+                </View>
+              </>
+            ) : (
+              <View ref={joinSubmitTargetRef} collapsable={false}>
                 <KeyCapsule
-                  label="确认换新身份并恢复"
+                  label={clubBusyKind === 'transfer' ? '正在恢复…' : '恢复账号并同步'}
                   onPress={() => {
                     void handleRecoverClub();
                   }}
                   disabled={clubBusy}
                 />
-              </>
-            ) : (
-              <KeyCapsule
-                label={clubBusyKind === 'transfer' ? '正在恢复…' : '恢复账号并同步'}
-                onPress={() => {
-                  void handleRecoverClub();
-                }}
-                disabled={clubBusy}
-              />
+              </View>
             )}
           </>
         ) : null}
@@ -1263,6 +1284,8 @@ export function SettingsOverlay({
               hint="服务端部署时约定的建院密钥，只用于创建书院这一次。"
               value={bootstrapSecretDraft}
               onChangeText={setBootstrapSecretDraft}
+              onFocus={scrollFieldIntoView}
+              onBlur={handleFieldBlur}
               placeholder="填写建院密钥"
               accessibilityLabel="建院密钥"
               secureTextEntry
@@ -1273,6 +1296,8 @@ export function SettingsOverlay({
               hint="创建后展示在书院与成员列表里。"
               value={clubNameDraft}
               onChangeText={setClubNameDraft}
+              onFocus={scrollFieldIntoView}
+              onBlur={handleFieldBlur}
               placeholder="给书院起个名字"
               accessibilityLabel="书院名称"
               editable={!clubInputsDisabled}
@@ -1282,6 +1307,8 @@ export function SettingsOverlay({
               hint="书院里怎么称呼你，创建后你就是院长。"
               value={adminNameDraft}
               onChangeText={setAdminNameDraft}
+              onFocus={scrollFieldIntoView}
+              onBlur={handleFieldBlur}
               placeholder="书友怎么称呼"
               accessibilityLabel="院长昵称"
               editable={!clubInputsDisabled}
@@ -1306,22 +1333,26 @@ export function SettingsOverlay({
                 <SansText variant="meta" style={styles.codePreview}>
                   本机已绑定旧书友身份。确认换新身份后，将清空书院同步游标与缓存，本机书籍与笔记完整保留。
                 </SansText>
+                <View ref={joinSubmitTargetRef} collapsable={false}>
+                  <KeyCapsule
+                    label="确认换新身份并创建"
+                    onPress={() => {
+                      void handleBootstrapClub();
+                    }}
+                    disabled={clubBusy}
+                  />
+                </View>
+              </>
+            ) : (
+              <View ref={joinSubmitTargetRef} collapsable={false}>
                 <KeyCapsule
-                  label="确认换新身份并创建"
+                  label={clubBusyKind === 'bootstrap' ? '正在创建…' : '创建书院'}
                   onPress={() => {
                     void handleBootstrapClub();
                   }}
                   disabled={clubBusy}
                 />
-              </>
-            ) : (
-              <KeyCapsule
-                label={clubBusyKind === 'bootstrap' ? '正在创建…' : '创建书院'}
-                onPress={() => {
-                  void handleBootstrapClub();
-                }}
-                disabled={clubBusy}
-              />
+              </View>
             )}
           </>
         ) : null}
@@ -1453,6 +1484,9 @@ export function SettingsOverlay({
     >
       <ScrollView
         ref={scrollRef}
+        onScroll={handleScroll}
+        scrollEventThrottle={16}
+        onLayout={handleScrollLayout}
         onContentSizeChange={handleScrollContentSizeChange}
         style={styles.scroll}
         contentContainerStyle={[

@@ -11,7 +11,9 @@
  * - 所有文案来自 `view-model` 纯函数，数据来自 `useToday` 真实快照。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { RefObject } from 'react';
 import { Keyboard, ScrollView, TextInput, View } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Settings } from 'lucide-react-native';
 
 import {
@@ -101,14 +103,11 @@ function InspirationNoteComposer({
   onChangeDraft,
   onSave,
   busy,
-  onFocus,
 }: {
   readonly draft: string;
   readonly onChangeDraft: (next: string) => void;
   readonly onSave: () => void;
   readonly busy: boolean;
-  /** 输入框聚焦：宿主据此把表单滚到键盘上方。 */
-  readonly onFocus: () => void;
 }): React.JSX.Element {
   const empty = draft.trim().length === 0;
   const [height, setHeight] = useState<number>(NOTE_GROW_LIMITS.min);
@@ -122,7 +121,6 @@ function InspirationNoteComposer({
           value={draft}
           onChangeText={onChangeDraft}
           multiline
-          onFocus={onFocus}
           placeholder="写一段自己的感悟，会一起收进金句本"
           placeholderTextColor={colors.ink3}
           accessibilityLabel="写一段自己的感悟"
@@ -158,24 +156,34 @@ function CheckinComposer({
   onChangeDraft,
   onSubmit,
   busy,
-  onFocus,
+  inputRef,
+  submitRef,
+  onInputFocus,
+  onInputBlur,
 }: {
   readonly draft: string;
   readonly onChangeDraft: (next: string) => void;
   readonly onSubmit: () => void;
   readonly busy: boolean;
-  /** 输入框聚焦：宿主据此把表单滚到键盘上方。 */
-  readonly onFocus: () => void;
+  /** 速记输入框 ref：键盘避让测量其顶边，确保不被滚出视口顶部。 */
+  readonly inputRef: RefObject<TextInput | null>;
+  /** 提交按钮外层 View ref：键盘避让以其底边为锚点精确滚动。 */
+  readonly submitRef: RefObject<View | null>;
+  /** 输入框聚焦 / 失焦：登记与清理当前避让目标。 */
+  readonly onInputFocus: (input: RefObject<TextInput | null>) => void;
+  readonly onInputBlur: (input: RefObject<TextInput | null>) => void;
 }): React.JSX.Element {
   const empty = draft.trim().length === 0;
   const [height, setHeight] = useState<number>(CHECKIN_GROW_LIMITS.min);
   return (
     <WashWell style={{ marginTop: 10, paddingHorizontal: 12, paddingVertical: 10 }}>
       <TextInput
+        ref={inputRef}
         value={draft}
         onChangeText={onChangeDraft}
         multiline
-        onFocus={onFocus}
+        onFocus={() => onInputFocus(inputRef)}
+        onBlur={() => onInputBlur(inputRef)}
         placeholder="今天把书里哪句话落到了哪件小事上？"
         placeholderTextColor={colors.ink3}
         accessibilityLabel="书见于行速记"
@@ -190,14 +198,15 @@ function CheckinComposer({
           color: colors.ink,
         }}
       />
-      <KeyCapsule
-        size="small"
-        label="存入书见于行"
-        disabled={empty || busy}
-        onPress={onSubmit}
-        accessibilityLabel={empty ? '先写一句速记' : '存入书见于行'}
-        style={{ marginTop: 10, alignSelf: 'flex-start' }}
-      />
+      <View ref={submitRef} collapsable={false} style={{ marginTop: 10, alignSelf: 'flex-start' }}>
+        <KeyCapsule
+          size="small"
+          label="存入书见于行"
+          disabled={empty || busy}
+          onPress={onSubmit}
+          accessibilityLabel={empty ? '先写一句速记' : '存入书见于行'}
+        />
+      </View>
     </WashWell>
   );
 }
@@ -214,6 +223,7 @@ export function TodayTab({
   onCheckinExpandedChange,
   closeCheckinToken,
 }: TodayTabProps): React.JSX.Element {
+  const insets = useSafeAreaInsets();
   /** 宿主回调走 ref：`useToday` 的 options 保持稳定引用，避免每次渲染重订阅。 */
   const onDataChangedRef = useRef<(() => void) | null>(null);
   onDataChangedRef.current = onDataChanged ?? null;
@@ -231,6 +241,8 @@ export function TodayTab({
   const [noteDraft, setNoteDraft] = useState('');
   const [checkinAnchor, setCheckinAnchor] = useState<CheckinAnchor | null>(null);
   const [checkinDraft, setCheckinDraft] = useState('');
+  /** 打卡速记输入框 ref：键盘避让时限制滚动上限，避免把输入框顶出视口。 */
+  const checkinInputRef = useRef<TextInput | null>(null);
 
   /** 打卡表单展开态回传给宿主（返回键优先级：问题 9）。 */
   const onCheckinExpandedChangeRef = useRef(onCheckinExpandedChange);
@@ -254,18 +266,21 @@ export function TodayTab({
   }, [closeCheckinToken]);
 
   /**
-   * 键盘避让（高频-2 / 第二轮）：
-   * - 旧做法在 `keyboardDidShow` 里 setState 后立即 `scrollToEnd()`，此时新的
-   *   paddingBottom 还没提交，滚到的是旧底部，按钮仍被键盘挡住；
-   * - 现在由 `useKeyboardAvoidScroll` 等 padding 生效、内容尺寸更新后再贴底，
-   *   键盘开着时输入框长高也会继续保持按钮在键盘上方。
+   * 键盘避让（高频-2 / 第二轮返工）：
+   * 以打卡表单最下方的「存入书见于行」按钮为锚点，测量按钮底边与聚焦输入框顶边，
+   * 精确滚到按钮底边位于键盘顶上方 16dp；不再把很长的今日页整页滚到底。
+   * 键盘弹起后的系统聚焦滚动由 hook 内的延迟重测兜底，聚焦输入框也不会被顶出视口。
    */
   const {
     keyboardHeight,
     scrollRef,
-    onInputFocus: handleComposerFocus,
-    onScrollContentSizeChange,
-  } = useKeyboardAvoidScroll();
+    targetRef: checkinSubmitRef,
+    onInputFocus,
+    onInputBlur,
+    onScroll: handleScroll,
+    onLayout: handleScrollLayout,
+    onContentSizeChange: handleScrollContentSizeChange,
+  } = useKeyboardAvoidScroll({ bottomInset: insets.bottom });
 
   const inspiration: TodayInspirationView | null = snapshot?.inspiration ?? null;
   const recommendation = snapshot?.recommendation ?? null;
@@ -402,7 +417,10 @@ export function TodayTab({
         onChangeDraft={setCheckinDraft}
         onSubmit={submitCheckin}
         busy={busy}
-        onFocus={handleComposerFocus}
+        inputRef={checkinInputRef}
+        submitRef={checkinSubmitRef}
+        onInputFocus={onInputFocus}
+        onInputBlur={onInputBlur}
       />
     ) : null;
 
@@ -458,11 +476,14 @@ export function TodayTab({
     >
       <ScrollView
         ref={scrollRef}
-        onContentSizeChange={onScrollContentSizeChange}
+        onScroll={handleScroll}
+        scrollEventThrottle={16}
+        onLayout={handleScrollLayout}
+        onContentSizeChange={handleScrollContentSizeChange}
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"
         contentContainerStyle={{
-          // 键盘弹起时补足底部内边距，最底下的「存入书见于行」才能滚到键盘上方。
+          // 键盘弹起时补足底部内边距，内容才滚得动，提交按钮才能精确停在键盘上方。
           paddingBottom: 24 + keyboardHeight,
         }}
       >
@@ -532,7 +553,6 @@ export function TodayTab({
                     onChangeDraft={setNoteDraft}
                     onSave={handleSaveNote}
                     busy={busy}
-                    onFocus={handleComposerFocus}
                   />
                 }                expandedFooter={
                   inspiration.jumpable ? (
