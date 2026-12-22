@@ -48,10 +48,10 @@ import {
   POSTER_HUE_CHOICES,
   degreesToPosterHue,
   describeClubApiError,
+  describeJoinError,
   describeJoinQueueCopy,
   describeLogoutAllLabel,
   formatClubCode,
-  formatDeviceShortCode,
   formatTransferCodeHint,
   isClubCodeComplete,
   normalizeAvatarHueDegrees,
@@ -70,6 +70,7 @@ import {
   syncClubNow,
 } from '../sync';
 import type { ClubMemberProfile, ClubSyncStatus } from '../sync';
+import type { ClubErrorLike } from '../club';
 import { createExpoNotificationScheduler } from './expo-notification-port';
 import {
   disableDailyReminder,
@@ -79,7 +80,11 @@ import {
 } from './reminder-service';
 import {
   REMINDER_TIME_PRESETS,
+  JOIN_NAME_MAX_CODE_POINTS,
   buildAiProviderChips,
+  buildSettingsSyncRows,
+  clampNameToCodePointLimit,
+  countNameCodePoints,
   describeClubRoleLabel,
   describeClubSyncStatusLine,
   formatReminderTime,
@@ -89,9 +94,12 @@ import {
   permissionGuidanceCopy,
   placeholderBaseUrl,
   placeholderModel,
+  resolveFormBottomPadding,
   shiftReminderTime,
   summarizeSyncStatus,
+  validateJoinForm,
 } from './view-model';
+import type { JoinFormErrors } from './view-model';
 
 /** 覆盖层 props（宿主据此接线，字段名不可更动）。 */
 export interface SettingsOverlayProps {
@@ -116,7 +124,7 @@ async function resolveDriver(): Promise<SqliteDriver | null> {
   return init.ok ? init.driver : null;
 }
 
-/** 单行输入框（标签 + 输入 + 自绘占位 + 说明），设置页各字段共用同一视觉口径。 */
+/** 单行输入框（标签 + 输入 + 自绘占位 + 错误 + 说明），设置页各字段共用同一视觉口径。 */
 function SettingsField({
   label,
   hint,
@@ -127,6 +135,9 @@ function SettingsField({
   secureTextEntry = false,
   autoCapitalize,
   editable,
+  error = null,
+  onFocus,
+  maxLength,
 }: {
   readonly label: string;
   readonly hint: string;
@@ -137,6 +148,11 @@ function SettingsField({
   readonly secureTextEntry?: boolean;
   readonly autoCapitalize?: 'none' | 'characters';
   readonly editable: boolean;
+  /** 该字段的校验 / 提交错误：红字显示在输入框正下方，直到用户改动该框。 */
+  readonly error?: string | null;
+  readonly onFocus?: () => void;
+  /** 透传 TextInput.maxLength（昵称按 UTF-16 上限放宽，钳制在 onChangeText 内做）。 */
+  readonly maxLength?: number;
 }): ReactElement {
   const showPlaceholder = value.length === 0 && placeholder.length > 0;
   return (
@@ -155,6 +171,9 @@ function SettingsField({
           secureTextEntry={secureTextEntry}
           editable={editable}
           accessibilityLabel={accessibilityLabel}
+          accessibilityHint={error ?? undefined}
+          onFocus={onFocus}
+          {...(maxLength !== undefined ? { maxLength } : {})}
           maxFontSizeMultiplier={1}
           style={styles.input}
         />
@@ -173,6 +192,11 @@ function SettingsField({
           </View>
         ) : null}
       </View>
+      {error !== null && error.length > 0 ? (
+        <SansText variant="caption" accessibilityLiveRegion="polite" style={styles.fieldError}>
+          {error}
+        </SansText>
+      ) : null}
       <SansText variant="caption" style={styles.fieldHint}>
         {hint}
       </SansText>
@@ -269,10 +293,14 @@ export function SettingsOverlay({
     setReminderEnabled(enabled);
   }, []);
 
-  // 键盘高度：弹起时按实际高度抬高滚动内容底部，卸载时移除两个订阅。
+  // 键盘高度：弹起时按实际高度抬高滚动内容底部并滚到底部露出加入按钮，
+  // 收起后回到安全区兜底；卸载时移除两个订阅。
+  const scrollRef = useRef<ScrollView | null>(null);
   useEffect(() => {
     const show = Keyboard.addListener('keyboardDidShow', (event) => {
       setKeyboardHeight(Math.max(0, Math.round(event.endCoordinates.height)));
+      // 键盘弹起先把内容滚到底：加入按钮不在视口时也能被推到键盘上方。
+      scrollRef.current?.scrollToEnd({ animated: true });
     });
     const hide = Keyboard.addListener('keyboardDidHide', () => {
       setKeyboardHeight(0);
@@ -281,6 +309,11 @@ export function SettingsOverlay({
       show.remove();
       hide.remove();
     };
+  }, []);
+
+  /** 字段聚焦 / 键盘弹起时把内容滚到底（底部内边距 = 键盘高度，加入按钮必然可见）。 */
+  const scrollFieldIntoView = useCallback(() => {
+    scrollRef.current?.scrollToEnd({ animated: true });
   }, []);
 
   // 首屏加载：驱动 → AI 配置 → 提醒配置 → 本机同步状态 → 书院状态与服务地址。
@@ -602,6 +635,10 @@ export function SettingsOverlay({
   const [joinMode, setJoinMode] = useState<ClubJoinMode>('invite');
   const [inviteCodeDraft, setInviteCodeDraft] = useState('');
   const [nameDraft, setNameDraft] = useState('');
+  /** 加入表单各字段错误：红字显示在对应输入框下方，直到用户改动该框。 */
+  const [joinFormErrors, setJoinFormErrors] = useState<JoinFormErrors>({});
+  /** general 错误（网络 / 服务端问题，不归属某个输入框）。 */
+  const [joinGeneralError, setJoinGeneralError] = useState<string | null>(null);
   const [selectedHue, setSelectedHue] = useState(POSTER_HUE_CHOICES[0]?.hue ?? 'leaf');
   const [transferCodeDraft, setTransferCodeDraft] = useState('');
   const [revokeOtherSessions, setRevokeOtherSessions] = useState(true);
@@ -671,21 +708,68 @@ export function SettingsOverlay({
     };
   }, []);
 
+  /** 只清某个字段的加入错误（用户改动该框时调用）。 */
+  const clearJoinFieldError = useCallback((field: keyof JoinFormErrors): void => {
+    setJoinFormErrors((previous) =>
+      previous[field] === undefined ? previous : { ...previous, [field]: undefined },
+    );
+  }, []);
+
+  /** 加入失败 → 把错误写进对应字段框下方（general 写到表单底部统一提示）。 */
+  const applyJoinError = useCallback((error: ClubErrorLike): void => {
+    const nowMs = Date.now();
+    const view = describeJoinError(error, nowMs);
+    if (view.field === 'serverUrl') {
+      setJoinFormErrors((previous) => ({ ...previous, serverUrl: view.message }));
+      setJoinGeneralError(null);
+    } else if (view.field === 'inviteCode') {
+      setJoinFormErrors((previous) => ({ ...previous, inviteCode: view.message }));
+      setJoinGeneralError(null);
+    } else if (view.field === 'nickname') {
+      setJoinFormErrors((previous) => ({ ...previous, name: view.message }));
+      setJoinGeneralError(null);
+    } else {
+      setJoinGeneralError(view.message);
+    }
+    showPillToast({ message: view.message, kind: 'poke' });
+  }, []);
+
   /** 邀请码加入书院。 */
   const handleJoinClub = useCallback(async () => {
-    if (driver === null || clubBusyKind !== 'none') {
+    if (clubBusyKind !== 'none') {
+      return;
+    }
+    if (driver === null) {
+      // 本机数据库还没就绪：绝不静默返回，必须给出可见反馈。
+      setJoinGeneralError('本机还在准备，请稍等一秒再点');
+      return;
+    }
+    // 本地校验一次把所有错都报出来（不遇错就 return）。
+    const localErrors = validateJoinForm({
+      serverUrl: serverUrlDraft,
+      inviteCode: inviteCodeDraft,
+      name: nameDraft,
+    });
+    if (
+      localErrors.serverUrl !== undefined ||
+      localErrors.inviteCode !== undefined ||
+      localErrors.name !== undefined
+    ) {
+      setJoinFormErrors(localErrors);
+      setJoinGeneralError(null);
       return;
     }
     const normalized = normalizeClubCode(inviteCodeDraft);
     if (normalized === null) {
-      showPillToast({ message: '请输入 8 位邀请码', kind: 'poke' });
+      setJoinFormErrors((previous) => ({ ...previous, inviteCode: '请输入 8 位邀请码' }));
       return;
     }
-    const displayName = nameDraft.trim();
-    if (displayName.length === 0) {
-      showPillToast({ message: '请填写昵称', kind: 'poke' });
-      return;
-    }
+    const displayName = clampNameToCodePointLimit(
+      nameDraft.trim(),
+      JOIN_NAME_MAX_CODE_POINTS,
+    );
+    setJoinFormErrors({});
+    setJoinGeneralError(null);
     setClubBusyKind('join');
     try {
       const attemptingSwitch = accountSwitchConfirming === 'join';
@@ -701,16 +785,20 @@ export function SettingsOverlay({
       }
       if (outcome.ok) {
         setAccountSwitchConfirming('none');
+        setJoinFormErrors({});
+        setJoinGeneralError(null);
         afterClubAuthChange();
         showPillToast({ message: '已加入书院，正在与云端对齐进度', kind: 'checkin' });
       } else if (outcome.errorCode === 'auth.member_mismatch') {
         setAccountSwitchConfirming('join');
-        showPillToast({ message: describeClubApiError(outcome, Date.now()), kind: 'poke' });
+        // 二次确认提示不能只停在 2 秒 toast 上：同时写进表单底部，直到下次提交。
+        applyJoinError(outcome);
       } else {
-        showPillToast({ message: describeClubApiError(outcome, Date.now()), kind: 'poke' });
+        applyJoinError(outcome);
       }
     } catch {
       if (mountedRef.current) {
+        setJoinGeneralError('加入没有完成，请稍后再试');
         showPillToast({ message: '加入没有完成，请稍后再试', kind: 'poke' });
       }
     } finally {
@@ -718,7 +806,17 @@ export function SettingsOverlay({
         setClubBusyKind('none');
       }
     }
-  }, [accountSwitchConfirming, afterClubAuthChange, clubBusyKind, driver, inviteCodeDraft, nameDraft, selectedHue, serverUrlDraft]);
+  }, [
+    accountSwitchConfirming,
+    afterClubAuthChange,
+    applyJoinError,
+    clubBusyKind,
+    driver,
+    inviteCodeDraft,
+    nameDraft,
+    selectedHue,
+    serverUrlDraft,
+  ]);
 
   /** 换机码恢复账号。 */
   const handleRecoverClub = useCallback(async () => {
@@ -1010,10 +1108,13 @@ export function SettingsOverlay({
             markServerUrlEdited();
             setServerUrlDraft(text);
             setServerUrlTouched(true);
+            clearJoinFieldError('serverUrl');
           }}
+          onFocus={scrollFieldIntoView}
           placeholder="https://你的书院服务地址"
           accessibilityLabel="书院服务地址"
           editable={!clubInputsDisabled}
+          error={joinFormErrors.serverUrl ?? null}
         />
         <View style={styles.chipRow}>
           <Chip
@@ -1044,26 +1145,45 @@ export function SettingsOverlay({
               label="邀请码"
               hint="院长在管理页生成的 8 位邀请码，例如 ABCD-EFGH。"
               value={inviteCodeDraft}
-              onChangeText={setInviteCodeDraft}
+              onChangeText={(text) => {
+                setInviteCodeDraft(text);
+                clearJoinFieldError('inviteCode');
+              }}
+              onFocus={scrollFieldIntoView}
               placeholder="例如 ABCD-EFGH"
               accessibilityLabel="书院邀请码"
               autoCapitalize="characters"
               editable={!clubInputsDisabled}
+              error={joinFormErrors.inviteCode ?? null}
             />
             {isClubCodeComplete(inviteCodeDraft) ? (
               <SansText variant="meta" style={styles.codePreview}>
                 {normalizeJoinCodeInput(inviteCodeDraft) ?? ''}
               </SansText>
             ) : null}
-            <SettingsField
-              label="昵称"
-              hint="书院里怎么称呼你，加入后可被书友看到。"
-              value={nameDraft}
-              onChangeText={setNameDraft}
-              placeholder="书友怎么称呼"
-              accessibilityLabel="加入书院昵称"
-              editable={!clubInputsDisabled}
-            />
+            <View>
+              <SettingsField
+                label="昵称"
+                hint={`书院里怎么称呼你，最多 ${JOIN_NAME_MAX_CODE_POINTS} 个字。`}
+                value={nameDraft}
+                onChangeText={(text) => {
+                  // maxLength 按 UTF-16 截断可能切出半个 emoji：放宽到 40 再按码点钳制到 20。
+                  setNameDraft(clampNameToCodePointLimit(text, JOIN_NAME_MAX_CODE_POINTS));
+                  clearJoinFieldError('name');
+                }}
+                onFocus={scrollFieldIntoView}
+                placeholder="书友怎么称呼"
+                accessibilityLabel="加入书院昵称"
+                editable={!clubInputsDisabled}
+                maxLength={JOIN_NAME_MAX_CODE_POINTS * 2}
+                error={joinFormErrors.name ?? null}
+              />
+              {nameDraft.length > 0 ? (
+                <SansText variant="meta" style={styles.nameCounter}>
+                  {`${countNameCodePoints(nameDraft)}/${JOIN_NAME_MAX_CODE_POINTS}`}
+                </SansText>
+              ) : null}
+            </View>
             <SansText variant="meta" style={styles.fieldLabel}>
               头像颜色
             </SansText>
@@ -1079,12 +1199,27 @@ export function SettingsOverlay({
                 />
               ))}
             </View>
+            {joinGeneralError !== null ? (
+              <SansText
+                variant="meta"
+                accessibilityLiveRegion="polite"
+                style={styles.joinGeneralError}
+              >
+                {joinGeneralError}
+              </SansText>
+            ) : null}
             <KeyCapsule
-              label={clubBusyKind === 'join' ? '正在加入…' : '加入书院并同步'}
+              label={
+                driver === null
+                  ? '正在准备…'
+                  : clubBusyKind === 'join'
+                    ? '正在加入…'
+                    : '加入书院并同步'
+              }
               onPress={() => {
                 void handleJoinClub();
               }}
-              disabled={clubBusy}
+              disabled={clubBusy || driver === null}
             />
           </>
         ) : null}
@@ -1226,7 +1361,6 @@ export function SettingsOverlay({
     }
     const roleLabel = describeClubRoleLabel(member.role);
     const hue = degreesToPosterHue(normalizeAvatarHueDegrees(member.avatarHue));
-    const deviceShortCode = formatDeviceShortCode(clubStatus?.clientInstallId ?? '');
     return (
       <>
         <View style={styles.memberHead}>
@@ -1239,8 +1373,6 @@ export function SettingsOverlay({
           </View>
           <Chip label={roleLabel} selected={member.role === 'admin'} onPress={() => {}} />
         </View>
-        <StateRow title="待同步队列" meta={syncSummary.queueLabel} />
-        <StateRow title="本机设备" meta={deviceShortCode} showDivider={false} />
         {member.role === 'admin' && onOpenClubAdmin !== undefined ? (
           <StateRow
             title="书院管理"
@@ -1332,10 +1464,11 @@ export function SettingsOverlay({
       }
     >
       <ScrollView
+        ref={scrollRef}
         style={styles.scroll}
         contentContainerStyle={[
           styles.scrollContent,
-          { paddingBottom: keyboardHeight > 0 ? keyboardHeight + 24 : insets.bottom + 24 },
+          { paddingBottom: resolveFormBottomPadding(keyboardHeight, insets.bottom) },
         ]}
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
@@ -1517,13 +1650,18 @@ export function SettingsOverlay({
                   : { role: clubStatus.member.role },
             })}
           </SansText>
-          <StateRow title="同步模式" meta={syncSummary.modeLabel} />
-          <StateRow title="待同步队列" meta={syncSummary.queueLabel} />
-          <StateRow
-            title="本机设备"
-            meta={syncSummary.deviceShortId}
-            showDivider={false}
-          />
+          {buildSettingsSyncRows({
+            modeLabel: syncSummary.modeLabel,
+            queueLabel: syncSummary.queueLabel,
+            deviceShortId: syncSummary.deviceShortId,
+          }).map((row) => (
+            <StateRow
+              key={row.key}
+              title={row.title}
+              meta={row.meta}
+              showDivider={row.key !== 'device'}
+            />
+          ))}
           {clubReady ? (
             clubBound ? (
               renderBoundClub()
@@ -1590,6 +1728,19 @@ const styles = StyleSheet.create({
   },
   fieldHint: {
     marginTop: 6,
+    color: colors.ink3,
+  },
+  fieldError: {
+    marginTop: 6,
+    color: colors.warning,
+  },
+  joinGeneralError: {
+    marginTop: 10,
+    color: colors.warning,
+  },
+  nameCounter: {
+    marginTop: 4,
+    alignSelf: 'flex-end',
     color: colors.ink3,
   },
   inputShell: {

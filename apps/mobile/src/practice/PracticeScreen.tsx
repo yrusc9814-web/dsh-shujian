@@ -50,6 +50,7 @@ import type {
   PracticeCardItem,
   PracticeMode,
   PracticeQuestionItem,
+  PracticeQuestionKey,
   PracticeReviewQueueItem,
   PracticeSessionAnswer,
   PracticeSessionSnapshot,
@@ -59,8 +60,10 @@ import type {
   RoleplaySummaryItem,
 } from './types';
 import { summarizePracticeSession } from '../db/practice-store';
+import { localDateOf } from '../db/checkin-store';
 import { practiceAnswerKey } from './types';
 import {
+  DRILL_MODE_BANNER,
   ROLEPLAY_DIALOGUE_TITLE,
   ROLEPLAY_HIGHLIGHT_LABEL,
   ROLEPLAY_HISTORY_EMPTY,
@@ -78,6 +81,7 @@ import {
   resolveQuizPrimaryAction,
   resolveRoleplayInputState,
   resolveSubjectiveVerdict,
+  reviewDrillActionLabel,
   reviewDueActionLabel,
   reviewQueueSummaryLabel,
   reviewScheduleLabel,
@@ -95,8 +99,11 @@ import {
   subjectiveAnswerHeadline,
   subjectiveScoreLabel,
   summaryDetail,
+  summaryDrillActionLabel,
   summaryHeadline,
+  summaryMistakeLine,
   toKnowledgeDeckCard,
+  wrongQuestionKeys,
 } from './view-model';
 
 /** 「查看原书依据」落点（与只读查阅层的入参字段完全一致）。 */
@@ -204,6 +211,8 @@ export function PracticeScreen({
     refreshReviewQueue,
     setReviewControl,
     startDueReviewSession,
+    startDrillSession,
+    isDrill,
     roleplayScenarios,
     roleplaySummaries,
     roleplaySession,
@@ -563,6 +572,36 @@ export function PracticeScreen({
   const summary: PracticeSessionSummary | null =
     session === null ? null : summarizePracticeSession(session);
 
+  /**
+   * 小结页的错题文案与「现在练一遍」入口（纯函数给出，UI 只负责渲染）。
+   *
+   * 日期优先用刷新后的复习队列里对应题目的 `nextReviewDate`；取最早的一个
+   * （用户只需要知道「最早哪天会被提醒」），拿不到时由纯函数按新错题第 1 阶
+   * 间隔从今天推算。
+   */
+  const summaryMistakeText = useMemo(() => {
+    if (summary === null) {
+      return '';
+    }
+    const wrongKeys = session === null ? [] : wrongQuestionKeys(session.snapshot);
+    let earliest: string | null = null;
+    for (const key of wrongKeys) {
+      const item = reviewQueue?.items.find(
+        (entry) => entry.bookId === key.bookId && entry.questionId === key.questionId,
+      );
+      const date = item?.nextReviewDate ?? null;
+      if (date !== null && (earliest === null || date < earliest)) {
+        earliest = date;
+      }
+    }
+    return summaryMistakeLine({
+      wrongCount: summary.wrongCount,
+      nextReviewDate: earliest,
+      todayLocalDate: localDateOf(),
+    });
+  }, [reviewQueue, session, summary]);
+  const summaryDrillLabel = summary === null ? '' : summaryDrillActionLabel(summary.wrongCount);
+
   const isDeck = mode === 'deck';
   const isQuiz = mode === 'quiz';
   const isReview = mode === 'review';
@@ -658,6 +697,39 @@ export function PracticeScreen({
       }
     })();
   }, [startDueReviewSession]);
+
+  /**
+   * 「现在练一遍」：用点名的这几道题开一轮**练习**会话并切到问答模式。
+   *
+   * 练习模式无副作用：不改复习日期 / 阶段、不写复习排期、不加积分、
+   * 不产生云端 `quiz_attempt` 同步事件（见 `practice-store` 的 drill 分支）。
+   */
+  const handleStartDrill = useCallback(
+    (questions: readonly PracticeQuestionKey[]) => {
+      Keyboard.dismiss();
+      if (questions.length === 0) {
+        return;
+      }
+      // 从对练切走：立即放弃当前局（零落库）。
+      if (roleplaySession !== null) {
+        cancelRoleplay();
+      }
+      clearGradeFailure();
+      setQuizPending(true);
+      void (async () => {
+        try {
+          const next = await startDrillSession(questions);
+          if (next !== null) {
+            setMode('quiz');
+            setSummaryVisible(false);
+          }
+        } finally {
+          setQuizPending(false);
+        }
+      })();
+    },
+    [cancelRoleplay, clearGradeFailure, roleplaySession, startDrillSession],
+  );
 
   /** 暂停 / 恢复某行复习：立即落库并给胶囊回执（区分失败与幂等命中）。 */
   const handleToggleReviewControl = useCallback(
@@ -867,6 +939,15 @@ export function PracticeScreen({
       </ScrollView>
       {scopeChips}
 
+      {/* 练习模式的一行说明：让用户清楚这一轮不计分、也不动复习计划。 */}
+      {isDrill && !isDeck && !isReview && !isRoleplay ? (
+        <View style={styles.drillBannerWrap}>
+          <SansText variant="meta" style={styles.drillBanner}>
+            {DRILL_MODE_BANNER}
+          </SansText>
+        </View>
+      ) : null}
+
       {status === 'loading' ? (
         <View style={styles.noticeBlock}>
           <SansText variant="meta" style={styles.noticeText}>
@@ -883,6 +964,7 @@ export function PracticeScreen({
         <ReviewPanel
           reviewQueue={reviewQueue}
           onStartDueReview={handleStartDueReview}
+          onStartDrill={handleStartDrill}
           onToggleControl={handleToggleReviewControl}
           onSelectQuiz={handleSelectQuiz}
           onSelectDeck={handleSelectDeck}
@@ -985,6 +1067,12 @@ export function PracticeScreen({
             <SansText variant="body" style={styles.summaryDetail}>
               {summaryDetail(summary)}
             </SansText>
+            {/* 练习模式不写错题本：这一行只属于真实练习。 */}
+            {!isDrill && summaryMistakeText.length > 0 ? (
+              <SansText variant="body" style={styles.summaryMistake}>
+                {summaryMistakeText}
+              </SansText>
+            ) : null}
             <View style={styles.summaryPrimary}>
               <KeyCapsule
                 label={quizPrimaryLabel('summary')}
@@ -993,6 +1081,16 @@ export function PracticeScreen({
               />
             </View>
             <View style={styles.summarySecondary}>
+              {summaryDrillLabel.length > 0 && !isDrill && session !== null ? (
+                <QuietCapsule
+                  size="small"
+                  label={summaryDrillLabel}
+                  accessibilityLabel={`${summaryDrillLabel}：这一轮答错的题`}
+                  onPress={() => {
+                    handleStartDrill(wrongQuestionKeys(session.snapshot));
+                  }}
+                />
+              ) : null}
               <QuietCapsule
                 size="small"
                 label="回到知识卡组"
@@ -1555,6 +1653,8 @@ function SubjectiveQuizCard({
           isCorrect: answer.isCorrect,
         });
   const tone = verdict === 'passed' ? 'passed' : 'needs_work';
+  // 练习模式（drill）绝不进错题本：这一行提示只属于真实练习。
+  const drill = question.source === 'drill';
 
   if (answer !== undefined) {
     const aiFeedback = answer.aiFeedback;
@@ -1589,12 +1689,12 @@ function SubjectiveQuizCard({
         {aiFeedback !== null && aiFeedback.trim().length > 0 ? (
           <AiFeedbackLines feedback={aiFeedback} />
         ) : null}
-        {answer.aiScore !== null && !answer.isCorrect ? (
+        {answer.aiScore !== null && !answer.isCorrect && !drill ? (
           <SansText variant="meta" style={styles.subjectiveMistakeNote}>
             这道题已放进错题复习，2 天后见。
           </SansText>
         ) : null}
-        {selfNeedsReview ? (
+        {selfNeedsReview && !drill ? (
           <SansText variant="meta" style={styles.subjectiveMistakeNote}>
             已放进错题复习，2 天后见。
           </SansText>
@@ -1932,16 +2032,18 @@ function QuizCard({
   );
 }
 
-/** 错题复习面板：汇总卡 + 到期专练 + 每行暂停 / 恢复。 */
+/** 错题复习面板：汇总卡 + 到期专练 + 每行「现在练一遍」/ 暂停 / 恢复。 */
 function ReviewPanel({
   reviewQueue,
   onStartDueReview,
+  onStartDrill,
   onToggleControl,
   onSelectQuiz,
   onSelectDeck,
 }: {
   readonly reviewQueue: PracticeController['reviewQueue'];
   readonly onStartDueReview: () => void;
+  readonly onStartDrill: (questions: readonly PracticeQuestionKey[]) => void;
   readonly onToggleControl: (item: PracticeReviewQueueItem) => void;
   readonly onSelectQuiz: () => void;
   readonly onSelectDeck: () => void;
@@ -1978,6 +2080,16 @@ function ReviewPanel({
   const summary = reviewQueue.summary;
   const headline = reviewQueueSummaryLabel(summary);
   const dueActionLabel = reviewDueActionLabel(summary.dueCount);
+  const drillLabels = reviewDrillActionLabel({
+    itemCount: items.length,
+    dueCount: summary.dueCount,
+  });
+  // 批量入口只针对「当前全部可见错题」：状态为 mastered 的题不在可见列表里
+  // （`includeMastered` 缺省为 false），因此这里就是用户眼前这些卡片。
+  const allVisibleKeys: readonly PracticeQuestionKey[] = items.map((item) => ({
+    bookId: item.bookId,
+    questionId: item.questionId,
+  }));
   return (
     <View style={styles.reviewWrap}>
       <FreeCard>
@@ -1997,9 +2109,24 @@ function ReviewPanel({
           </View>
         ) : (
           <SansText variant="meta" style={styles.reviewIdleNote}>
-            今天没有到期的错题，按排期继续就好。
+            今天没有到期的错题，按排期继续就好。想练的话，下面每道题都能「现在练一遍」。
           </SansText>
         )}
+        {drillLabels.batch.length > 0 ? (
+          <View style={styles.reviewSecondary}>
+            <QuietCapsule
+              size="small"
+              label={drillLabels.batch}
+              accessibilityLabel={`${drillLabels.batch}：当前列表里的全部错题`}
+              onPress={() => {
+                onStartDrill(allVisibleKeys);
+              }}
+            />
+          </View>
+        ) : null}
+        <SansText variant="meta" style={styles.reviewDrillNote}>
+          {DRILL_MODE_BANNER}
+        </SansText>
       </FreeCard>
       {items.map((item) => (
         <FreeCard key={`${item.bookId}::${item.questionId}`} style={styles.reviewItemCard}>
@@ -2028,6 +2155,16 @@ function ReviewPanel({
             </View>
           ) : null}
           <View style={styles.reviewControlRow}>
+            {drillLabels.single.length > 0 ? (
+              <KeyCapsule
+                size="small"
+                label={drillLabels.single}
+                accessibilityLabel={`${drillLabels.single}：《${item.bookTitle}》${item.prompt}`}
+                onPress={() => {
+                  onStartDrill([{ bookId: item.bookId, questionId: item.questionId }]);
+                }}
+              />
+            ) : null}
             {item.status === 'paused' ? (
               <QuietCapsule
                 size="small"
@@ -2221,9 +2358,22 @@ const styles = StyleSheet.create({
     marginTop: 12,
     color: colors.ink2,
   },
+  summaryMistake: {
+    marginTop: 8,
+    color: colors.ink,
+  },
+  drillBannerWrap: {
+    paddingHorizontal: 20,
+    paddingBottom: 6,
+  },
+  drillBanner: {
+    color: colors.ink2,
+  },
   summarySecondary: {
     marginTop: 12,
     flexDirection: 'row',
+    alignItems: 'center',
+    columnGap: 10,
   },
   summaryPrimary: {
     marginTop: 16,
@@ -2386,6 +2536,14 @@ const styles = StyleSheet.create({
   reviewPrimary: {
     marginTop: 16,
   },
+  reviewSecondary: {
+    marginTop: 10,
+    flexDirection: 'row',
+  },
+  reviewDrillNote: {
+    marginTop: 10,
+    color: colors.ink3,
+  },
   reviewIdleNote: {
     marginTop: 10,
     color: colors.ink3,
@@ -2419,6 +2577,8 @@ const styles = StyleSheet.create({
   reviewControlRow: {
     marginTop: 10,
     flexDirection: 'row',
+    alignItems: 'center',
+    columnGap: 8,
   },
   // ---- 情境对练（VAN-246）----
   roleplayWrap: {

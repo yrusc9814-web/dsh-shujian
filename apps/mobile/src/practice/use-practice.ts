@@ -54,7 +54,7 @@ import {
   listRoleplayScenarios,
   listRoleplaySummaries,
 } from '../db/roleplay-store';
-import { practiceAnswerKey, roleplayAttemptKey, roleplayScenarioKey, ROLEPLAY_TOTAL_ROUNDS } from './types';
+import { practiceAnswerKey, isDrillSnapshot, roleplayAttemptKey, roleplayScenarioKey, ROLEPLAY_TOTAL_ROUNDS } from './types';
 import {
   resolvePracticeRevalidation,
   resolveRoleplayTurnEffect,
@@ -172,6 +172,18 @@ export interface PracticeController {
   }) => Promise<ReviewControlOutcome>;
   /** 一键开启「只练到期错题」会话；返回 null 表示今天没有到期错题。 */
   readonly startDueReviewSession: () => Promise<PracticeSession | null>;
+  /**
+   * 开启「现在练一遍」练习会话（无副作用）。
+   *
+   * 只练传入的这几道题（来源全为 `drill`）：作答只更新会话快照与本地判分，
+   * **不写 `quiz_attempts`、不入队 `quiz_attempt`、不改复习排期、不加积分**。
+   * 返回 null 表示点名的题都已不可练（已归档 / 题包失配）。
+   */
+  readonly startDrillSession: (
+    questions: readonly PracticeQuestionKey[],
+  ) => Promise<PracticeSession | null>;
+  /** 当前会话是否为「现在练一遍」练习模式（UI 据此显示练习模式说明）。 */
+  readonly isDrill: boolean;
   /** 当前作用域下的对练情境（内置剧本 + 知识卡兜底，VAN-246）。 */
   readonly roleplayScenarios: readonly RoleplayScenarioItem[];
   /** 本地已完成的终局复盘卡（按时间倒序，离线可读）。 */
@@ -783,6 +795,13 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
    * 已经失效的死题）；组卷失败则保持空会话，用户可手动再点「开始微练」。
    */
   const recoverFromStaleSession = useCallback(async (): Promise<void> => {
+    // 练习模式（drill）绝不能被「自动重抽」变成普通练习：那样作答就会写库、
+    // 改排期、加积分。练习会话失效时只清空并温和提示，由用户自己决定要不要再练。
+    if (isDrillSnapshot(sessionRef.current?.snapshot ?? null)) {
+      showPillToast({ message: '这道题刚刚更新了，这次练习先到这里。', kind: 'poke' });
+      applySession(null);
+      return;
+    }
     showPillToast({
       message: '题包刚刚更新，已为你刷新本组练习',
       kind: 'poke',
@@ -837,6 +856,7 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
       if (current === null || question === undefined) {
         return null;
       }
+      const drill = isDrillSnapshot(current.snapshot);
       const driver = await resolveDriver();
       if (driver === null) {
         showPillToast({ message: '本地书房还没有准备好，稍后再试一次。', kind: 'poke' });
@@ -859,7 +879,8 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
           // 迟到的旧会话快照绝不能被 `applySession` 强行盖回来。
           mergeSnapshot(result.snapshot);
         }
-        if (!result.alreadyAnswered) {
+        // 练习模式没有任何落库副作用：绝不通知宿主重算（积分 / 书架 / 今日页都不该动）。
+        if (!result.alreadyAnswered && !drill) {
           onAttemptSavedRef.current?.();
           // 客观题答错也会进错题复习：刷新队列让「错题复习」角标保持新鲜。
           void refreshReviewQueue();
@@ -1098,8 +1119,11 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
       if (mountedRef.current) {
         mergeSnapshot(result.snapshot);
       }
-      void refreshReviewQueue();
-      onAttemptSavedRef.current?.();
+      // 练习模式没有任何落库副作用：绝不通知宿主重算，也不刷新复习队列。
+      if (!isDrillSnapshot(current.snapshot)) {
+        void refreshReviewQueue();
+        onAttemptSavedRef.current?.();
+      }
       return outcome;
     } catch (error) {
       // AI 结果已拿到但落库失败：不写 gradeFailure（那代表 AI 失败），只温和提示。
@@ -1169,8 +1193,11 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
           mergeSnapshot(result.snapshot);
           setGradeFailure(null);
         }
-        void refreshReviewQueue();
-        onAttemptSavedRef.current?.();
+        // 练习模式没有任何落库副作用：绝不通知宿主重算，也不刷新复习队列。
+        if (!isDrillSnapshot(current.snapshot)) {
+          void refreshReviewQueue();
+          onAttemptSavedRef.current?.();
+        }
         return result;
       } catch (error) {
         if (mountedRef.current) {
@@ -1244,6 +1271,12 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
     if (shouldSkipSessionRevalidation(current) || current === null) {
       return;
     }
+    // 练习模式（drill）是只属于本轮的临时会话：目录刷新绝不校验、绝不重抽、绝不提示。
+    // （`restorePracticeSession` 按设计不恢复练习会话，这里必须提前短路，
+    //   否则一次书库刷新就会把用户正在练的题判成「失效」并清空。）
+    if (isDrillSnapshot(current.snapshot)) {
+      return;
+    }
     const driver = await resolveDriver();
     if (!mountedRef.current || driver === null) {
       return;
@@ -1314,6 +1347,61 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
       releaseBusy(gen);
     }
   }, [acquireBusy, applySession, releaseBusy, releaseStaleBusy, resolveDriver]);
+
+  /**
+   * 开启「现在练一遍」练习会话（无副作用）。
+   *
+   * 只练点名的这几道题（来源全为 `drill`）：作答只更新会话快照与本地判分，
+   * **不写 `quiz_attempts`、不入队 `quiz_attempt`、不改复习排期、不加积分**。
+   * 作用域固定传 `null`：练习只认点名的那几道题，绝不因为当前书目 Chip
+   * 恰好不包含某道题就把它悄悄丢掉。
+   */
+  const startDrillSession = useCallback(
+    async (questions: readonly PracticeQuestionKey[]): Promise<PracticeSession | null> => {
+      if (questions.length === 0) {
+        showPillToast({ message: '这里没有可以练的题。', kind: 'poke' });
+        return null;
+      }
+      const gen = ++sessionGenerationRef.current;
+      releaseStaleBusy(gen);
+      const driver = await resolveDriver();
+      if (!mountedRef.current || gen !== sessionGenerationRef.current) {
+        return null;
+      }
+      if (driver === null) {
+        showPillToast({ message: '本地书房还没有准备好，稍后再试一次。', kind: 'poke' });
+        return null;
+      }
+      try {
+        acquireBusy(gen);
+        const next = await loadOrStartPracticeSession(driver, {
+          scopeBookId: null,
+          localDate: localDateOf(),
+          forceNew: true,
+          drill: true,
+          seedQuestions: questions,
+          shouldCommit: () => mountedRef.current && gen === sessionGenerationRef.current,
+        });
+        if (!mountedRef.current || gen !== sessionGenerationRef.current) {
+          return null;
+        }
+        if (next === null) {
+          showPillToast({ message: '这道题已经不能练了，稍后再试一次。', kind: 'poke' });
+          return null;
+        }
+        applySession(next);
+        return next;
+      } catch {
+        if (mountedRef.current && gen === sessionGenerationRef.current) {
+          showPillToast({ message: '组卷失败，稍后再试一次。', kind: 'poke' });
+        }
+        return null;
+      } finally {
+        releaseBusy(gen);
+      }
+    },
+    [acquireBusy, applySession, releaseBusy, releaseStaleBusy, resolveDriver],
+  );
 
   /**
    * 选中一个情境开新局（VAN-246）。
@@ -1696,6 +1784,8 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
     revalidateActiveSession,
     setReviewControl,
     startDueReviewSession,
+    startDrillSession,
+    isDrill: isDrillSnapshot(session?.snapshot ?? null),
     roleplayScenarios,
     roleplaySummaries,
     roleplaySession,

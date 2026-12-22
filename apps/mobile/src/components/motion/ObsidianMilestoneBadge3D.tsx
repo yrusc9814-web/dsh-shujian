@@ -66,6 +66,10 @@ export interface ObsidianMilestoneBadge3DProps {
   readonly subtitle?: string;
   /** 宿主底面：纸面用 paper（默认），台呢用 felt。 */
   readonly surface?: 'paper' | 'felt';
+  /** 标题颜色覆盖（默认按 surface：paper→ink / felt→onBaize）；深底宿主传浅色。 */
+  readonly titleColor?: string;
+  /** 副标题颜色覆盖（默认按 surface：paper→ink2 / felt→onBaize2）。 */
+  readonly subtitleColor?: string;
   /**
    * 页签可见性门控，默认 true。隐藏时卸下手势与 Canvas，
    * 只渲染 size×size 轻量占位，隐藏页签持有 0 个 Skia surface。
@@ -257,6 +261,39 @@ function buildBadgeGeometry(size: number) {
   };
 }
 
+/** 徽章标题 / 副标题颜色决策输入。 */
+export interface MilestoneTextColorsInput {
+  /** 宿主底面：paper（默认）或 felt。 */
+  readonly surface?: 'paper' | 'felt';
+  /** 显式标题色覆盖；提供时优先于 surface 默认值。 */
+  readonly titleColor?: string;
+  /** 显式副标题色覆盖；提供时优先于 surface 默认值。 */
+  readonly subtitleColor?: string;
+}
+
+/** 徽章标题 / 副标题颜色决策结果。 */
+export interface MilestoneTextColors {
+  readonly titleColor: string;
+  readonly subtitleColor: string;
+}
+
+/**
+ * 徽章文字颜色决策纯函数（小问题 可读性修复）。
+ *
+ * 默认沿用既有口径：paper 用墨色（ink / ink2），felt 用台呢反白
+ * （onBaize / onBaize2）；显式传入 `titleColor` / `subtitleColor` 时优先，
+ * 供深色徽章底上的宿主（如冲榜赛成绩页的台呢地面）传浅色。
+ */
+export function resolveMilestoneTextColors(
+  input: MilestoneTextColorsInput,
+): MilestoneTextColors {
+  const felt = input.surface === 'felt';
+  return {
+    titleColor: input.titleColor ?? (felt ? colors.onBaize : colors.ink),
+    subtitleColor: input.subtitleColor ?? (felt ? colors.onBaize2 : colors.ink2),
+  };
+}
+
 /**
  * 深森绿烫金 3D 里程碑结算徽章：八边形宝石折面 + 烫金纹章 + 高光扫掠与轻视差。
  */
@@ -265,6 +302,8 @@ export function ObsidianMilestoneBadge3D({
   title = '白泽共读 · 十二日连读',
   subtitle = '十二月一日至十二月十二日 · 每日共读',
   surface = 'paper',
+  titleColor,
+  subtitleColor,
   active = true,
   style,
 }: ObsidianMilestoneBadge3DProps): ReactElement {
@@ -389,8 +428,7 @@ export function ObsidianMilestoneBadge3D({
     [panGesture, tapGesture],
   );
 
-  const titleColor = surface === 'felt' ? colors.onBaize : colors.ink;
-  const subtitleColor = surface === 'felt' ? colors.onBaize2 : colors.ink2;
+  const textColors = resolveMilestoneTextColors({ surface, titleColor, subtitleColor });
 
   return (
     <View
@@ -571,13 +609,13 @@ export function ObsidianMilestoneBadge3D({
       )}
 
       {/* 全部中文由外部 RN 文字渲染，Canvas 内零字形 */}
-      <SerifText numberOfLines={2} style={[styles.title, { color: titleColor }]}>
+      <SerifText numberOfLines={2} style={[styles.title, { color: textColors.titleColor }]}>
         {title}
       </SerifText>
       <SansText
         variant="caption"
         numberOfLines={2}
-        style={[styles.subtitle, { color: subtitleColor }]}
+        style={[styles.subtitle, { color: textColors.subtitleColor }]}
       >
         {subtitle}
       </SansText>

@@ -23,7 +23,7 @@ import {
 
 import type { SecretKeyValueStore } from '../ai/ai-config-store';
 import { ensureClientInstallId, readSyncCursor } from '../db/app-meta';
-import type { SqliteDriver } from '../db/driver';
+import type { SqliteDriver, SqliteTransactionExecutor } from '../db/driver';
 import {
   ackSyncOutboxEvents,
   listPendingSyncOutbox,
@@ -79,6 +79,44 @@ interface SyncOutcome {
 const DEFAULT_BATCH_SIZE = 100;
 const DEFAULT_PULL_LIMIT = 200;
 
+/**
+ * 把一条本地书划线的 `shared_to_club` 归零（已是 0 时零写入）。
+ *
+ * 只翻共享位这一列：不改 `updated_at_ms`（避免把「同步兜底」伪装成用户编辑），
+ * 不发任何事件，不触碰 `sync_outbox` / `sync_acked_events`。
+ */
+async function clearLocalBookHighlightShare(
+  tx: SqliteTransactionExecutor,
+  highlightId: unknown,
+): Promise<void> {
+  if (typeof highlightId !== 'string' || highlightId.trim().length === 0) {
+    return;
+  }
+  await tx.run(
+    'UPDATE highlights SET shared_to_club = 0 WHERE id = ? AND shared_to_club = 1',
+    [highlightId],
+  );
+}
+
+/**
+ * 兜底归一：本地书（`books.pack_id IS NULL`）上残留的 `shared_to_club = 1` 一律归零。
+ *
+ * 覆盖「事件早已被确认、outbox 里不再有待推行」的历史脏数据——这类行不会再经过
+ * `normalizePendingPayloads`，只能靠这条定向 UPDATE 修正。仍受 `member_id IS NULL`
+ * 约束，绝不动书友的划线。
+ */
+async function normalizeLocalBookHighlightShares(driver: SqliteDriver): Promise<void> {
+  await driver.withTransaction(async (tx) => {
+    await tx.run(
+      `UPDATE highlights
+          SET shared_to_club = 0
+        WHERE shared_to_club = 1
+          AND member_id IS NULL
+          AND book_id IN (SELECT id FROM books WHERE pack_id IS NULL)`,
+    );
+  });
+}
+
 function positiveInt(value: number | undefined, fallback: number): number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : fallback;
 }
@@ -89,6 +127,11 @@ function positiveInt(value: number | undefined, fallback: number): number {
  *   归一为 `pack_id`（`highlight_upsert` 同步补齐 `packId`）；
  * - 本地书 `pack_id IS NULL`（纯本地导入）时，`highlight_upsert` 与
  *   `action_checkin` 强制 `sharedToClub = false`。
+ *
+ * 一致性红线（T-M5-UX1 / 高频-1）：payload 被强制改成 `sharedToClub = false` 时，
+ * 必须在同一笔事务里把对应 `highlights.shared_to_club` 也归零。否则本地行停在 1、
+ * 面板读本地行显示「已共享」，而云端收到的永远是 false——本地库 / 界面 / 实际同步值
+ * 三者分叉。只改共享位，绝不动 `sync_outbox` / `sync_acked_events` 的行本身。
  */
 async function normalizePendingPayloads(
   driver: SqliteDriver,
@@ -127,6 +170,9 @@ async function normalizePendingPayloads(
               record.sharedToClub = false;
               changed = true;
             }
+          }
+          if (item.eventType === 'highlight_upsert') {
+            await clearLocalBookHighlightShare(tx, record.highlightId);
           }
         } else if (resolvedPackId !== null && rawBookId !== resolvedPackId) {
           record.bookId = resolvedPackId;
@@ -540,6 +586,8 @@ export class SyncEngine {
   > {
     const deviceId = await ensureClientInstallId(this.driver);
     let pushedEvents = 0;
+    // 归一化前先清掉本地书残留的共享位：保证「本地库 = 即将上行 / 已上行的值」。
+    await normalizeLocalBookHighlightShares(this.driver);
     for (;;) {
       const pending = await listPendingSyncOutbox(this.driver, 1000);
       const live = pending.filter((item) => !item.historical).slice(0, this.batchSize);

@@ -7,6 +7,7 @@
 import { degreesToPosterHue } from './avatar-hue';
 import type { PosterHue } from '@glint/core';
 
+
 // ---------------------------------------------------------------------------
 // 兑换限流锁
 // ---------------------------------------------------------------------------
@@ -79,6 +80,7 @@ export interface ClubErrorLike {
   readonly errorCode: string | null;
   readonly message: string;
   readonly lockedUntilMs?: number | null;
+  readonly status?: number | null;
 }
 
 /** 错误码 → 温和文案的兜底。 */
@@ -139,7 +141,70 @@ export function describeClubApiError(error: ClubErrorLike, nowMs: number): strin
   if (code === 'import.corrupted_file') {
     return '书架文件不完整，请重新获取';
   }
+  // 结构化错误码都不认识时，再按 HTTP 状态兜底（404/405 多为地址打不开）。
+  if (error.kind === 'http' && typeof error.status === 'number' && Number.isFinite(error.status)) {
+    if (error.status === 404 || error.status === 405) {
+      return '书院地址打不开，请核对亲友发来的地址';
+    }
+    if (error.status >= 500 && error.status <= 599) {
+      return '书院服务暂时不可用，请稍后再试';
+    }
+    return '请求没有成功，请稍后再试';
+  }
+  if (error.kind === 'invalid_response') {
+    return '书院地址打不开，请核对亲友发来的地址';
+  }
   return error.message.trim() || FALLBACK_ERROR_MESSAGE;
+}
+
+/** 加入书院错误的归属字段。 */
+export type JoinErrorField = 'serverUrl' | 'inviteCode' | 'nickname' | 'general';
+
+/** `describeJoinError` 的返回：错误落在哪个框 + 人话文案。 */
+export interface JoinErrorView {
+  readonly field: JoinErrorField;
+  readonly message: string;
+}
+
+/** HTTP 状态 → 加入表单字段的归属判定（404/405 视为地址打不开）。 */
+function joinFieldForHttpError(error: ClubErrorLike): JoinErrorView {
+  const status = typeof error.status === 'number' && Number.isFinite(error.status) ? error.status : null;
+  if (status === 404 || status === 405 || error.kind === 'invalid_response') {
+    return { field: 'serverUrl', message: '书院地址打不开，请核对亲友发来的地址' };
+  }
+  if (status !== null && status >= 500 && status <= 599) {
+    return { field: 'general', message: '书院服务暂时不可用，请稍后再试' };
+  }
+  return { field: 'general', message: '请求没有成功，请稍后再试' };
+}
+
+/**
+ * 加入书院失败 → 归属字段 + 人话文案。
+ *
+ * 结构化错误码优先；网络 / 超时归为 general；HTTP 404/405、invalid_response
+ * 归为 serverUrl；5xx 归为 general；`auth.member_mismatch` 保留二次确认文案；
+ * 其余回落 `describeClubApiError`（general）。
+ */
+export function describeJoinError(error: ClubErrorLike, nowMs: number): JoinErrorView {
+  if (error.errorCode === 'auth.invite_invalid') {
+    return { field: 'inviteCode', message: '邀请码不对或已过期，请找院长要一个新的' };
+  }
+  if (error.errorCode === 'auth.member_mismatch') {
+    return {
+      field: 'general',
+      message: describeClubApiError(error, nowMs),
+    };
+  }
+  if (error.kind === 'network') {
+    return { field: 'general', message: '连不上网络，请检查网络后再试' };
+  }
+  if (error.kind === 'timeout') {
+    return { field: 'general', message: '网络有点慢，请稍后再试' };
+  }
+  if (error.kind === 'http' || error.kind === 'invalid_response') {
+    return joinFieldForHttpError(error);
+  }
+  return { field: 'general', message: describeClubApiError(error, nowMs) };
 }
 
 // ---------------------------------------------------------------------------
@@ -332,5 +397,49 @@ export function describeLogoutAllLabel(confirming: boolean): string {
 export function formatDeviceShortCode(clientInstallId: string): string {
   const trimmed = typeof clientInstallId === 'string' ? clientInstallId.trim() : '';
   return trimmed.length > 0 ? trimmed.slice(0, 8) : '本机设备';
+}
+
+// ---------------------------------------------------------------------------
+// 展台调试与探针门禁（可用性修复 阻断-3）
+// ---------------------------------------------------------------------------
+
+/**
+ * 展台调试与探针只在开发构建渲染：正式包整块不出现。
+ *
+ * `dev` 传 `__DEV__`；false（release）时欢迎态与绑定态都渲染 null。
+ */
+export function shouldRenderDevProbe(dev: boolean): boolean {
+  return dev === true;
+}
+
+// ---------------------------------------------------------------------------
+// 冲榜赛进行中卡片文案（可用性修复 阻断-1 文案部分）
+// ---------------------------------------------------------------------------
+
+/** 冲榜赛进行中卡片文案：明确倒计时不会暂停，引导回去接着答。 */
+export interface SprintInProgressCopy {
+  readonly statusLine: string;
+  readonly buttonLabel: string;
+}
+
+/**
+ * 进行中冲榜赛卡片文案：`remainingSeconds` 传**已经扣除宽限期的展示秒数**
+ * （`use-club-tab` 用 `computeSprintDisplayRemainingSeconds` 统一口径）。
+ * 宽限期只用于判定、不展示；这里再钳制到 0..300，避免任何调用方误传总剩余
+ * 时把 05:30 / 05:15 露给用户。非法值一律显示 00:00。
+ */
+export function buildSprintInProgressCopy(remainingSeconds: number): SprintInProgressCopy {
+  const total =
+    typeof remainingSeconds === 'number' && Number.isFinite(remainingSeconds)
+      ? Math.max(0, Math.floor(remainingSeconds))
+      : 0;
+  const safe = Math.min(300, total);
+  const minutes = Math.floor(safe / 60);
+  const seconds = safe % 60;
+  const countdown = `${`${minutes}`.padStart(2, '0')}:${`${seconds}`.padStart(2, '0')}`;
+  return {
+    statusLine: `倒计时进行中 · 剩余 ${countdown} · 回去接着答`,
+    buttonLabel: '回去接着答',
+  };
 }
 

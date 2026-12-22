@@ -2,7 +2,8 @@
  * 阅读器内两张批注面板（VAN-242）。
  *
  * - `ParagraphActionsPanel`：段落操作与想法面板（收藏 / 共享 / 写想法 / 删除 / AI 预留位），
- *   完整监听软键盘高度，把「保存想法」永远垫在输入法上方；
+ *   完整监听软键盘高度，把「保存想法」永远垫在输入法上方；共享开关放在保存动作之后的独立一行，
+ *   键盘弹起时整块收起，不可共享时置灰并写明原因；
  * - `ChapterNotesPanel`：本章批注汇总 / 本章全部批注，逐条列出原引文、想法与删除入口。
  *
  * 工艺红线：
@@ -19,6 +20,8 @@ import { Sparkles } from 'lucide-react-native';
 import { colors, radii, SansText, SerifText } from '../theme';
 import type { ReaderPaperTheme } from '../theme';
 import type { ChapterHighlightRecord, HighlightNoteRecord } from '../db/highlight-store';
+import { SHARE_COPY, shareDisabledHint } from './share-state';
+import type { ShareAvailability } from './share-state';
 import {
   READER_PANEL_MIN_TOUCH,
   resolveInputHeight,
@@ -111,6 +114,13 @@ export interface ParagraphActionsPanelProps {
   readonly insetsBottom: number;
   readonly target: ReaderParagraphTarget;
   readonly busy: boolean;
+  /**
+   * 这本书现在能不能共享给书友（T-M5-UX1 / 高频-1）。
+   *
+   * 由宿主按「是否加入书院 + 是否云书包」算好传入；不可用时开关置灰不可点，
+   * 并在旁边写明原因。缺省按最保守的「不能共享」处理。
+   */
+  readonly shareAvailability?: ShareAvailability;
   readonly onToggleFavorite: () => void;
   readonly onToggleShared: () => void;
   readonly onSaveNote: (note: string) => void;
@@ -119,12 +129,28 @@ export interface ParagraphActionsPanelProps {
   readonly onAskAiCompanion?: () => void;
 }
 
+/** 缺省的共享可用性：未传入时按最保守处理（不能共享、不解释原因以外的细节）。 */
+const SHARE_UNAVAILABLE: ShareAvailability = { canShare: false, reason: 'no_club' };
+
+/**
+ * 共享开关能否响应点击：可用性允许、当前没有在途写入，且键盘已收起。
+ * 已共享但当前不可用时保持置灰，文案仍是「已共享给书友」——界面状态不与本地库分叉。
+ */
+function canPressShare(
+  availability: ShareAvailability,
+  busy: boolean,
+  keyboardOpen: boolean,
+): boolean {
+  return availability.canShare && !busy && !keyboardOpen;
+}
+
 /** 段落操作与想法面板。 */
 export function ParagraphActionsPanel({
   theme,
   insetsBottom,
   target,
   busy,
+  shareAvailability = SHARE_UNAVAILABLE,
   onToggleFavorite,
   onToggleShared,
   onSaveNote,
@@ -149,6 +175,9 @@ export function ParagraphActionsPanel({
   const note = draft.note;
   const favorite = highlight?.isFavorite ?? false;
   const shared = highlight?.sharedToClub ?? false;
+  const keyboardOpen = keyboardHeight > 0;
+  const sharePressable = canPressShare(shareAvailability, busy, keyboardOpen);
+  const shareHint = shareDisabledHint(shareAvailability.reason);
   const wellBackground =
     theme.key === 'night' ? 'rgba(234,228,215,0.08)' : colors.wash;
 
@@ -227,33 +256,6 @@ export function ParagraphActionsPanel({
                 }}
               >
                 {favorite ? '已收藏' : '收藏金句'}
-              </SansText>
-            </Pressable>
-            <Pressable
-              onPress={onToggleShared}
-              disabled={busy}
-              accessibilityRole="switch"
-              accessibilityLabel="共享到书院亲友圈"
-              accessibilityState={{ checked: shared, disabled: busy }}
-              style={({ pressed }) => [
-                styles.quickKey,
-                {
-                  borderColor: shared ? theme.ink : theme.hairline,
-                  backgroundColor: shared ? theme.hairline : 'transparent',
-                },
-                busy ? styles.disabled : null,
-                pressed ? styles.pressed : null,
-              ]}
-            >
-              <SansText
-                style={{
-                  fontSize: 13,
-                  lineHeight: 18,
-                  fontWeight: '600',
-                  color: shared ? theme.ink : theme.ink2,
-                }}
-              >
-                {shared ? '已共享到亲友圈' : '共享到亲友圈'}
               </SansText>
             </Pressable>
             {onAskAiCompanion === undefined ? null : (
@@ -346,6 +348,49 @@ export function ParagraphActionsPanel({
             </Pressable>
           )}
         </View>
+
+        {/*
+         * 共享开关（T-M5-UX1 / 高频-1 防误触）：
+         * - 放在「保存想法 / 删除划线」这一行**之后**的独立一行，不再和保存按钮同处一排；
+         * - 键盘弹起时整块收起，而且收起后不会在保存按钮原来的位置恢复；
+         * - 与上方动作行留出明显间距，切换共享必须是一次单独的、明确的点击；
+         * - 不可共享（未加入书院 / 纯本地书 / 正在写入）时置灰不可点，并写明原因。
+         */}
+        {keyboardOpen ? null : (
+          <View style={styles.shareRow}>
+            <Pressable
+              onPress={onToggleShared}
+              disabled={!sharePressable}
+              accessibilityRole="switch"
+              accessibilityLabel={SHARE_COPY.toggleOff}
+              accessibilityState={{ checked: shared, disabled: !sharePressable }}
+              style={({ pressed }) => [
+                styles.shareKey,
+                {
+                  borderColor: shared ? theme.ink : theme.hairline,
+                  backgroundColor: shared ? theme.hairline : 'transparent',
+                },
+                sharePressable ? null : styles.shareKeyDisabled,
+                pressed ? styles.pressed : null,
+              ]}
+            >
+              <SansText
+                style={{
+                  fontSize: 13,
+                  lineHeight: 18,
+                  fontWeight: '600',
+                  color: shared ? theme.ink : theme.ink2,
+                }}
+              >
+                {shared ? SHARE_COPY.toggleOn : SHARE_COPY.toggleOff}
+              </SansText>
+            </Pressable>
+            {/* 说明文字：不可用时写原因；可用且已共享时提示可再次点击收回。 */}
+            <SansText style={[styles.shareHint, { color: theme.ink2 }]}>
+              {shareHint ?? (shared ? '再点一次就收回，只有自己可见' : '想法和划线会发给书友')}
+            </SansText>
+          </View>
+        )}
       </ScrollView>
     </ReaderSheet>
   );
@@ -434,7 +479,7 @@ export function ChapterNotesPanel({
                 <View style={styles.noteFoot}>
                   <SansText style={[styles.eyebrow, { color: theme.ink2 }]}>
                     {record.isFavorite ? '已收藏' : '未收藏'}
-                    {record.sharedToClub ? ' · 已共享到亲友圈' : ''}
+                    {record.sharedToClub ? ` · ${SHARE_COPY.tagOn}` : ''}
                   </SansText>
                   {readOnly ? null : (
                     <Pressable
@@ -573,6 +618,34 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     columnGap: 12,
     marginTop: 14,
+  },
+  /** 共享开关独立成行：与上方保存 / 删除动作行拉开距离，避免连点误触。 */
+  shareRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    columnGap: 10,
+    rowGap: 4,
+    // 与保存按钮之间留一整段留白：连点「保存想法」时手指落点不会滑到这里。
+    marginTop: 26,
+    marginBottom: 6,
+  },
+  shareKey: {
+    minHeight: TOUCH,
+    flexDirection: 'row',
+    alignItems: 'center',
+    columnGap: 6,
+    paddingHorizontal: 14,
+    borderRadius: radii.full,
+    borderWidth: 1,
+  },
+  shareKeyDisabled: {
+    opacity: 0.45,
+  },
+  shareHint: {
+    flexShrink: 1,
+    fontSize: 12,
+    lineHeight: 17,
   },
   primaryKey: {
     minHeight: TOUCH,

@@ -54,7 +54,10 @@ export interface UpsertParagraphHighlightInput {
   readonly note?: string | null;
   /** 是否收藏金句；`undefined` 时新建默认 `true`、更新保留既有值。 */
   readonly isFavorite?: boolean;
-  /** 是否共享到书院亲友圈；`undefined` 时新建默认 `false`、更新保留既有值。 */
+  /**
+   * 是否共享给书友；`undefined` 时新建默认 `false`、更新保留既有值。
+   * 纯本地导入书（`pack_id IS NULL`）一律落库为 `false`，传 `true` 也会被归零。
+   */
   readonly sharedToClub?: boolean;
   /**
    * 批注来源，默认 `user`。
@@ -502,8 +505,22 @@ export async function upsertParagraphHighlight(
 
       // Patch 语义：未传的位保留既有值；新建时才用默认值。
       const isFavorite = input.isFavorite ?? (existingRow === null ? true : existingRow.is_favorite === 1);
+      const packId = book.pack_id === null || book.pack_id.trim().length === 0 ? null : book.pack_id;
+      const packVersion =
+        book.pack_version !== null &&
+        Number.isInteger(book.pack_version) &&
+        book.pack_version > 0
+          ? book.pack_version
+          : null;
+      /**
+       * 共享位（T-M5-UX1 / 高频-1 源头防线）：
+       * - 纯本地导入书（`pack_id IS NULL`）无法上行到书院，一律不得落库为共享：
+       *   传入 `true` 归零，`undefined` 同样归零（顺带修正历史残留的 1）；
+       * - 书包书：`undefined` 保留既有值，`true` / `false` 才是显式切换。
+       *   保存想法 / 收藏等「不传共享位」的路径因此绝不会改动共享状态。
+       */
       const sharedToClub =
-        input.sharedToClub ?? (existingRow === null ? false : existingRow.shared_to_club === 1);
+        packId === null ? false : (input.sharedToClub ?? (existingRow === null ? false : existingRow.shared_to_club === 1));
 
       // 先在内存里推演写入后的批注状态，保证同步事件里的双槽位与落库内容一致。
       const allNotes = highlightId.length > 0 ? await readAllNoteRows(tx, highlightId) : [];
@@ -530,14 +547,6 @@ export async function upsertParagraphHighlight(
         plannedUserNote,
         plannedAiNote.length > 0 ? [plannedAiNote] : [],
       );
-
-      const packId = book.pack_id === null || book.pack_id.trim().length === 0 ? null : book.pack_id;
-      const packVersion =
-        book.pack_version !== null &&
-        Number.isInteger(book.pack_version) &&
-        book.pack_version > 0
-          ? book.pack_version
-          : null;
 
       const { event, localSeq } = await enqueueSyncEvent({
         type: 'highlight_upsert',

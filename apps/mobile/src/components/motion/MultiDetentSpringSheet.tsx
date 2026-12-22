@@ -12,6 +12,9 @@
  * - 键盘：keyboardBehavior="extend" + android_keyboardInputMode="adjustPan"，
  *   输入框获得焦点且档位低于全幅时主动抬到 88%，并用 Keyboard 事件记录
  *   键盘高度补足滚动内边距，保证输入框与主按钮始终可点；
+ *   keyboardBlurBehavior="none"：收键盘不回弹到上一档（否则关闭后会自动重开）；
+ * - 「收入书房」用同步单飞锁防重（连点 5 次只提交 1 次），失败给内联错误，
+ *   标题 / 正文自动存草稿（`src/library/paste-draft`），再次打开时恢复；
  * - 系统「移除动画」或展台「减弱动态」时，动画配置降级为 150ms 平稳 timing。
  *
  * 工艺红线：零 Skia、零模糊、零渐变；抽屉纸张零阴影零描边；颜色只取 `../../theme`。
@@ -45,6 +48,36 @@ import { colors, layout, radii, SansText, SerifText } from '../../theme';
 import { Chip, GlyphTile, KeyCapsule, QuietCapsule, RoundKey, StateRow } from '../primitives';
 import { REDUCED_MOTION_DURATION_MS, useEffectiveReducedMotion } from './ReducedMotionContext';
 import { ImportProgressCard } from '../ImportProgressCard';
+import { createSingleFlight, type SingleFlight } from './single-flight';
+import {
+  PASTE_ERROR_COPY,
+  resolveAutoGrowHeight,
+  resolveKeyboardBottomPadding,
+  type PasteSubmitOutcome,
+} from './sheet-guards';
+import {
+  clearPasteDraft,
+  PASTE_DRAFT_DEBOUNCE_MS,
+  readPasteDraft,
+  shouldShowRestoredHint,
+  writePasteDraft,
+} from '../../library/paste-draft';
+import { getMobileDatabase, initMobileLocalDatabase } from '../../db/init';
+import type { SqliteDriver } from '../../db/driver';
+
+/** 草稿读写用的驱动：优先单例，未就绪时等一次初始化；失败返回 null（草稿静默跳过）。 */
+async function resolveDraftDriver(): Promise<SqliteDriver | null> {
+  const existing = getMobileDatabase();
+  if (existing !== null) {
+    return existing;
+  }
+  try {
+    const init = await initMobileLocalDatabase();
+    return init.ok ? init.driver : null;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * 抽屉 ref 类型：从 BottomSheet 组件自身推导，避免依赖库的内部深路径类型
@@ -124,6 +157,11 @@ const SNAP_POINTS = ['42%', '62%', '88%'] as const;
 /** 全幅档位下标：键盘弹起时抬到这里最稳。 */
 const DETENT_INDEX_FULL = 2;
 
+/** 正文框自动长高的上下限：超过上限后内部滚动。 */
+const PASTE_BODY_GROW = { min: 168, max: 260 } as const;
+/** 键盘弹起（compact）时的上下限。 */
+const PASTE_BODY_GROW_COMPACT = { min: 96, max: 136 } as const;
+
 /** 档位快捷 Chip 文案（与 SNAP_POINTS 下标一一对应）。 */
 const DETENT_CHIPS: readonly string[] = ['42% 速记', '62% 标准', '88% 全幅'];
 
@@ -193,14 +231,16 @@ const styles = StyleSheet.create({
     color: colors.ink,
   },
   pasteBody: {
-    minHeight: 168,
-    maxHeight: 260,
     marginTop: 10,
     textAlignVertical: 'top',
   },
-  pasteBodyCompact: {
-    minHeight: 96,
-    maxHeight: 136,
+  pasteRestoredHint: {
+    marginTop: 4,
+    color: colors.ink3,
+  },
+  pasteErrorText: {
+    marginTop: 8,
+    color: colors.warning,
   },
   pasteActions: {
     marginTop: 12,
@@ -263,6 +303,22 @@ export const MultiDetentSpringSheet = forwardRef<
   const [pasteTitle, setPasteTitle] = useState('');
   const [pasteBody, setPasteBody] = useState('');
   const [pasteSubmitting, setPasteSubmitting] = useState(false);
+  /** 粘贴长文提交失败的内联错误（null = 不显示）。 */
+  const [pasteError, setPasteError] = useState<keyof typeof PASTE_ERROR_COPY | null>(null);
+  /** 打开表单时恢复出非空草稿：显示一行小字提示。 */
+  const [pasteRestored, setPasteRestored] = useState(false);
+  /** 正文框内容高度：驱动 min/max 之间自动长高。 */
+  const [pasteBodyHeight, setPasteBodyHeight] = useState(0);
+  /**
+   * 同步单飞锁：`pasteSubmitting` 只驱动按钮文案 / disabled，
+   * 防重靠这把 ref 锁 —— 连点 5 次时 React 还没重渲染，state 仍是旧的 false。
+   */
+  const pasteFlightRef = useRef<SingleFlight | null>(null);
+  if (pasteFlightRef.current === null) {
+    pasteFlightRef.current = createSingleFlight();
+  }
+  /** 草稿防抖计时器。 */
+  const pasteDraftTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // 键盘高度（含安全区之外的软键盘），用于给滚动内容补足底部内边距。
   const [keyboardHeight, setKeyboardHeight] = useState(0);
 
@@ -299,6 +355,9 @@ export const MultiDetentSpringSheet = forwardRef<
   }, []);
 
   const close = useCallback(() => {
+    // 先收键盘再关抽屉：否则「键盘收起」事件会在关闭动画期间触发库的
+    // keyboardBlurBehavior="restore" 分支，把抽屉重新顶回上一个档位（高频-3）。
+    Keyboard.dismiss();
     sheetRef.current?.close();
   }, []);
 
@@ -309,12 +368,27 @@ export const MultiDetentSpringSheet = forwardRef<
     sheetRef.current?.snapToIndex(index);
   }, []);
 
-  /** 直接打开粘贴长文表单（全幅档，键盘弹出时仍可看到主按钮）。 */
+  /** 进入粘贴长文表单：恢复上次没保存的草稿（读失败静默，绝不阻塞）。 */
+  const enterPasteForm = useCallback(() => {
+    setPasteOpen(true);
+    setPasteError(null);
+    void resolveDraftDriver()
+      .then((driver) => readPasteDraft(driver))
+      .then((draft) => {
+        if (draft === null) {
+          return;
+        }
+        setPasteTitle(draft.title);
+        setPasteBody(draft.body);
+        setPasteRestored(shouldShowRestoredHint(draft));
+      });
+  }, []);
+
   const openPaste = useCallback(() => {
     setMode('import');
-    setPasteOpen(true);
+    enterPasteForm();
     sheetRef.current?.snapToIndex(DETENT_INDEX_FULL);
-  }, []);
+  }, [enterPasteForm]);
 
   useImperativeHandle(ref, () => ({ open, close, openImport, openPaste }), [
     close,
@@ -327,13 +401,13 @@ export const MultiDetentSpringSheet = forwardRef<
   useEffect(() => {
     const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
       if (sheetIndex >= 0) {
-        sheetRef.current?.close();
+        close();
         return true;
       }
       return false;
     });
     return () => subscription.remove();
-  }, [sheetIndex]);
+  }, [close, sheetIndex]);
 
   /** 切换内容模式：当前档位低于 62% 时抬到 index 1。 */
   const switchMode = useCallback(
@@ -356,19 +430,22 @@ export const MultiDetentSpringSheet = forwardRef<
     }
   }, [sheetIndex]);
 
-  /** 保存打卡：先回调再清空并收起；空串不拦截，提示文案由调用方决定。 */
+  /**
+   * 保存打卡：先回调再清空并收起；空串不拦截，提示文案由调用方决定。
+   * 关闭前先收键盘，避免键盘收起事件在关闭动画期间把抽屉恢复到上一档（高频-3）。
+   */
   const handleSaveCheckin = useCallback(() => {
     const trimmed = note.trim();
     onCheckinNote?.(trimmed, hasClubSession && shareToClub);
     setNote('');
-    sheetRef.current?.close();
-  }, [hasClubSession, note, onCheckinNote, shareToClub]);
+    close();
+  }, [close, hasClubSession, note, onCheckinNote, shareToClub]);
 
   /** 导入条目点击：进入粘贴表单或回调 UI 层选文件（抽屉保持打开以便看进度）。 */
   const handleImportPress = useCallback(
     (item: ImportItemDefinition) => {
       if (item.kind === 'article') {
-        setPasteOpen(true);
+        enterPasteForm();
         if (sheetIndex < DETENT_INDEX_FULL) {
           sheetRef.current?.snapToIndex(DETENT_INDEX_FULL);
         }
@@ -380,28 +457,84 @@ export const MultiDetentSpringSheet = forwardRef<
         sheetRef.current?.snapToIndex(1);
       }
     },
-    [onImportItemPress, sheetIndex],
+    [enterPasteForm, onImportItemPress, sheetIndex],
   );
 
-  /** 粘贴长文提交：成功才清空并回到列表。 */
+  /**
+   * 粘贴长文提交：同步单飞锁防重，成功才清空并回到列表；失败给出内联错误并保留内容。
+   * 第一次点击立即占锁 → 按钮变「正在保存…」且 disabled；后续点击直接返回。
+   */
   const handleSubmitPaste = useCallback(() => {
-    if (pasteSubmitting) {
+    const flight = pasteFlightRef.current;
+    if (flight === null || flight.isBusy()) {
       return;
     }
+    setPasteError(null);
     setPasteSubmitting(true);
-    void (async () => {
-      try {
-        const ok = await onPasteArticle?.({ title: pasteTitle, content: pasteBody });
-        if (ok === true) {
+    void flight
+      .run(async () => {
+        let outcome: PasteSubmitOutcome = 'rejected';
+        try {
+          const ok = await onPasteArticle?.({ title: pasteTitle, content: pasteBody });
+          outcome = ok === true ? 'success' : 'rejected';
+        } catch {
+          outcome = 'error';
+        }
+        if (outcome === 'success') {
           setPasteTitle('');
           setPasteBody('');
+          setPasteRestored(false);
           setPasteOpen(false);
+          // 已入库：草稿没有用了。清失败不影响结果。
+          void resolveDraftDriver().then((driver) => clearPasteDraft(driver));
+        } else {
+          // 调用方返回 false → rejected；抛异常 → error。标题与正文原样保留供重试。
+          setPasteError(outcome);
         }
-      } finally {
+      })
+      .finally(() => {
         setPasteSubmitting(false);
+      });
+  }, [onPasteArticle, pasteBody, pasteTitle]);
+
+  /** 标题 / 正文变化：约 450ms 防抖写草稿，写失败静默，绝不阻塞输入。 */
+  const schedulePasteDraft = useCallback((title: string, body: string) => {
+    if (pasteDraftTimerRef.current !== null) {
+      clearTimeout(pasteDraftTimerRef.current);
+    }
+    pasteDraftTimerRef.current = setTimeout(() => {
+      pasteDraftTimerRef.current = null;
+      void resolveDraftDriver().then((driver) => writePasteDraft({ title, body }, driver));
+    }, PASTE_DRAFT_DEBOUNCE_MS);
+  }, []);
+
+  const handlePasteTitleChange = useCallback(
+    (text: string) => {
+      setPasteTitle(text);
+      setPasteRestored(false);
+      schedulePasteDraft(text, pasteBody);
+    },
+    [pasteBody, schedulePasteDraft],
+  );
+
+  const handlePasteBodyChange = useCallback(
+    (text: string) => {
+      setPasteBody(text);
+      setPasteRestored(false);
+      schedulePasteDraft(pasteTitle, text);
+    },
+    [pasteTitle, schedulePasteDraft],
+  );
+
+  // 卸载时清掉草稿计时器。
+  useEffect(
+    () => () => {
+      if (pasteDraftTimerRef.current !== null) {
+        clearTimeout(pasteDraftTimerRef.current);
       }
-    })();
-  }, [onPasteArticle, pasteBody, pasteSubmitting, pasteTitle]);
+    },
+    [],
+  );
 
   const handleBackToImportList = useCallback(() => {
     setPasteOpen(false);
@@ -443,7 +576,9 @@ export const MultiDetentSpringSheet = forwardRef<
         enablePanDownToClose
         enableDynamicSizing={false}
         keyboardBehavior="extend"
-        keyboardBlurBehavior="restore"
+        // 'restore' 会在键盘收起时把抽屉恢复到上一个档位；程序化 close 后
+        // 键盘才收起的场景下，这等于把已关闭的抽屉又弹回来（高频-3 的根因）。
+        keyboardBlurBehavior="none"
         android_keyboardInputMode="adjustPan"
         backdropComponent={renderBackdrop}
         backgroundStyle={styles.sheetBackground}
@@ -458,10 +593,13 @@ export const MultiDetentSpringSheet = forwardRef<
             paddingTop: 4,
             paddingHorizontal: 20,
             // 键盘弹起时把内容整体抬到键盘上方，保证主按钮滚得到、点得着。
-            // 粘贴长文的 compact 态额外收紧，避免 360dp 宽屏上按钮被顶出屏幕。
-            paddingBottom: pasteCompact
-              ? insets.bottom + Math.max(0, keyboardHeight - 8) + 12
-              : insets.bottom + keyboardHeight + 24,
+            // 粘贴长文的 compact 态只补足键盘高度，避免 360dp 宽屏上按钮被顶出屏幕。
+            paddingBottom: resolveKeyboardBottomPadding({
+              keyboardHeight,
+              bottomInset: insets.bottom,
+              base: pasteCompact ? 12 : 24,
+              ...(pasteCompact ? { extra: -8 } : {}),
+            }),
           }}
         >
           {/* 顶行：标题 + 关闭圆键 */}
@@ -601,9 +739,14 @@ export const MultiDetentSpringSheet = forwardRef<
               <SansText variant="meta" style={{ color: colors.ink2 }}>
                 标题留空就用正文首句命名，作者默认记为「本地摘录」。
               </SansText>
+              {pasteRestored ? (
+                <SansText variant="caption" style={styles.pasteRestoredHint}>
+                  已恢复上次没保存的内容
+                </SansText>
+              ) : null}
               <BottomSheetTextInput
                 value={pasteTitle}
-                onChangeText={setPasteTitle}
+                onChangeText={handlePasteTitleChange}
                 onFocus={handleInputFocus}
                 placeholder="长文标题（可留空）"
                 placeholderTextColor={colors.ink3}
@@ -612,24 +755,42 @@ export const MultiDetentSpringSheet = forwardRef<
               />
               <BottomSheetTextInput
                 value={pasteBody}
-                onChangeText={setPasteBody}
+                onChangeText={handlePasteBodyChange}
                 onFocus={handleInputFocus}
                 placeholder="把正文贴在这里，空行会自动分段"
                 placeholderTextColor={colors.ink3}
                 multiline
                 textAlignVertical="top"
                 accessibilityLabel="长文正文输入框"
+                onContentSizeChange={(event) => {
+                  setPasteBodyHeight(event.nativeEvent.contentSize.height);
+                }}
                 style={[
                   styles.pasteField,
                   styles.pasteBody,
-                  pasteCompact ? styles.pasteBodyCompact : null,
+                  {
+                    // 跟随内容自动长高，超过上限后内部滚动。
+                    height: resolveAutoGrowHeight(
+                      pasteBodyHeight,
+                      pasteCompact ? PASTE_BODY_GROW_COMPACT : PASTE_BODY_GROW,
+                    ),
+                  },
                 ]}
               />
+              {pasteError === null ? null : (
+                <SansText
+                  variant="caption"
+                  accessibilityLiveRegion="polite"
+                  style={styles.pasteErrorText}
+                >
+                  {PASTE_ERROR_COPY[pasteError]}
+                </SansText>
+              )}
               <View
                 style={[styles.pasteActions, pasteCompact ? styles.pasteActionsCompact : null]}
               >
                 <KeyCapsule
-                  label={pasteSubmitting ? '正在收入书房…' : '收入书房'}
+                  label={pasteSubmitting ? '正在保存…' : '收入书房'}
                   disabled={pasteBodyEmpty || pasteSubmitting}
                   onPress={handleSubmitPaste}
                   style={pasteCompact ? { flex: 1 } : undefined}

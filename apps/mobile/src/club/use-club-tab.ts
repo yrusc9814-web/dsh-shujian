@@ -17,7 +17,11 @@ import type { SqliteDriver } from '../db/driver';
 import { getMobileDatabase, initMobileLocalDatabase } from '../db/init';
 import { buildCalendarModel } from './calendar-view-model';
 import { describeClubApiError } from './view-model';
-import { computeSprintRemainingSeconds, readMonotonicNowMs } from './sprint-view-model';
+import {
+  computeSprintDisplayRemainingSeconds,
+  readMonotonicNowMs,
+} from './sprint-view-model';
+import { SPRINT_BASE_SECONDS, SPRINT_GRACE_SECONDS } from '@glint/core';
 import { readClubOverviewCache } from '../sync/club-cache';
 import { readClubSyncStatus } from '../sync/club-config-store';
 import {
@@ -126,6 +130,14 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
       return;
     }
     const monotonic = monotonicNowMs();
+    // 卡片倒计时与答题页同口径：扣除 30 秒服务端宽限并钳制 05:00（小问题-3）。
+    const anchored = computeSprintDisplayRemainingSeconds(
+      data.timer.deadlineMs,
+      data.serverNowMs,
+      0,
+      SPRINT_GRACE_SECONDS,
+      SPRINT_BASE_SECONDS,
+    );
     if (monotonic === null) {
       // 无单调时钟：保持服务端锚点不前进（不采信系统日期时间）。
       sprintClockRef.current = {
@@ -133,9 +145,7 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
         deadlineMs: data.timer.deadlineMs,
         monotonicAtFetch: null,
       };
-      setSprintRemainingSeconds(
-        computeSprintRemainingSeconds(data.timer.deadlineMs, data.serverNowMs, 0),
-      );
+      setSprintRemainingSeconds(anchored);
       return;
     }
     sprintClockRef.current = {
@@ -143,9 +153,7 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
       deadlineMs: data.timer.deadlineMs,
       monotonicAtFetch: monotonic,
     };
-    setSprintRemainingSeconds(
-      computeSprintRemainingSeconds(data.timer.deadlineMs, data.serverNowMs, 0),
-    );
+    setSprintRemainingSeconds(anchored);
   }, [monotonicNowMs]);
 
   // 冲榜倒计时心跳：服务端基准 + 本机单调流逝。
@@ -164,7 +172,13 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
           ? 0
           : Math.max(0, nowMonotonic - clock.monotonicAtFetch);
       setSprintRemainingSeconds(
-        computeSprintRemainingSeconds(clock.deadlineMs, clock.serverNowMs, elapsed),
+        computeSprintDisplayRemainingSeconds(
+          clock.deadlineMs,
+          clock.serverNowMs,
+          elapsed,
+          SPRINT_GRACE_SECONDS,
+          SPRINT_BASE_SECONDS,
+        ),
       );
     }, 500);
     return () => {

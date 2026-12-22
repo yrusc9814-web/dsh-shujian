@@ -6,6 +6,7 @@
  * 直接复用。单测见 `__tests__/view-model.test.ts`（不连库、不 mock）。
  */
 import type { FavoriteHighlightRecord } from '../db/highlight-store';
+import { favoriteShareLabel as favoriteShareLabelBase } from '../reader/share-state';
 
 /** 顶部横向筛选的「一本书」条目。 */
 export interface FavoriteBookFilter {
@@ -158,4 +159,13 @@ export function canOpenFavoriteSource(
  */
 export function favoriteDetachedLabel(): string {
   return '原文已更新 · 历史收藏';
+}
+
+/**
+ * 金句本卡片上的共享状态（T-M5-UX1 / 小问题-4）：`sharedToClub` 为 true 写「已共享给书友」，
+ * 否则写「仅自己可见」。与阅读器面板共用 `reader/share-state` 里的同一份文案，
+ * 保证同一条划线在两处说法一致。
+ */
+export function favoriteShareLabel(shared: boolean): string {
+  return favoriteShareLabelBase(shared);
 }

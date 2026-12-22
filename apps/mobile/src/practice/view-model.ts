@@ -9,6 +9,7 @@
  * 注意：本轮小结的汇总口径由持久化层的 `summarizePracticeSession`
  * （`src/db/practice-store.ts`）负责，本文件只做小结文案格式化。
  */
+import { addCalendarDays, isValidCalendarDate, reviewIntervalForStage } from '@glint/core';
 import type { CardProgressStatus } from '@glint/core';
 
 import type { LibraryBookKind } from '../db/library-store';
@@ -17,6 +18,7 @@ import type {
   PracticeCardItem,
   PracticeMode,
   PracticeQuestionItem,
+  PracticeQuestionKey,
   PracticeQuestionSource,
   PracticeReviewQueueItem,
   PracticeReviewQueueSummary,
@@ -172,6 +174,8 @@ export function quizEyebrowLabel(input: {
     segments.push('到期错题复习');
   } else if (input.question.source === 'seed') {
     segments.push('知识卡关联');
+  } else if (input.question.source === 'drill') {
+    segments.push('练习一遍');
   }
   if (input.question.stale) {
     segments.push('题包已更新');
@@ -403,6 +407,108 @@ export function reviewDueActionLabel(dueCount: number): string {
     return '';
   }
   return `立即复习到期错题（${dueCount}）`;
+}
+
+/* ------------------------------------------------------------------ */
+/* 「现在练一遍」练习模式（无副作用）                                    */
+/* ------------------------------------------------------------------ */
+
+/** 练习模式的一行说明（quiz / 复习 / 小结三处共用，绝不各写一份）。 */
+export const DRILL_MODE_BANNER = '练习模式 · 不计分，也不会改动复习计划';
+
+/** 错题卡片的单题主入口文案（常量：全 App 只允许这一种说法）。 */
+export const REVIEW_DRILL_ACTION_LABEL = '现在练一遍';
+
+/**
+ * 错题卡片动作标签：每张错题卡片都应有一个主入口。
+ *
+ * - 单题入口恒为「现在练一遍」（未到期 / 已到期 / 已暂停都一样可练）；
+ * - 批量入口只在可见错题 > 1 时出现；
+ * - 非整数 / <=0 的计数一律返回空串（UI 隐藏按钮）。
+ */
+export function reviewDrillActionLabel(input: {
+  readonly itemCount: number;
+  readonly dueCount: number;
+}): { readonly single: string; readonly batch: string } {
+  const count = Number.isInteger(input.itemCount) ? input.itemCount : 0;
+  const single = count > 0 ? REVIEW_DRILL_ACTION_LABEL : '';
+  const batch = count > 1 ? `${REVIEW_DRILL_ACTION_LABEL}（全部 ${count} 道）` : '';
+  return { single, batch };
+}
+
+/** 把 `YYYY-MM-DD` 渲染成「12月23日」；非法日期返回空串（调用方走兜底）。 */
+export function formatMonthDay(localDate: string | null): string {
+  if (localDate === null || !isValidCalendarDate(localDate)) {
+    return '';
+  }
+  const month = Number(localDate.slice(5, 7));
+  const day = Number(localDate.slice(8, 10));
+  return `${month}月${day}日`;
+}
+
+/**
+ * 小结页错题文案：「错了 N 题，已放进错题本，M月D日提醒你复习」。
+ *
+ * - `wrongCount <= 0` → 空串（UI 不显示这一行）；
+ * - `nextReviewDate` 优先取刷新后的复习队列；拿不到（null / 脏日期）时按新错题
+ *   第 1 阶间隔（`@glint/core` 的 `reviewIntervalForStage(0)`）从 `todayLocalDate` 推算；
+ * - 连 `todayLocalDate` 都非法时只说「已放进错题本」，不编造日期。
+ */
+export function summaryMistakeLine(input: {
+  readonly wrongCount: number;
+  readonly nextReviewDate?: string | null;
+  readonly todayLocalDate?: string | null;
+}): string {
+  const count = Number.isFinite(input.wrongCount) ? Math.trunc(input.wrongCount) : 0;
+  if (count <= 0) {
+    return '';
+  }
+  const head = `错了 ${count} 题，已放进错题本`;
+  const known = formatMonthDay(input.nextReviewDate ?? null);
+  if (known.length > 0) {
+    return `${head}，${known}提醒你复习`;
+  }
+  const today = input.todayLocalDate ?? null;
+  if (today !== null && isValidCalendarDate(today)) {
+    const fallback = formatMonthDay(
+      addCalendarDays(today, reviewIntervalForStage(0)),
+    );
+    if (fallback.length > 0) {
+      return `${head}，${fallback}提醒你复习`;
+    }
+  }
+  return head;
+}
+
+/**
+ * 小结页「现在练一遍」入口文案：练这一轮答错的题。
+ *
+ * `wrongCount <= 0` 时返回空串（UI 不给死入口）。
+ */
+export function summaryDrillActionLabel(wrongCount: number): string {
+  const count = Number.isFinite(wrongCount) ? Math.trunc(wrongCount) : 0;
+  if (count <= 0) {
+    return '';
+  }
+  return count > 1 ? `${REVIEW_DRILL_ACTION_LABEL}（这 ${count} 道错题）` : REVIEW_DRILL_ACTION_LABEL;
+}
+
+/**
+ * 取本轮答错的题（按快照题序保序、去重），供「现在练一遍」直接点名开练。
+ *
+ * 练习模式只练点名的题，因此这里必须给出精确的作用域键列表。
+ */
+export function wrongQuestionKeys(
+  snapshot: PracticeSessionSnapshot,
+): readonly PracticeQuestionKey[] {
+  const keys: PracticeQuestionKey[] = [];
+  for (const item of snapshot.items) {
+    const answer = snapshot.answers[practiceAnswerKey(item.bookId, item.questionId)];
+    if (answer !== undefined && !answer.isCorrect) {
+      keys.push({ bookId: item.bookId, questionId: item.questionId });
+    }
+  }
+  return keys;
 }
 
 /** 主观题分数：「8 / 10 分」。 */

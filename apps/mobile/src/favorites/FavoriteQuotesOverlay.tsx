@@ -47,6 +47,7 @@ import {
   favoriteDetachedLabel,
   favoriteEmptyCopy,
   favoriteQuoteEyebrow,
+  favoriteShareLabel,
   filterFavoriteQuotes,
   splitFavoriteNotes,
 } from './view-model';
@@ -141,6 +142,10 @@ function FavoriteQuoteCard({
           }}
         />
       </View>
+      {/* 共享状态写明「仅自己可见 / 已共享给书友」：取消收藏不会收回共享，这里不让用户猜。 */}
+      <SansText variant="meta" style={styles.shareTag}>
+        {favoriteShareLabel(item.sharedToClub)}
+      </SansText>
       {item.anchored ? null : (
         <SansText variant="meta" style={styles.detachedTag}>
           {favoriteDetachedLabel()}
@@ -414,6 +419,10 @@ const styles = StyleSheet.create({
     marginTop: 12,
     flexDirection: 'row',
     columnGap: 10,
+  },
+  shareTag: {
+    marginTop: 8,
+    color: colors.ink3,
   },
   detachedTag: {
     marginTop: 8,

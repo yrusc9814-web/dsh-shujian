@@ -24,8 +24,36 @@ export type PracticeQuestionType = 'single_choice' | 'true_false' | 'subjective'
 /** 本单微练开放的题型（主观题已放开）。 */
 export const PRACTICE_QUIZ_TYPES = ['single_choice', 'true_false', 'subjective'] as const;
 
-/** 微练出题优先级来源（决定眉题标签与小结口径）。 */
-export type PracticeQuestionSource = 'seed' | 'due' | 'new' | 'extra';
+/**
+ * 微练出题优先级来源（决定眉题标签与小结口径）。
+ *
+ * `drill` = 「现在练一遍」的练习模式：只更新会话快照与本地判分，
+ * **绝不**写 `quiz_attempts` / 不入队 `quiz_attempt` / 不改复习排期 / 不加积分。
+ */
+export type PracticeQuestionSource = 'seed' | 'due' | 'new' | 'extra' | 'drill';
+
+/** 该来源是否为「练习模式」（无副作用）。 */
+export function isDrillSource(source: PracticeQuestionSource | undefined | null): boolean {
+  return source === 'drill';
+}
+
+/** 该题在本轮是否处于练习模式（按答案键查快照来源；缺失按非练习处理）。 */
+export function isDrillAnswerKey(
+  snapshot: PracticeSessionSnapshot,
+  answerKey: string,
+): boolean {
+  return isDrillSource(snapshot.sources[answerKey]);
+}
+
+/** 整轮会话是否为练习模式（组卷时全部来源都会被标成 `drill`）。 */
+export function isDrillSnapshot(snapshot: PracticeSessionSnapshot | null): boolean {
+  if (snapshot === null) {
+    return false;
+  }
+  return snapshot.items.some((item) =>
+    isDrillSource(snapshot.sources[practiceAnswerKey(item.bookId, item.questionId)]),
+  );
+}
 
 /** 题目 / 知识卡的「原书依据」落点（只读查阅层的入参）。 */
 export interface PracticeEvidenceAnchor {

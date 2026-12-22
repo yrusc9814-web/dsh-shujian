@@ -48,8 +48,14 @@ import {
 } from '../src/practice/practice-tab';
 import { TodayTab } from '../src/today';
 import { FavoriteQuotesOverlay } from '../src/favorites';
+import {
+  closeFavoritesState,
+  type FavoritesOrigin,
+} from '../src/navigation/favorites-return';
+import { shouldIgnoreCreatePress } from '../src/components/motion/sheet-guards';
 import { SettingsOverlay } from '../src/settings';
 import { ClubAdminOverlay, ClubTabView, SprintQuizOverlay } from '../src/club';
+import type { SprintQuizOverlayHandle } from '../src/club';
 import { expoSecureSecretStore } from '../src/ai';
 import { getMobileDatabase } from '../src/db/init';
 import { syncClubNow } from '../src/sync';
@@ -550,6 +556,8 @@ export default function ShowcaseScreen(): React.JSX.Element {
   const [clubWelcome, setClubWelcome] = useState(false);
   const [forceReducedMotion, setForceReducedMotion] = useState(false);
   const sheetRef = useRef<MultiDetentSpringSheetHandle>(null);
+  /** 冲榜赛答题层句柄：物理返回先走 requestClose（答题中弹确认，绝不直接作废）。 */
+  const sprintQuizRef = useRef<SprintQuizOverlayHandle>(null);
   const [boot, setBoot] = useState<BootTiming | null>(null);
   const [sqlite, setSqlite] = useState<SqliteProbeResult | null>(null);
   const [sqliteRunning, setSqliteRunning] = useState(true);
@@ -586,6 +594,10 @@ export default function ShowcaseScreen(): React.JSX.Element {
   const [practiceLaunch, setPracticeLaunch] = useState<PracticeLaunchRequest | null>(null);
   /** 收藏金句本覆盖层（层级同上）。 */
   const [favoritesOpen, setFavoritesOpen] = useState(false);
+  /** 打开金句本时所在的页签：关闭后回到它（书院打开回书院，高频-12）。 */
+  const favoritesOriginRef = useRef<FavoritesOrigin | null>(null);
+  /** 新建抽屉最近一次关闭的时刻：关闭动画期间忽略底栏「+」的穿透点击（高频-3）。 */
+  const lastSheetClosedAtRef = useRef<number | null>(null);
   /**
    * 书院状态变化（加入 / 退出 / 转让院长 / 管理动作）：今日页、训练场、书架与云书包全部重读。
    */
@@ -599,8 +611,20 @@ export default function ShowcaseScreen(): React.JSX.Element {
   const handleOpenSprintQuiz = useCallback((sprintId: string) => {
     setSprintQuizId(sprintId);
   }, []);
-  /** 收起周末冲榜赛答题层。 */
+  /** 收起周末冲榜赛答题层（答题层内部确认后的最终关闭）。 */
   const handleCloseSprintQuiz = useCallback(() => {
+    setSprintQuizId(null);
+  }, []);
+  /**
+   * 请求关闭冲榜赛：答题中由答题层先弹「倒计时不会暂停」确认；
+   * 已交卷 / 加载 / 错误态直接关闭。句柄尚未挂载时回落为直接关闭。
+   */
+  const requestCloseSprintQuiz = useCallback(() => {
+    const handle = sprintQuizRef.current;
+    if (handle !== null) {
+      handle.requestClose();
+      return;
+    }
     setSprintQuizId(null);
   }, []);
   /** 冲榜赛完成 / 刷新后：书院页刷新令牌递增。 */
@@ -647,8 +671,22 @@ export default function ShowcaseScreen(): React.JSX.Element {
   const handleOpenSettings = useCallback(() => {
     setSettingsOpen(true);
   }, []);
-  const handleOpenFavorites = useCallback(() => {
+  /** 打开金句本：记下来源页签，关闭时原路返回（高频-12）。 */
+  const handleOpenFavoritesFrom = useCallback((origin: FavoritesOrigin) => {
+    favoritesOriginRef.current = origin;
     setFavoritesOpen(true);
+  }, []);
+  const handleOpenFavorites = useCallback(() => {
+    handleOpenFavoritesFrom('today');
+  }, [handleOpenFavoritesFrom]);
+  const handleOpenFavoritesFromClub = useCallback(() => {
+    handleOpenFavoritesFrom('club');
+  }, [handleOpenFavoritesFrom]);
+  /** 关闭金句本：回到打开它的那个页签。 */
+  const handleCloseFavorites = useCallback(() => {
+    const next = closeFavoritesState(favoritesOriginRef.current);
+    setFavoritesOpen(next.favoritesOpen);
+    setActiveTab(next.activeTab);
   }, []);
   /** AI 配置变化（保存 / 清除密钥）：训练场立即重读安全存储。 */
   const handleAiSettingsChanged = useCallback(() => {
@@ -949,6 +987,14 @@ export default function ShowcaseScreen(): React.JSX.Element {
   }, []);
 
   const handlePressCreate = useCallback(() => {
+    // 抽屉关闭动画期间，触摸可能穿透到底栏「+」：短时间内忽略，避免抽屉刚关又重开。
+    const ignore = shouldIgnoreCreatePress({
+      nowMs: Date.now(),
+      lastSheetClosedAtMs: lastSheetClosedAtRef.current,
+    });
+    if (ignore) {
+      return;
+    }
     // 底栏居中 + 直接呼出多档抽屉，并吸附到 58% 标准档。
     sheetRef.current?.open(1);
   }, []);
@@ -1094,7 +1140,7 @@ export default function ShowcaseScreen(): React.JSX.Element {
     {
       closeOverlayOrPanel: () => {
         if (sprintQuizId !== null) {
-          setSprintQuizId(null);
+          requestCloseSprintQuiz();
           return true;
         }
         if (createSheetOpen) {
@@ -1115,14 +1161,14 @@ export default function ShowcaseScreen(): React.JSX.Element {
         setClubAdminOpen(false);
       },
       closeSprintQuiz: () => {
-        setSprintQuizId(null);
+        requestCloseSprintQuiz();
       },
       closeSettings: () => {
         // 收起设置页时一并收起书院管理页，避免孤立的 45 层悬浮。
         closeSettingsLayer();
       },
       closeFavorites: () => {
-        setFavoritesOpen(false);
+        handleCloseFavorites();
       },
       exitReader: () => {
         readerRef.current?.requestExit();
@@ -1291,7 +1337,7 @@ export default function ShowcaseScreen(): React.JSX.Element {
                 sqliteValue={sqliteValue}
                 onOpenSettings={handleOpenSettings}
                 onOpenClubAdmin={handleOpenClubAdmin}
-                onOpenFavorites={handleOpenFavorites}
+                onOpenFavorites={handleOpenFavoritesFromClub}
                 onOpenSprintQuiz={handleOpenSprintQuiz}
                 refreshToken={clubRefreshToken}
                 probeLinks={<ProbeLinks />}
@@ -1336,9 +1382,7 @@ export default function ShowcaseScreen(): React.JSX.Element {
         {favoritesOpen ? (
           <View collapsable={false} style={[StyleSheet.absoluteFill, styles.favoritesLayer]}>
             <FavoriteQuotesOverlay
-              onClose={() => {
-                setFavoritesOpen(false);
-              }}
+              onClose={handleCloseFavorites}
               onOpenSource={(target) => {
                 void openReader(target.bookId, {
                   kind: 'evidence',
@@ -1374,6 +1418,7 @@ export default function ShowcaseScreen(): React.JSX.Element {
               onPanelChange={setReaderPanelOpen}
               onHighlightsChanged={handleHighlightsChanged}
               onSharedToClubChanged={handleReaderSharedToClubChanged}
+              hasClubSession={library.hasClubSession}
               onNavigateToSettings={handleNavigateToAiSettings}
             />
           </View>
@@ -1406,6 +1451,7 @@ export default function ShowcaseScreen(): React.JSX.Element {
         {sprintQuizId !== null ? (
           <View collapsable={false} style={[StyleSheet.absoluteFill, styles.sprintLayer]}>
             <SprintQuizOverlay
+              ref={sprintQuizRef}
               sprintId={sprintQuizId}
               onClose={handleCloseSprintQuiz}
               onSubmitted={handleSprintOverviewChanged}
@@ -1429,10 +1475,14 @@ export default function ShowcaseScreen(): React.JSX.Element {
           onDismissPendingBinding={library.dismissPendingBinding}
           onSheetIndexChange={(index) => {
             setCreateSheetOpen(index >= 0);
+            // 记录关闭时刻：关闭动画期间忽略底栏「+」的穿透点击（高频-3）。
+            if (index < 0) {
+              lastSheetClosedAtRef.current = Date.now();
+            }
           }}
         />
-        {/* 灵动胶囊永远在最上层，不拦截下方点击。 */}
-        <DynamicPillToast style={styles.toastLayer} />
+        {/* 灵动胶囊永远在最上层，不拦截下方点击。停留 3200ms：保存成功的提示要看得清。 */}
+        <DynamicPillToast stayDurationMs={3200} style={styles.toastLayer} />
       </View>
     </ReducedMotionOverrideProvider>
   );

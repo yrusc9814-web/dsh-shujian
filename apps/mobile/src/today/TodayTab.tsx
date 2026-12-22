@@ -11,7 +11,7 @@
  * - 所有文案来自 `view-model` 纯函数，数据来自 `useToday` 真实快照。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ScrollView, TextInput, View } from 'react-native';
+import { Keyboard, ScrollView, TextInput, View } from 'react-native';
 import { Settings } from 'lucide-react-native';
 
 import {
@@ -77,19 +77,36 @@ const PLACEHOLDER_FIGURES = [
 /** 速记区当前挂在哪一处（同一块 state，保证全页只有一个输入框）。 */
 type CheckinAnchor = 'mainline' | 'row';
 
+/** 多行输入自动长高的上下限（dp）：超过上限后内部滚动。 */
+const NOTE_GROW_LIMITS = { min: 64, max: 140 } as const;
+/** 速记输入自动长高的上下限（dp）。 */
+const CHECKIN_GROW_LIMITS = { min: 36, max: 120 } as const;
+
+/** 内容高度钳制到 [min, max]；非法值回落 min。 */
+function clampGrowHeight(contentHeight: number, limits: { min: number; max: number }): number {
+  if (!Number.isFinite(contentHeight)) {
+    return limits.min;
+  }
+  return Math.min(limits.max, Math.max(limits.min, contentHeight));
+}
+
 /** 内部：灵感卡展开态里的感悟输入区。 */
 function InspirationNoteComposer({
   draft,
   onChangeDraft,
   onSave,
   busy,
+  onFocus,
 }: {
   readonly draft: string;
   readonly onChangeDraft: (next: string) => void;
   readonly onSave: () => void;
   readonly busy: boolean;
+  /** 输入框聚焦：宿主据此把表单滚到键盘上方。 */
+  readonly onFocus: () => void;
 }): React.JSX.Element {
   const empty = draft.trim().length === 0;
+  const [height, setHeight] = useState<number>(NOTE_GROW_LIMITS.min);
   return (
     <View>
       <SansText variant="caption" style={{ color: colors.ink3 }}>
@@ -100,11 +117,16 @@ function InspirationNoteComposer({
           value={draft}
           onChangeText={onChangeDraft}
           multiline
+          onFocus={onFocus}
           placeholder="写一段自己的感悟，会一起收进金句本"
           placeholderTextColor={colors.ink3}
           accessibilityLabel="写一段自己的感悟"
+          onContentSizeChange={(event) => {
+            setHeight(clampGrowHeight(event.nativeEvent.contentSize.height, NOTE_GROW_LIMITS));
+          }}
           style={{
-            minHeight: 64,
+            // 随内容自动长高，写到上限后在框内滚动，用户始终看得到自己刚打的字。
+            height: height,
             padding: 0,
             fontSize: 13.5,
             lineHeight: 20,
@@ -131,23 +153,33 @@ function CheckinComposer({
   onChangeDraft,
   onSubmit,
   busy,
+  onFocus,
 }: {
   readonly draft: string;
   readonly onChangeDraft: (next: string) => void;
   readonly onSubmit: () => void;
   readonly busy: boolean;
+  /** 输入框聚焦：宿主据此把表单滚到键盘上方。 */
+  readonly onFocus: () => void;
 }): React.JSX.Element {
   const empty = draft.trim().length === 0;
+  const [height, setHeight] = useState<number>(CHECKIN_GROW_LIMITS.min);
   return (
     <WashWell style={{ marginTop: 10, paddingHorizontal: 12, paddingVertical: 10 }}>
       <TextInput
         value={draft}
         onChangeText={onChangeDraft}
+        multiline
+        onFocus={onFocus}
         placeholder="今天把书里哪句话落到了哪件小事上？"
         placeholderTextColor={colors.ink3}
         accessibilityLabel="书见于行速记"
+        onContentSizeChange={(event) => {
+          setHeight(clampGrowHeight(event.nativeEvent.contentSize.height, CHECKIN_GROW_LIMITS));
+        }}
         style={{
-          padding: 0,
+          // 多行自动长高（上限 120dp 后内部滚动）：长文字也能看到自己打了什么。
+          height: height,
           fontSize: 13.5,
           lineHeight: 20,
           color: colors.ink,
@@ -192,6 +224,30 @@ export function TodayTab({
   const [noteDraft, setNoteDraft] = useState('');
   const [checkinAnchor, setCheckinAnchor] = useState<CheckinAnchor | null>(null);
   const [checkinDraft, setCheckinDraft] = useState('');
+
+  /**
+   * 键盘避让（高频-2）：记录键盘高度给 ScrollView 补底部内边距，
+   * 并在输入框聚焦 / 键盘弹起时滚到底，保证「存入书见于行」完整露出。
+   */
+  const [keyboardHeight, setKeyboardHeight] = useState(0);
+  const scrollRef = useRef<ScrollView>(null);
+  useEffect(() => {
+    const showSubscription = Keyboard.addListener('keyboardDidShow', (event) => {
+      setKeyboardHeight(event.endCoordinates.height);
+      scrollRef.current?.scrollToEnd({ animated: true });
+    });
+    const hideSubscription = Keyboard.addListener('keyboardDidHide', () => {
+      setKeyboardHeight(0);
+    });
+    return () => {
+      showSubscription.remove();
+      hideSubscription.remove();
+    };
+  }, []);
+  /** 输入框聚焦：键盘还没弹完就先滚到底，避免按钮被遮住的那几百毫秒。 */
+  const handleComposerFocus = useCallback(() => {
+    scrollRef.current?.scrollToEnd({ animated: true });
+  }, []);
 
   const inspiration: TodayInspirationView | null = snapshot?.inspiration ?? null;
   const recommendation = snapshot?.recommendation ?? null;
@@ -328,6 +384,7 @@ export function TodayTab({
         onChangeDraft={setCheckinDraft}
         onSubmit={submitCheckin}
         busy={busy}
+        onFocus={handleComposerFocus}
       />
     ) : null;
 
@@ -382,9 +439,13 @@ export function TodayTab({
       figures={<FigureTrio items={figures} />}
     >
       <ScrollView
+        ref={scrollRef}
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"
-        contentContainerStyle={{ paddingBottom: 24 }}
+        contentContainerStyle={{
+          // 键盘弹起时补足底部内边距，最底下的「存入书见于行」才能滚到键盘上方。
+          paddingBottom: 24 + keyboardHeight,
+        }}
       >
         {status === 'loading' ? (
           <SansText variant="meta" style={{ marginTop: 4, color: colors.ink2 }}>
@@ -452,9 +513,9 @@ export function TodayTab({
                     onChangeDraft={setNoteDraft}
                     onSave={handleSaveNote}
                     busy={busy}
+                    onFocus={handleComposerFocus}
                   />
-                }
-                expandedFooter={
+                }                expandedFooter={
                   inspiration.jumpable ? (
                     <View>
                       <TextLink label="跳原文查阅" onPress={openInspirationSource} />

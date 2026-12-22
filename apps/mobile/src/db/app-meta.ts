@@ -46,6 +46,10 @@ export const APP_META_KEYS = {
   clubServerUrl: 'club_server_url',
   clubMemberProfile: 'club_member_profile',
   clubBootstrapState: 'club_bootstrap_state',
+  // ---- 粘贴长文草稿（阻断-4）----
+  // 只存 `{ title, body, updatedAtMs }` 的纯文本草稿（JSON），不涉任何凭据；
+  // 保存成功后清除；读取失败 / 坏 JSON 一律当作没有草稿，绝不阻塞表单。
+  pastedArticleDraft: 'pasted_article_draft',
 } as const;
 
 /** 阅读器纸色档位（与阅读器三档护眼纸色一一对应：纯白 / 暖米 / 夜读墨绿）。 */

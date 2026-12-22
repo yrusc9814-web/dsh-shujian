@@ -55,8 +55,11 @@ import { colors, SerifText, SansText } from '../theme';
 import { degreesToPosterHue } from './avatar-hue';
 import {
   buildSprintCardView,
-  formatSprintCountdown,
 } from './sprint-view-model';
+import {
+  buildSprintInProgressCopy,
+  shouldRenderDevProbe,
+} from './view-model';
 import { useClubTab } from './use-club-tab';
 import type { ClubFeedItem, ClubLeaderboardEntry } from '../sync';
 
@@ -401,20 +404,22 @@ export function ClubTabView({
               正在读取书院状态…
             </SansText>
           ) : null}
-          <DevProbeSection
-            clubUnread={clubUnread}
-            onToggleUnread={onToggleUnread}
-            threeKeyNav={threeKeyNav}
-            onToggleThreeKey={onToggleThreeKey}
-            onOpenWelcome={onOpenWelcome}
-            forceReducedMotion={forceReducedMotion}
-            onToggleReducedMotion={onToggleReducedMotion}
-            onPoke={onPoke}
-            bottomInset={bottomInset}
-            bootValue={bootValue}
-            sqliteValue={sqliteValue}
-            {...(probeLinks !== undefined ? { probeLinks } : {})}
-          />
+          {shouldRenderDevProbe(__DEV__) ? (
+            <DevProbeSection
+              clubUnread={clubUnread}
+              onToggleUnread={onToggleUnread}
+              threeKeyNav={threeKeyNav}
+              onToggleThreeKey={onToggleThreeKey}
+              onOpenWelcome={onOpenWelcome}
+              forceReducedMotion={forceReducedMotion}
+              onToggleReducedMotion={onToggleReducedMotion}
+              onPoke={onPoke}
+              bottomInset={bottomInset}
+              bootValue={bootValue}
+              sqliteValue={sqliteValue}
+              {...(probeLinks !== undefined ? { probeLinks } : {})}
+            />
+          ) : null}
         </ScrollView>
       </SplitScreen>
     );
@@ -499,20 +504,23 @@ export function ClubTabView({
               </View>
               <Trophy size={22} strokeWidth={1.8} color={colors.ink2} />
             </View>
-            <SansText style={styles.sprintStatus}>{sprintCard.statusLine}</SansText>
+            <SansText style={styles.sprintStatus}>
+              {sprintCard.phase === 'in_progress'
+                ? buildSprintInProgressCopy(sprintRemainingSeconds).statusLine
+                : sprintCard.statusLine}
+            </SansText>
             {sprintCard.windowLabel.length > 0 ? (
               <SansText variant="caption" style={styles.sprintWindow}>
                 {`时间窗口：${sprintCard.windowLabel}`}
               </SansText>
             ) : null}
-            {sprintCard.phase === 'in_progress' && sprintRemainingSeconds > 0 ? (
-              <SansText variant="caption" style={styles.sprintWindow}>
-                {`剩余 ${formatSprintCountdown(sprintRemainingSeconds)}`}
-              </SansText>
-            ) : null}
             {sprintCard.canStart && sprint !== null && sprint.sprint !== null ? (
               <KeyCapsule
-                label={sprintCard.phase === 'in_progress' ? '继续 5 分钟限时冲榜' : '开启 5 分钟限时冲榜'}
+                label={
+                  sprintCard.phase === 'in_progress'
+                    ? buildSprintInProgressCopy(sprintRemainingSeconds).buttonLabel
+                    : '开启 5 分钟限时冲榜'
+                }
                 onPress={() => {
                   if (sprint?.sprint != null) {
                     onOpenSprintQuiz(sprint.sprint.id);
@@ -645,21 +653,23 @@ export function ClubTabView({
           )}
         </View>
 
-        {/* 展台调试与探针（默认折叠） */}
-        <DevProbeSection
-          clubUnread={clubUnread}
-          onToggleUnread={onToggleUnread}
-          threeKeyNav={threeKeyNav}
-          onToggleThreeKey={onToggleThreeKey}
-          onOpenWelcome={onOpenWelcome}
-          forceReducedMotion={forceReducedMotion}
-          onToggleReducedMotion={onToggleReducedMotion}
-          onPoke={onPoke}
-          bottomInset={bottomInset}
-          bootValue={bootValue}
-          sqliteValue={sqliteValue}
-          {...(probeLinks !== undefined ? { probeLinks } : {})}
-        />
+        {/* 展台调试与探针（默认折叠；正式包整块不渲染） */}
+        {shouldRenderDevProbe(__DEV__) ? (
+          <DevProbeSection
+            clubUnread={clubUnread}
+            onToggleUnread={onToggleUnread}
+            threeKeyNav={threeKeyNav}
+            onToggleThreeKey={onToggleThreeKey}
+            onOpenWelcome={onOpenWelcome}
+            forceReducedMotion={forceReducedMotion}
+            onToggleReducedMotion={onToggleReducedMotion}
+            onPoke={onPoke}
+            bottomInset={bottomInset}
+            bootValue={bootValue}
+            sqliteValue={sqliteValue}
+            {...(probeLinks !== undefined ? { probeLinks } : {})}
+          />
+        ) : null}
       </ScrollView>
     </SplitScreen>
   );

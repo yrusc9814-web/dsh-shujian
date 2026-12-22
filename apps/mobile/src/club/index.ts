@@ -24,6 +24,7 @@ export {
   describeRateLock,
   describeJoinQueueCopy,
   describeClubApiError,
+  describeJoinError,
   formatInviteExpiry,
   formatTransferCodeHint,
   CLUB_MEMBER_LIMIT,
@@ -33,11 +34,15 @@ export {
   describeInlineConfirmLabel,
   describeLogoutAllLabel,
   formatDeviceShortCode,
+  shouldRenderDevProbe,
+  buildSprintInProgressCopy,
 } from './view-model';
 
 export type {
   RateLockView,
   ClubErrorLike,
+  JoinErrorField,
+  JoinErrorView,
   ClubMemberRoleLabel,
   ClubAdminMemberInput,
   ClubAdminInviteInput,
@@ -45,6 +50,7 @@ export type {
   ClubAdminMemberView,
   ClubAdminInviteView,
   ClubAdminOverviewView,
+  SprintInProgressCopy,
 } from './view-model';
 
 export {
@@ -72,7 +78,7 @@ export type {
   UseClubTabOptions,
 } from './use-club-tab';
 export { SprintQuizOverlay } from './SprintQuizOverlay';
-export type { SprintQuizOverlayProps } from './SprintQuizOverlay';
+export type { SprintQuizOverlayHandle, SprintQuizOverlayProps } from './SprintQuizOverlay';
 export {
   buildSprintCardView,
   buildSprintQuestionOptions,

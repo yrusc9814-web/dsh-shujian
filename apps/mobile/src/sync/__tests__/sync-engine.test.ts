@@ -235,7 +235,26 @@ describe('① sync_outbox 全程 0 物理删行 + 私密保护 + 归一写回', 
         localDate: LOCAL_DATE,
         nowMs: now.value,
       });
-      expect(saved.sharedToClub).toBe(true);
+      // 源头防线（T-M5-UX1 / 高频-1）：本地书上 sharedToClub: true 不得落库。
+      expect(saved.sharedToClub).toBe(false);
+      // 模拟修复前留下的历史脏数据：本地行与 outbox payload 都停在 true，同步层必须兜底归一。
+      await driver.withTransaction(async (tx) => {
+        await tx.run('UPDATE highlights SET shared_to_club = 1 WHERE id = ?', [saved.highlightId]);
+        await tx.run('UPDATE sync_outbox SET payload_json = ? WHERE client_event_id = ?', [
+          JSON.stringify({
+            ...JSON.parse(
+              (
+                await tx.getFirst<{ payload_json: string }>(
+                  'SELECT payload_json FROM sync_outbox WHERE client_event_id = ?',
+                  [saved.clientEventId],
+                )
+              )?.payload_json ?? '{}',
+            ),
+            sharedToClub: true,
+          }),
+          saved.clientEventId,
+        ]);
+      });
       // 手工补一条 sharedToClub=true 的 action_checkin（模拟历史载荷）。
       await writeBookActionCheckin(driver, '本地打卡', { localDate: LOCAL_DATE, nowMs: now.value });
 
@@ -254,6 +273,12 @@ describe('① sync_outbox 全程 0 物理删行 + 私密保护 + 归一写回', 
         const payload = JSON.parse(row.payload_json) as { sharedToClub?: unknown };
         expect(payload.sharedToClub).toBe(false);
       }
+      // 本地业务行与云端一致：不再出现「界面显示已共享、云端全是 false」。
+      const localRow = await driver.getFirst<{ shared_to_club: number }>(
+        'SELECT shared_to_club FROM highlights WHERE id = ?',
+        [saved.highlightId],
+      );
+      expect(localRow?.shared_to_club).toBe(0);
     } finally {
       await driver.close();
     }

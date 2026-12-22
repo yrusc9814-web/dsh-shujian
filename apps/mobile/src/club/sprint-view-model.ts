@@ -95,6 +95,191 @@ export function computeSprintRemainingSeconds(
   return Math.max(0, Math.ceil(remainingMs / MS_PER_SECOND));
 }
 
+/**
+ * 冲榜倒计时展示口径（可用性修复 阻断-1 / 小问题-3）。
+ *
+ * 服务端 `deadlineMs` 含 30 秒宽限期（`@glint/core` 的 `SPRINT_GRACE_SECONDS`），
+ * 直接展示会让 UI 从 05:15 起跳、并在「看似还有 30 秒」时已判超时。
+ * 本函数把展示值扣除宽限期并钳制到答题时长上限 `baseSeconds`（300），
+ * 所以刚进入显示 05:00；宽限期尾部显示 00:00 但实际剩余仍 > 0。
+ *
+ * 交卷 / 超时判定必须仍用 `computeSprintRemainingSeconds`（含宽限的服务端口径），
+ * 本函数只用于展示。非法输入一律回落 0。
+ */
+export function computeSprintDisplayRemainingSeconds(
+  deadlineMs: number,
+  serverNowMs: number,
+  elapsedSinceFetchMs: number,
+  graceSeconds: number,
+  baseSeconds: number,
+): number {
+  const serverRemaining = computeSprintRemainingSeconds(deadlineMs, serverNowMs, elapsedSinceFetchMs);
+  if (!Number.isFinite(graceSeconds) || !Number.isFinite(baseSeconds)) {
+    // 宽限 / 上限参数非法：直接按 0 处理（绝不展示无口径的倒计时）。
+    return 0;
+  }
+  const grace = graceSeconds > 0 ? Math.floor(graceSeconds) : 0;
+  const base = baseSeconds > 0 ? Math.floor(baseSeconds) : 0;
+  return Math.min(base, Math.max(0, serverRemaining - grace));
+}
+
+/** 答题层左上返回 / 宿主物理返回的处置动作（阻断-1 确认层决策）。 */
+export type SprintExitAction = 'show_confirm' | 'dismiss_confirm' | 'close';
+
+/**
+ * 冲榜赛中途离开的决策纯函数。
+ *
+ * - 答题中且确认层未开：打开确认（`show_confirm`）；
+ * - 答题中且确认层已开：收起确认（`dismiss_confirm`）；
+ * - 其余阶段（加载 / 交卷 / 结果 / 错误）：直接交给宿主关闭（`close`）。
+ */
+export function resolveSprintExitAction(input: {
+  readonly quizActive: boolean;
+  readonly confirmOpen: boolean;
+}): SprintExitAction {
+  if (!input.quizActive) {
+    return 'close';
+  }
+  return input.confirmOpen ? 'dismiss_confirm' : 'show_confirm';
+}
+
+/** 冲榜赛本机答题草稿（落 `app_meta`，强杀 / 中途离开后可恢复）。 */
+export interface SprintQuizAnswerDraftEntry {
+  readonly questionId: string;
+  readonly selectedOptionIndex?: number;
+  readonly selectedBoolean?: boolean;
+}
+
+/** 冲榜赛本机答题草稿的持久化形状。 */
+export interface SprintQuizDraft {
+  readonly sprintId: string;
+  readonly answers: readonly SprintQuizAnswerDraftEntry[];
+  readonly index: number;
+  readonly updatedAtMs: number;
+}
+
+/** 草稿里单条答案的最小校验（选项序号非负整数 / 布尔）。 */
+function isDraftEntryValid(entry: unknown): entry is SprintQuizAnswerDraftEntry {
+  if (typeof entry !== 'object' || entry === null) {
+    return false;
+  }
+  const record = entry as Record<string, unknown>;
+  if (typeof record.questionId !== 'string' || record.questionId.length === 0) {
+    return false;
+  }
+  const option = record.selectedOptionIndex;
+  const bool = record.selectedBoolean;
+  if (option !== undefined && (typeof option !== 'number' || !Number.isInteger(option) || option < 0)) {
+    return false;
+  }
+  if (bool !== undefined && typeof bool !== 'boolean') {
+    return false;
+  }
+  if (option === undefined && bool === undefined) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * 草稿 → JSON 字符串。非法字段被安全化（不整体拒绝）；空草稿（无答案）
+ * 返回空串，读取侧把空串当「无草稿」。
+ */
+export function serializeSprintQuizDraft(draft: SprintQuizDraft): string {
+  if (typeof draft.sprintId !== 'string' || draft.sprintId.length === 0) {
+    return '';
+  }
+  const validAnswers = draft.answers.filter(isDraftEntryValid);
+  if (validAnswers.length === 0) {
+    return '';
+  }
+  const clean: SprintQuizDraft = {
+    sprintId: draft.sprintId,
+    answers: validAnswers,
+    index: Number.isInteger(draft.index) && draft.index >= 0 ? draft.index : 0,
+    updatedAtMs: Number.isFinite(draft.updatedAtMs) ? draft.updatedAtMs : 0,
+  };
+  try {
+    return JSON.stringify(clean);
+  } catch {
+    return '';
+  }
+}
+
+/** 反序列化草稿；空串 / 坏 JSON / 结构不合法一律返回 null（绝不抛错打断答题）。 */
+export function deserializeSprintQuizDraft(raw: string | null | undefined): SprintQuizDraft | null {
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== 'object' || parsed === null) {
+    return null;
+  }
+  const record = parsed as Record<string, unknown>;
+  if (typeof record.sprintId !== 'string' || record.sprintId.length === 0) {
+    return null;
+  }
+  if (!Array.isArray(record.answers)) {
+    return null;
+  }
+  const answers = record.answers.filter(isDraftEntryValid);
+  if (answers.length === 0) {
+    return null;
+  }
+  const index =
+    typeof record.index === 'number' && Number.isInteger(record.index) && record.index >= 0
+      ? record.index
+      : 0;
+  const updatedAtMs =
+    typeof record.updatedAtMs === 'number' && Number.isFinite(record.updatedAtMs)
+      ? record.updatedAtMs
+      : 0;
+  return { sprintId: record.sprintId, answers, index, updatedAtMs };
+}
+
+/**
+ * 恢复前按当前题目过滤草稿：
+ * - `sprintId` 不符返回 null（绝不串场）；
+ * - 草稿里 questionId 不在当前题目中的条目被丢弃，`index` 钳制到当前题数内；
+ * - 全部条目被过滤后返回 null。
+ */
+export function restoreSprintQuizDraft(
+  draft: SprintQuizDraft | null,
+  input: { readonly sprintId: string; readonly questions: readonly { readonly id: string }[] },
+): SprintQuizDraft | null {
+  if (draft === null || draft.sprintId !== input.sprintId) {
+    return null;
+  }
+  const knownIds = new Set(input.questions.map((question) => question.id));
+  const answers = draft.answers.filter((entry) => knownIds.has(entry.questionId));
+  if (answers.length === 0 || input.questions.length === 0) {
+    return null;
+  }
+  return {
+    sprintId: draft.sprintId,
+    answers,
+    index: Math.min(Math.max(0, draft.index), input.questions.length - 1),
+    updatedAtMs: draft.updatedAtMs,
+  };
+}
+
+/**
+ * 结果页「不计入排行」的固定文案（阻断-1 超时成绩页）：中途离开 / 超时都走这句，
+ * 明确「这次不计入排行，只算练习」。一人一场规则不变，不加重考入口。
+ */
+export const SPRINT_INELIGIBLE_RESULT_COPY =
+  '中途离开，时间到了，这次不计入排行，只算练习' as const;
+
+
 /** 把剩余秒数格式化为 `mm:ss`。 */
 export function formatSprintCountdown(totalSeconds: number): string {
   const safe = Number.isFinite(totalSeconds) ? Math.max(0, Math.floor(totalSeconds)) : 0;
@@ -265,6 +450,38 @@ export function countAnsweredQuestions(
   answers: ReadonlyMap<string, { readonly selectedOptionIndex?: number; readonly selectedBoolean?: boolean }>,
 ): number {
   return answers.size;
+}
+
+/**
+ * 同步写入一道题的答案，返回**新 Map**（不改原 Map）。
+ *
+ * 答题层必须在调用 `setAnswers` 之前用它算好下一帧，再把同一份 Map 交给草稿
+ * 持久化：React 的 `setState` updater 可能延后执行，若落盘时再读 ref 会漏掉
+ * 用户最后一次选择（离开 / 强杀后少一题）。
+ */
+export function applySprintAnswer<T extends {
+  readonly selectedOptionIndex?: number;
+  readonly selectedBoolean?: boolean;
+}>(
+  answers: ReadonlyMap<string, T>,
+  question: Pick<SprintQuestion, 'id' | 'type'>,
+  option: { readonly selectedOptionIndex?: number; readonly selectedBoolean?: boolean },
+): ReadonlyMap<string, T> {
+  const next = new Map<string, T>(answers);
+  if (question.type === 'single_choice') {
+    next.set(question.id, { selectedOptionIndex: option.selectedOptionIndex } as T);
+  } else {
+    next.set(question.id, { selectedBoolean: option.selectedBoolean } as T);
+  }
+  return next;
+}
+
+/** 上一题 / 下一题的索引步进（钳制在 `[0, questionCount - 1]`）。 */
+export function stepSprintIndex(index: number, delta: number, questionCount: number): number {
+  const last = Math.max(0, questionCount - 1);
+  const safeIndex = Number.isFinite(index) ? Math.floor(index) : 0;
+  const safeDelta = Number.isFinite(delta) ? Math.trunc(delta) : 0;
+  return Math.min(last, Math.max(0, safeIndex + safeDelta));
 }
 
 /** 冲榜赛「我的总分」格式化展示（非负整数）。 */

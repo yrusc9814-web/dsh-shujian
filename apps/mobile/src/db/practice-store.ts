@@ -44,6 +44,8 @@ import type { SqliteDriver, SqliteTransactionExecutor } from './driver';
 import type { LibraryBookKind } from './library-store';
 import { executeAtomicSyncWrite, generateUuidV4 } from './outbox';
 import {
+  isDrillAnswerKey,
+  isDrillSnapshot,
   practiceAnswerKey,
   type PracticeCardItem,
   type PracticeEvidenceAnchor,
@@ -871,6 +873,9 @@ function isGradeableRow(row: QuestionRow): boolean {
  * `dueOnly === true`（错题复习队列专用）：只取「到期错题 ∩ 当前可练题池」，
  * 来源全部为 `due`，按到期日 + 复合键升序；绝不补新题 / 温习题，
  * 交集为空即返回空组卷（调用方据此返回 null，UI 展示「今日已复习完」）。
+ *
+ * `drill === true`（「现在练一遍」练习模式）：只取 `seedQuestions` 点名的题，
+ * 来源全部为 `drill`，不读历史、不补任何题、不受 `limit` 截断。
  */
 async function composePracticeSession(
   executor: SqliteTransactionExecutor,
@@ -880,6 +885,7 @@ async function composePracticeSession(
     readonly seedQuestions: readonly PracticeQuestionKey[];
     readonly limit: number;
     readonly dueOnly: boolean;
+    readonly drill: boolean;
   },
 ): Promise<ComposeResult> {
   const pool = await readPracticePool(executor, input.scopeBookId);
@@ -895,6 +901,28 @@ async function composePracticeSession(
     }
     byComposite.set(entry.composite, entry);
     poolOrder.set(entry.composite, index);
+  }
+  if (input.drill) {
+    // 练习模式：只练调用方点名的那几道题，**不补新题 / 不补到期错题 / 不补温习**，
+    // 也不受 `limit` 截断（用户点几道就练几道）；来源一律标成 `drill`。
+    const drillPicked: { item: PoolQuestion; source: PracticeQuestionSource }[] = [];
+    const seen = new Set<string>();
+    for (const seed of input.seedQuestions) {
+      if (!isComposableId(seed.bookId) || !isComposableId(seed.questionId)) {
+        continue;
+      }
+      const composite = compositeKey(seed.bookId, seed.questionId);
+      if (seen.has(composite)) {
+        continue;
+      }
+      const item = byComposite.get(composite);
+      if (item === undefined) {
+        continue;
+      }
+      seen.add(composite);
+      drillPicked.push({ item, source: 'drill' });
+    }
+    return { picked: drillPicked };
   }
   const history = await readAttemptHistory(executor);
   const dueItems = getDueReviewItems([...history.states.values()], input.localDate);
@@ -1047,7 +1075,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function isSourceValue(value: unknown): value is PracticeQuestionSource {
-  return value === 'seed' || value === 'due' || value === 'new' || value === 'extra';
+  return (
+    value === 'seed' ||
+    value === 'due' ||
+    value === 'new' ||
+    value === 'extra' ||
+    value === 'drill'
+  );
 }
 
 /** 严格校验并解析快照 JSON；任何脏值一律丢弃返回 null。 */
@@ -1559,6 +1593,14 @@ export interface LoadOrStartPracticeOptions {
   readonly seedQuestions?: readonly PracticeQuestionKey[];
   /** true = 错题复习队列专用：只取到期错题，跳过会话恢复且不补新题。 */
   readonly dueOnly?: boolean;
+  /**
+   * true = 「现在练一遍」练习模式：只练 `seedQuestions` 点名的题，
+   * 来源一律标成 `drill`；跳过会话恢复、不补任何题。
+   *
+   * 练习模式下的作答**不写 `quiz_attempts`、不入队 `quiz_attempt`、不改复习排期**，
+   * 见 `submitObjectiveAttempt` / `submitSubjectiveAttempt`。
+   */
+  readonly drill?: boolean;
   readonly limit?: number;
   readonly nowMs?: number;
   /**
@@ -1745,7 +1787,8 @@ export async function restorePracticeSession(
   options: RestorePracticeSessionOptions = {},
 ): Promise<PracticeSession | null> {
   const existing = await loadPracticeSessionSnapshot(driver);
-  if (existing === null || existing.completed) {
+  // 练习模式是只属于本轮的临时会话：重启后绝不把它当成可恢复的普通会话。
+  if (existing === null || existing.completed || isDrillSnapshot(existing)) {
     return null;
   }
   const rows = await readSessionQuestions(driver, existing.items);
@@ -1784,6 +1827,8 @@ export async function restorePracticeSession(
  * - 否则若存在未完成会话、作用域一致且所有题仍有效，100% 原样恢复
  *   （`sessionId` / 题序 / `currentIndex` / `answers` / `draftTexts`）；
  * - `dueOnly` 只取到期错题交集，交集为空返回 null（UI 展示「今日已复习完」）；
+ * - `drill` 只取 `seedQuestions` 点名的题（来源全为 `drill`），点名的题都不可练时
+ *   返回 null；练习模式同样跳过会话恢复；
  * - 题池为空返回 null（UI 展示清晰空状态），不覆盖既有会话。
  */
 export async function loadOrStartPracticeSession(
@@ -1803,14 +1848,17 @@ export async function loadOrStartPracticeSession(
     scopeBookId !== null && scopeBookId.length > 0 ? scopeBookId : null;
   const seeds = options.seedQuestions ?? [];
   const dueOnly = options.dueOnly === true;
+  const drill = options.drill === true;
   const limit = options.limit ?? DEFAULT_PRACTICE_LIMIT;
   const nowMs = options.nowMs ?? Date.now();
 
-  if (!dueOnly && options.forceNew !== true && seeds.length === 0) {
+  if (!dueOnly && !drill && options.forceNew !== true && seeds.length === 0) {
     const existing = await loadPracticeSessionSnapshot(driver);
     if (
       existing !== null &&
       !existing.completed &&
+      // 练习模式是只属于本轮的临时会话：重启后绝不把它当成可恢复的普通会话。
+      !isDrillSnapshot(existing) &&
       existing.scopeBookId === normalizedScope
     ) {
       const rows = await readSessionQuestions(driver, existing.items);
@@ -1846,6 +1894,7 @@ export async function loadOrStartPracticeSession(
     seedQuestions: seeds,
     limit,
     dueOnly,
+    drill,
   });
   if (composed.picked.length === 0) {
     return null;
@@ -1861,9 +1910,12 @@ export async function loadOrStartPracticeSession(
   }
   // M3.5-D / C-B01：热升级重抽 / 切换会话时，把未变题已落盘的主观草稿带入新快照。
   // 签名不一致的旧草稿自动忽略并清理，绝不串题；未抽进本轮的草稿仍安全留在持久表里。
-  const previousRaw = await readAppMeta(driver, APP_META_KEYS.practiceQuestionDrafts);
+  // 练习模式（drill）**绝不**读写持久草稿表：练习只属于这一轮，不带走也不清理任何历史草稿。
+  const previousRaw = drill
+    ? null
+    : await readAppMeta(driver, APP_META_KEYS.practiceQuestionDrafts);
   const persistedDrafts = parsePersistedQuestionDrafts(previousRaw);
-  const previousSnapshot = await loadPracticeSessionSnapshot(driver);
+  const previousSnapshot = drill ? null : await loadPracticeSessionSnapshot(driver);
   const previousDraftTexts = previousSnapshot?.draftTexts ?? {};
   const rowByAnswerKey = new Map<string, QuestionRow>();
   for (const entry of composed.picked) {
@@ -1873,7 +1925,7 @@ export async function loadOrStartPracticeSession(
     );
   }
   let persistedChanged = false;
-  if (Object.keys(previousDraftTexts).length > 0 && previousSnapshot !== null) {
+  if (!drill && Object.keys(previousDraftTexts).length > 0 && previousSnapshot !== null) {
     for (const [answerKey, text] of Object.entries(previousDraftTexts)) {
       const trimmed = text.trim();
       if (trimmed.length === 0 || persistedDrafts[answerKey] !== undefined) {
@@ -1901,19 +1953,22 @@ export async function loadOrStartPracticeSession(
     }
   }
   const draftTexts: Record<string, string> = {};
-  for (const [answerKey, draft] of Object.entries(persistedDrafts)) {
-    const signature = itemSignatures[answerKey];
-    if (signature === undefined) {
-      // 本轮没抽到该题：草稿留在持久表里，下次抽到自动恢复。
-      continue;
+  // 练习模式（drill）：本轮快照不带任何持久草稿（不带入、不清理持久表）。
+  if (!drill) {
+    for (const [answerKey, draft] of Object.entries(persistedDrafts)) {
+      const signature = itemSignatures[answerKey];
+      if (signature === undefined) {
+        // 本轮没抽到该题：草稿留在持久表里，下次抽到自动恢复。
+        continue;
+      }
+      if (signature !== draft.signature) {
+        // 判分内容已改写：旧草稿自动清理，绝不串题。
+        delete persistedDrafts[answerKey];
+        persistedChanged = true;
+        continue;
+      }
+      draftTexts[answerKey] = draft.text;
     }
-    if (signature !== draft.signature) {
-      // 判分内容已改写：旧草稿自动清理，绝不串题。
-      delete persistedDrafts[answerKey];
-      persistedChanged = true;
-      continue;
-    }
-    draftTexts[answerKey] = draft.text;
   }
   const snapshot: PracticeSessionSnapshot = {
     sessionId: generateUuidV4(),
@@ -2080,6 +2135,10 @@ export function gradeObjectiveAnswer(
  *
  * 幂等：同一会话内该题已有作答记录时直接返回既有判分结果，
  * 绝不重复入队 `quiz_attempt`、绝不重复插入 `quiz_attempts`。
+ *
+ * 练习模式（该题来源为 `drill`）：只更新会话快照与本地判分，
+ * **不 INSERT `quiz_attempts`、不入队 `quiz_attempt`、不写 / 不清持久草稿**，
+ * `isNewMistake` 恒为 false —— 因此绝不改复习排期、绝不加积分、绝不产生云端事件。
  */
 export async function submitObjectiveAttempt(
   driver: SqliteDriver,
@@ -2143,46 +2202,58 @@ export async function submitObjectiveAttempt(
         selectedOptionIndex: input.selectedOptionIndex ?? null,
         selectedBoolean: input.selectedBoolean ?? null,
       });
-      const history = await readSingleAttemptHistory(tx, input.bookId, input.questionId);
-      const isNewMistake = !graded.isCorrect && !history.wrongBefore;
-      const { event, localSeq } = await enqueueSyncEvent({
-        type: 'quiz_attempt',
-        localDate: input.localDate,
-        payload: {
-          bookId: input.bookId,
-          questionId: input.questionId,
-          questionType: question.type,
-          status: 'graded',
-          isCorrect: graded.isCorrect,
-          aiScore: null,
-          selfRatedMastered: false,
-        },
-      });
-      await tx.run(
-        `INSERT INTO quiz_attempts (
-           client_event_id, local_seq, server_seq, book_id, question_id, question_type,
-           status, is_correct, selected_option_index, selected_boolean, user_answer_text,
-           ai_score, ai_feedback, self_rated_mastered, answered_local_date, scoring_date,
-           historical, created_at_ms
-         ) VALUES (?, ?, NULL, ?, ?, ?, 'graded', ?, ?, ?, NULL, NULL, NULL, 0, ?, NULL, 0, ?)`,
-        [
-          event.clientEventId,
-          localSeq,
-          input.bookId,
-          input.questionId,
-          question.type,
-          graded.isCorrect ? 1 : 0,
-          graded.selectedOptionIndex,
-          graded.selectedBoolean === null ? null : graded.selectedBoolean ? 1 : 0,
-          input.localDate,
-          nowMs,
-        ],
-      );
+      // 练习模式判定只看本轮快照里这道题的来源；旧快照 / 普通练习一律按非练习处理。
+      const drill = isDrillAnswerKey(activeSnapshot, answerKey);
+      const isNewMistake = drill
+        ? false
+        : !(await readSingleAttemptHistory(tx, input.bookId, input.questionId)).wrongBefore &&
+          !graded.isCorrect;
+      let clientEventId: string;
+      if (drill) {
+        // 练习模式：零业务副作用 —— 不入队 quiz_attempt、不 INSERT quiz_attempts。
+        // 快照里的 clientEventId 只是本轮作答的本地唯一标识，不对应任何 outbox 行。
+        clientEventId = generateUuidV4();
+      } else {
+        const { event, localSeq } = await enqueueSyncEvent({
+          type: 'quiz_attempt',
+          localDate: input.localDate,
+          payload: {
+            bookId: input.bookId,
+            questionId: input.questionId,
+            questionType: question.type,
+            status: 'graded',
+            isCorrect: graded.isCorrect,
+            aiScore: null,
+            selfRatedMastered: false,
+          },
+        });
+        clientEventId = event.clientEventId;
+        await tx.run(
+          `INSERT INTO quiz_attempts (
+             client_event_id, local_seq, server_seq, book_id, question_id, question_type,
+             status, is_correct, selected_option_index, selected_boolean, user_answer_text,
+             ai_score, ai_feedback, self_rated_mastered, answered_local_date, scoring_date,
+             historical, created_at_ms
+           ) VALUES (?, ?, NULL, ?, ?, ?, 'graded', ?, ?, ?, NULL, NULL, NULL, 0, ?, NULL, 0, ?)`,
+          [
+            event.clientEventId,
+            localSeq,
+            input.bookId,
+            input.questionId,
+            question.type,
+            graded.isCorrect ? 1 : 0,
+            graded.selectedOptionIndex,
+            graded.selectedBoolean === null ? null : graded.selectedBoolean ? 1 : 0,
+            input.localDate,
+            nowMs,
+          ],
+        );
+      }
       const answer: PracticeSessionAnswer = {
         selectedOptionIndex: graded.selectedOptionIndex,
         selectedBoolean: graded.selectedBoolean,
         isCorrect: graded.isCorrect,
-        clientEventId: event.clientEventId,
+        clientEventId,
         answeredAtMs: nowMs,
         isNewMistake,
         userAnswerText: null,
@@ -2198,7 +2269,10 @@ export async function submitObjectiveAttempt(
       };
       await writePracticeSessionSnapshot(tx, next, nowMs);
       // 判分落盘即清掉该题持久草稿（与快照 `draftTexts` 同事务）。
-      await deletePersistedQuestionDraft(tx, answerKey, nowMs);
+      // 练习模式绝不触碰持久草稿表：那属于真实的练习记录，不属于这一轮练习。
+      if (!drill) {
+        await deletePersistedQuestionDraft(tx, answerKey, nowMs);
+      }
       return { answer, alreadyAnswered: false, snapshot: next, question };
     },
     input.nowMs === undefined ? {} : { nowMs: input.nowMs },
@@ -2230,7 +2304,9 @@ export interface SavePracticeDraftInput {
  * - 会话 id 不符 / 题不属于当前会话 → throw（拒绝把草稿写进别的会话）；
  * - 该题已作答 → 原样返回快照（已判分的题不再接受草稿，避免覆盖判分记录）；
  * - `text.trim()` 为空 → 删除该键；否则写入 trim 后文本；
- * - 始终显式写 `draftTexts`（空表写 `{}`），避免 `...snapshot` 残留旧草稿。
+ * - 始终显式写 `draftTexts`（空表写 `{}`），避免 `...snapshot` 残留旧草稿；
+ * - 练习模式（该题来源为 `drill`）只写本轮快照，**绝不**读写持久草稿表：
+ *   练习不带走、也不清理任何真实练习记录里的草稿。
  */
 export async function savePracticeDraft(
   driver: SqliteDriver,
@@ -2258,6 +2334,7 @@ export async function savePracticeDraft(
       // 已作答的题不接受草稿：判分记录是事实，不能被后续输入覆盖。
       return snapshot;
     }
+    const drill = isDrillAnswerKey(snapshot, answerKey);
     const drafts: Record<string, string> = { ...(snapshot.draftTexts ?? {}) };
     const trimmed = input.text.trim();
     if (trimmed.length === 0) {
@@ -2273,6 +2350,10 @@ export async function savePracticeDraft(
       updatedAtMs: nowMs,
     };
     await writePracticeSessionSnapshot(tx, next, nowMs);
+    if (drill) {
+      // 练习模式到此为止：持久草稿表属于真实练习记录，练习绝不触碰。
+      return next;
+    }
     // M3.5-D / C-B01：同步维护持久草稿表（带当前题行内容签名）。
     const persistedRaw = await readAppMeta(tx, APP_META_KEYS.practiceQuestionDrafts);
     const persisted = parsePersistedQuestionDrafts(persistedRaw);
@@ -2382,6 +2463,10 @@ export function formatSubjectiveFeedback(
  * 幂等：同一会话内该题已有作答记录时直接返回既有判分结果，
  * 绝不重复入队 `quiz_attempt`、绝不重复插入 `quiz_attempts`。
  * AI 分必须是 0..10 整数，否则在写库前 throw（事务未开始即拒绝）。
+ *
+ * 练习模式（该题来源为 `drill`）：只更新会话快照与本地判分，
+ * **不 INSERT `quiz_attempts`、不入队 `quiz_attempt`、不写 / 不清持久草稿**，
+ * `isNewMistake` 恒为 false —— 因此绝不改复习排期、绝不加积分、绝不产生云端事件。
  */
 export async function submitSubjectiveAttempt(
   driver: SqliteDriver,
@@ -2491,47 +2576,59 @@ export async function submitSubjectiveAttempt(
       if (existing !== undefined) {
         return { answer: existing, alreadyAnswered: true, snapshot: activeSnapshot, question };
       }
-      const history = await readSingleAttemptHistory(tx, input.bookId, input.questionId);
-      const isNewMistake = !isCorrect && !history.wrongBefore;
-      const { event, localSeq } = await enqueueSyncEvent({
-        type: 'quiz_attempt',
-        localDate: input.localDate,
-        payload: {
-          bookId: input.bookId,
-          questionId: input.questionId,
-          questionType: 'subjective',
-          status: 'graded',
-          isCorrect,
-          aiScore,
-          selfRatedMastered: selfRatedMastered === true,
-        },
-      });
-      await tx.run(
-        `INSERT INTO quiz_attempts (
-           client_event_id, local_seq, server_seq, book_id, question_id, question_type,
-           status, is_correct, selected_option_index, selected_boolean, user_answer_text,
-           ai_score, ai_feedback, self_rated_mastered, answered_local_date, scoring_date,
-           historical, created_at_ms
-         ) VALUES (?, ?, NULL, ?, ?, 'subjective', 'graded', ?, NULL, NULL, ?, ?, ?, ?, ?, NULL, 0, ?)`,
-        [
-          event.clientEventId,
-          localSeq,
-          input.bookId,
-          input.questionId,
-          isCorrect ? 1 : 0,
-          userAnswerText,
-          aiScore,
-          aiFeedback,
-          selfRatedMastered === true ? 1 : 0,
-          input.localDate,
-          nowMs,
-        ],
-      );
+      // 练习模式判定只看本轮快照里这道题的来源；旧快照 / 普通练习一律按非练习处理。
+      const drill = isDrillAnswerKey(activeSnapshot, answerKey);
+      const isNewMistake = drill
+        ? false
+        : !isCorrect &&
+          !(await readSingleAttemptHistory(tx, input.bookId, input.questionId)).wrongBefore;
+      let clientEventId: string;
+      if (drill) {
+        // 练习模式：零业务副作用 —— 不入队 quiz_attempt、不 INSERT quiz_attempts。
+        // 快照里的 clientEventId 只是本轮作答的本地唯一标识，不对应任何 outbox 行。
+        clientEventId = generateUuidV4();
+      } else {
+        const { event, localSeq } = await enqueueSyncEvent({
+          type: 'quiz_attempt',
+          localDate: input.localDate,
+          payload: {
+            bookId: input.bookId,
+            questionId: input.questionId,
+            questionType: 'subjective',
+            status: 'graded',
+            isCorrect,
+            aiScore,
+            selfRatedMastered: selfRatedMastered === true,
+          },
+        });
+        clientEventId = event.clientEventId;
+        await tx.run(
+          `INSERT INTO quiz_attempts (
+             client_event_id, local_seq, server_seq, book_id, question_id, question_type,
+             status, is_correct, selected_option_index, selected_boolean, user_answer_text,
+             ai_score, ai_feedback, self_rated_mastered, answered_local_date, scoring_date,
+             historical, created_at_ms
+           ) VALUES (?, ?, NULL, ?, ?, 'subjective', 'graded', ?, NULL, NULL, ?, ?, ?, ?, ?, NULL, 0, ?)`,
+          [
+            event.clientEventId,
+            localSeq,
+            input.bookId,
+            input.questionId,
+            isCorrect ? 1 : 0,
+            userAnswerText,
+            aiScore,
+            aiFeedback,
+            selfRatedMastered === true ? 1 : 0,
+            input.localDate,
+            nowMs,
+          ],
+        );
+      }
       const answer: PracticeSessionAnswer = {
         selectedOptionIndex: null,
         selectedBoolean: null,
         isCorrect,
-        clientEventId: event.clientEventId,
+        clientEventId,
         answeredAtMs: nowMs,
         isNewMistake,
         userAnswerText,
@@ -2552,7 +2649,10 @@ export async function submitSubjectiveAttempt(
       };
       await writePracticeSessionSnapshot(tx, next, nowMs);
       // M3.5-D / C-B01：判分落盘即从持久草稿表删除该题草稿。
-      await deletePersistedQuestionDraft(tx, answerKey, nowMs);
+      // 练习模式绝不触碰持久草稿表：那属于真实的练习记录，不属于这一轮练习。
+      if (!drill) {
+        await deletePersistedQuestionDraft(tx, answerKey, nowMs);
+      }
       return { answer, alreadyAnswered: false, snapshot: next, question };
     },
     input.nowMs === undefined ? {} : { nowMs: input.nowMs },

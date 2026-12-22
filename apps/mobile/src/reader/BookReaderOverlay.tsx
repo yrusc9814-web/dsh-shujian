@@ -6,7 +6,7 @@
  *   右「目录」与「Aa」；正文上滚绝不与状态栏时间电量撞字；
  * - 正文：`FlatList` 单份渲染（绝不复制成两棵大列表），系统默认无衬线排长正文，
  *   字号 14~28、行高 1.68 倍；章节眉题与标题用衬线；尾行上一章 / 下一章；
- * - 段落操作：轻点 / 长按段落打开底部「段落操作与想法面板」，收藏金句、共享亲友圈、
+ * - 段落操作：轻点 / 长按段落打开底部「段落操作与想法面板」，收藏金句、共享给书友、
  *   写想法、软删除划线全部经 `db/highlight-store` 单事务原子落库；
  * - 批注分桶：同章同哈希的划线精准挂在段落旁；版本升级 / 章节改写的旧划线
  *   自动进「本章批注汇总」，绝不跑全文搜索、绝不错位挂段；
@@ -118,6 +118,7 @@ import {
   type ReaderParagraphTarget,
   type ReaderPeerNoteItem,
 } from './reader-panels';
+import { resolveShareAvailability, SHARE_COPY } from './share-state';
 import { reconcileParagraphTargetAfterReload } from './reader-note-draft';
 import { shouldFlushReadingSeconds, listPendingSecondsBuckets, shouldRolloverReadingDate } from './reader-timer';
 
@@ -169,8 +170,16 @@ export interface BookReaderOverlayProps {
   readonly onPanelChange?: (open: boolean) => void;
   /** 划线 / 想法变更后回调（宿主刷新单书主页「划线数」）。 */
   readonly onHighlightsChanged?: () => void;
-  /** 共享到书院亲友圈保存后回调（宿主非阻塞触发一次后台同步）。 */
+  /** 共享给书友保存后回调（宿主非阻塞触发一次后台同步）。 */
   readonly onSharedToClubChanged?: () => void;
+  /**
+   * 当前是否已加入书院且登录有效（T-M5-UX1 / 高频-1）。
+   *
+   * 宿主应传 `library.hasClubSession`。缺省 `false`：段落面板的「共享给书友」开关置灰不可点，
+   * 并提示「加入书院后才能共享」。只有该值为 `true` 且这本书绑定了书包（`session.packId` 非空）
+   * 时才允许共享——保证界面显示的共享状态与本地库、实际同步出去的值一致。
+   */
+  readonly hasClubSession?: boolean;
   /**
    * VAN-243：伴读抽屉「去设置」的宿主承接口。
    *
@@ -323,6 +332,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       onPanelChange,
       onHighlightsChanged,
       onSharedToClubChanged,
+      hasClubSession = false,
       onNavigateToSettings,
       paused = false,
     },
@@ -722,6 +732,15 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
     }, [reloadChapterNotes]);
 
     /* ---------------- 段落划线操作（全部经原子服务层） ---------------- */
+    /**
+     * 这本书现在能不能共享给书友：已加入书院 + 绑定了书包。
+     * 与 `share-state` 的纯函数共用同一口径，段落面板的置灰状态和落库守卫都从这里取。
+     */
+    const shareAvailability = useMemo(
+      () => resolveShareAvailability({ hasClubSession, packId: session.packId }),
+      [hasClubSession, session.packId],
+    );
+
     const applyHighlight = useCallback(
       async (input: {
         readonly isFavorite: boolean;
@@ -746,7 +765,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
         }
         setHighlightBusy(true);
         try {
-          await upsertParagraphHighlight(driver, {
+          const saved = await upsertParagraphHighlight(driver, {
             bookId: session.bookId,
             chapterIndex: target.chapterIndex,
             paragraphIndex: target.paragraphIndex,
@@ -759,7 +778,9 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
             nowMs: Date.now(),
           });
           await reloadChapterNotes();
-          if (input.sharedToClub) {
+          // 以**实际落库值**为准：纯本地书会被数据层强制归零，绝不能因为
+          // 调用方传了 true 就去触发一次「共享成功」的后台同步（高频-1）。
+          if (input.sharedToClub === true && saved.sharedToClub) {
             onSharedToClubChanged?.();
             void reloadPeerHighlights();
           }
@@ -852,10 +873,18 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       reloadChapterNotes,
     ]);
 
-    /** 共享到亲友圈：开关直接落库；未划线时顺手建一条划线条目（不改任何批注槽位）。 */
+    /** 共享给书友：开关直接落库；未划线时顺手建一条划线条目（不改任何批注槽位）。 */
     const handleToggleShared = useCallback(() => {
       const target = paragraphTarget;
-      if (target === null) {
+      if (target === null || highlightBusy || isPreview) {
+        return;
+      }
+      // 与面板的置灰状态同一口径：不能共享时即使在途状态变化也不落库。
+      if (!shareAvailability.canShare) {
+        showPillToast({
+          message: shareAvailability.reason === 'local_book' ? SHARE_COPY.disabledLocalBook : SHARE_COPY.disabledNoClub,
+          kind: 'poke',
+        });
         return;
       }
       const nextShared = !(target.highlight?.sharedToClub ?? false);
@@ -867,11 +896,11 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
           return;
         }
         showPillToast({
-          message: nextShared ? '已共享到书院亲友圈' : '已收回亲友圈共享',
+          message: nextShared ? SHARE_COPY.toastOn : SHARE_COPY.toastOff,
           kind: nextShared ? 'checkin' : 'poke',
         });
       });
-    }, [applyHighlight, paragraphTarget]);
+    }, [applyHighlight, highlightBusy, isPreview, paragraphTarget, shareAvailability]);
 
     /** 保存想法：空白即清空既有想法（划线保留）；全新且空想法不会凭空建划线。 */
     const handleSaveNote = useCallback(
@@ -1953,7 +1982,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
               >
                 <SansText style={[styles.noteEyebrow, { color: paperTheme.ink2 }]}>
                   {highlight.isFavorite ? '我的想法 · 已收藏' : '我的想法'}
-                  {highlight.sharedToClub ? ' · 已共享书院' : ''}
+                  {highlight.sharedToClub ? ` · ${SHARE_COPY.tagOn}` : ''}
                 </SansText>
                 <SansText
                   style={[styles.noteText, { color: paperTheme.ink }]}
@@ -2568,6 +2597,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
                 insetsBottom={insets.bottom}
                 target={paragraphTarget}
                 busy={highlightBusy || chapterNotesStatus === 'loading'}
+                shareAvailability={shareAvailability}
                 onToggleFavorite={handleToggleFavorite}
                 onToggleShared={handleToggleShared}
                 onSaveNote={handleSaveNote}

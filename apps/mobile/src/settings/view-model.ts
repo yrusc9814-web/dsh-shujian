@@ -194,3 +194,161 @@ export function describeClubSyncStatusLine(status: {
   }
   return `已绑定书院 · ${describeClubRoleLabel(status.member.role)}`;
 }
+
+// ---------------------------------------------------------------------------
+// 加入书院表单校验与键盘适配（可用性修复 T-M5-UX1）
+// ---------------------------------------------------------------------------
+
+/** 昵称最大码点数（UI 计数与服务端校验共用同一口径）。 */
+export const JOIN_NAME_MAX_CODE_POINTS = 20;
+
+/** 键盘行 key（设置页同步状态区展示的三行）。 */
+export const SETTINGS_SYNC_ROW_KEYS = Object.freeze(['mode', 'queue', 'device'] as const);
+
+export type SettingsSyncRowKey = (typeof SETTINGS_SYNC_ROW_KEYS)[number];
+
+/** 同步状态区三行标签（title 全页唯一，书院卡不再重复展示）。 */
+export const SETTINGS_SYNC_ROW_TITLES: Readonly<
+  Record<SettingsSyncRowKey, string>
+> = Object.freeze({
+  mode: '同步模式',
+  queue: '待同步队列',
+  device: '本机设备',
+});
+
+/**
+ * 构建同步状态区三行：key 唯一、title 唯一。
+ *
+ * 待同步队列 / 本机设备只在同步状态区出现一次，绑定态书院卡不再重复。
+ */
+export function buildSettingsSyncRows(input: {
+  readonly modeLabel: string;
+  readonly queueLabel: string;
+  readonly deviceShortId: string;
+}): readonly {
+  readonly key: SettingsSyncRowKey;
+  readonly title: string;
+  readonly meta: string;
+}[] {
+  const metas: Readonly<Record<SettingsSyncRowKey, string>> = {
+    mode: input.modeLabel,
+    queue: input.queueLabel,
+    device: input.deviceShortId,
+  };
+  return SETTINGS_SYNC_ROW_KEYS.map((key) => ({
+    key,
+    title: SETTINGS_SYNC_ROW_TITLES[key],
+    meta: metas[key],
+  }));
+}
+
+/** 加入书院表单输入草稿。 */
+export interface JoinFormDraft {
+  readonly serverUrl: string;
+  readonly inviteCode: string;
+  readonly name: string;
+}
+
+/** 各字段校验错误（键对应字段，值为人话文案；合法字段不出现）。 */
+export interface JoinFormErrors {
+  readonly serverUrl?: string;
+  readonly inviteCode?: string;
+  readonly name?: string;
+}
+
+/** 昵称码点数（Array.from 按 Unicode 码点计数，emoji 不算半个）。 */
+export function countNameCodePoints(name: string): number {
+  return typeof name === 'string' ? Array.from(name).length : 0;
+}
+
+/** 按码点上限钳制昵称，绝不截出半个 emoji（超长时从尾部丢整码点）。 */
+export function clampNameToCodePointLimit(name: string, limit: number): string {
+  if (typeof name !== 'string' || name.length === 0) {
+    return '';
+  }
+  const points = Array.from(name);
+  return points.length <= limit ? name : points.slice(0, limit).join('');
+}
+
+/** 昵称校验：空报「请填写昵称」，超上限报「昵称最多 20 个字」。 */
+function validateNameDraft(name: string): string | undefined {
+  const trimmed = typeof name === 'string' ? name.trim() : '';
+  if (trimmed.length === 0) {
+    return '请填写昵称';
+  }
+  if (countNameCodePoints(trimmed) > JOIN_NAME_MAX_CODE_POINTS) {
+    return `昵称最多 ${JOIN_NAME_MAX_CODE_POINTS} 个字`;
+  }
+  return undefined;
+}
+
+/** 服务地址校验：http/https + 有主机名。 */
+function validateServerUrlDraft(serverUrl: string): string | undefined {
+  const trimmed = typeof serverUrl === 'string' ? serverUrl.trim() : '';
+  if (trimmed.length === 0) {
+    return '请填写书院服务地址';
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return '书院地址要以 http:// 或 https:// 开头';
+    }
+    if (parsed.hostname.length === 0) {
+      return '书院地址缺少主机名，请核对亲友发来的地址';
+    }
+  } catch {
+    return '书院地址格式不对，请核对亲友发来的地址';
+  }
+  return undefined;
+}
+
+/**
+ * 加入书院表单本地校验：一次把所有错都报出来，不遇错就 return。
+ *
+ * - 地址要求 http/https 且有主机名；
+ * - 邀请码用 `normalizeJoinCodeInput` 归一（8 位、易混淆字符已映射）；
+ * - 昵称码点上限 20。
+ */
+export function validateJoinForm(draft: JoinFormDraft): JoinFormErrors {
+  const errors: {
+    serverUrl?: string;
+    inviteCode?: string;
+    name?: string;
+  } = {};
+  const serverUrlError = validateServerUrlDraft(draft.serverUrl);
+  if (serverUrlError !== undefined) {
+    errors.serverUrl = serverUrlError;
+  }
+  if (normalizeJoinCodeInput(draft.inviteCode) === null) {
+    errors.inviteCode = '请输入 8 位邀请码';
+  }
+  const nameError = validateNameDraft(draft.name);
+  if (nameError !== undefined) {
+    errors.name = nameError;
+  }
+  return errors;
+}
+
+/**
+ * 键盘弹起 / 收起时 ScrollView 底部内边距。
+ *
+ * 键盘高度非法（NaN / 负数 / Infinity）一律回落安全区兜底；
+ * 键盘弹起时按键盘高度 + 16 保障加入按钮完整可见。
+ */
+export function resolveFormBottomPadding(
+  keyboardHeight: number,
+  insetsBottom: number,
+): number {
+  const safeInsets =
+    typeof insetsBottom === 'number' && Number.isFinite(insetsBottom) && insetsBottom >= 0
+      ? insetsBottom
+      : 0;
+  if (
+    typeof keyboardHeight !== 'number' ||
+    !Number.isFinite(keyboardHeight) ||
+    keyboardHeight <= 0
+  ) {
+    return safeInsets + 24;
+  }
+  return Math.round(keyboardHeight) + 16;
+}
