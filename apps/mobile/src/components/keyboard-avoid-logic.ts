@@ -16,15 +16,117 @@ export const KEYBOARD_AVOID_MARGIN_DP = 16;
 /** 聚焦输入框顶边与视口顶部之间默认保留的间距（dp）。 */
 export const KEYBOARD_AVOID_TOP_MARGIN_DP = 8;
 
+/**
+ * 键盘高度不可读时（`keyboardDidShow` 未触发 / height 为 0）的兜底安全线：
+ * 把按钮底边滚到视口上半部（再与「视口底边上半部」取更靠上者）。
+ */
+export const KEYBOARD_FALLBACK_SAFE_RATIO = 0.5;
+
+/** 键盘高度不可读时的兜底底部留白：视口 / 窗口高度（取较大者）的 45%，保证内容仍有足够空间上滚。 */
+export const KEYBOARD_FALLBACK_PADDING_RATIO = 0.45;
+
+/** 小于该值（dp）的键盘高度视为不可信（事件里的 0 或残留脏值）。 */
+const MIN_PLAUSIBLE_KEYBOARD_HEIGHT_DP = 80;
+
 /** 小于该值（dp）视为无需滚动，避免重复调用产生抖动/渲染循环。 */
 const MIN_SCROLL_DELTA_DP = 1;
 
-/** 键盘事件高度净化：非数值 / 非有限 / 负数 → 0，其余四舍五入到整数 dp。 */
+/** 键盘事件 / `Keyboard.metrics()` 的高度净化：非数值 / 非有限 / 负数 → 0，其余四舍五入到整数 dp。 */
 export function normalizeKeyboardHeight(raw: unknown): number {
   if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) {
     return 0;
   }
   return Math.round(raw);
+}
+
+/** 键盘安全线解析入参。坐标均为窗口坐标系下的 dp。 */
+export interface KeyboardSafeTopInput {
+  /** ScrollView 视口顶部在窗口中的 y 坐标。 */
+  readonly viewportTopInWindow: number;
+  /** ScrollView 视口高度。 */
+  readonly viewportHeight: number;
+  /** 键盘事件 / `Keyboard.metrics()` 给出的键盘顶边（`endCoordinates.screenY`）。 */
+  readonly screenY?: number | null;
+  /** 键盘高度（`endCoordinates.height` / `Keyboard.metrics().height`）。 */
+  readonly keyboardHeight?: number | null;
+  /** 系统底部安全区高度（dp），从视口底边反推键盘顶边时扣除。 */
+  readonly bottomInset?: number;
+}
+
+/**
+ * 解析键盘避让的「安全顶边」：返回的 y 与 `computeKeyboardAvoidScrollY` 的
+ * `keyboardTop` 同义（16dp 间距由后者扣除）。
+ *
+ * 不依赖单一来源，也不假设 `keyboardDidShow` 一定触发：
+ * 1. 兜底安全线 = min(视口上半部, 视口底边上半部) —— 即使视口起点较低（页面有
+ *    标题区）或键盘高度完全不可读，按钮也落在常见软键盘之上（屏幕上半部）；
+ * 2. 若 `screenY` 落在视口内，取 `min(兜底安全线, screenY)`；
+ * 3. 若 `keyboardHeight` 合理（≥80dp），按视口底边反推键盘顶边，同样取更靠上者；
+ * 4. 视口非法时返回 null（调用方放弃本次校正）。
+ */
+export function resolveKeyboardSafeTopInWindow(
+  input: KeyboardSafeTopInput,
+): number | null {
+  const { viewportTopInWindow, viewportHeight } = input;
+  if (
+    !isFiniteNumber(viewportTopInWindow) ||
+    !isFiniteNumber(viewportHeight) ||
+    viewportHeight <= 0
+  ) {
+    return null;
+  }
+  const viewportBottom = viewportTopInWindow + viewportHeight;
+  let safeTop = Math.min(
+    viewportTopInWindow + viewportHeight * KEYBOARD_FALLBACK_SAFE_RATIO,
+    viewportBottom * KEYBOARD_FALLBACK_SAFE_RATIO,
+  );
+
+  const screenY = input.screenY;
+  if (
+    isFiniteNumber(screenY) &&
+    screenY > viewportTopInWindow &&
+    screenY < viewportBottom
+  ) {
+    safeTop = Math.min(safeTop, screenY);
+  }
+
+  const height = normalizeKeyboardHeight(input.keyboardHeight);
+  if (height >= MIN_PLAUSIBLE_KEYBOARD_HEIGHT_DP) {
+    const inset = normalizeNonNegative(input.bottomInset, 0);
+    const derivedTop = viewportBottom - height - inset;
+    if (derivedTop > viewportTopInWindow && derivedTop < viewportBottom) {
+      safeTop = Math.min(safeTop, derivedTop);
+    }
+  }
+
+  return safeTop > 0 ? safeTop : null;
+}
+
+/**
+ * 底部留白使用的「有效键盘高度」：
+ * - 真实键盘高度可读（>0）时直接用；
+ * - 不可读（`keyboardDidShow` 未触发 / height=0）时用「视口高度与窗口高度中较大者」的
+ *   45% 保守兜底（视口起点较低时仍能提供足够的上滚空间）；
+ * - 视口 / 窗口也未测量到时返回 0（由调用方原有样式兜底）。
+ */
+export function resolveEffectiveKeyboardHeight(
+  keyboardHeight: unknown,
+  viewportHeight: unknown,
+  windowHeight?: unknown,
+): number {
+  const real = normalizeKeyboardHeight(keyboardHeight);
+  if (real > 0) {
+    return real;
+  }
+  const viewport =
+    isFiniteNumber(viewportHeight) && viewportHeight > 0 ? viewportHeight : 0;
+  const window =
+    isFiniteNumber(windowHeight) && windowHeight > 0 ? windowHeight : 0;
+  const basis = Math.max(viewport, window);
+  if (basis > 0) {
+    return Math.round(basis * KEYBOARD_FALLBACK_PADDING_RATIO);
+  }
+  return 0;
 }
 
 /** 键盘避让偏移计算入参。坐标为同一窗口坐标系下的 dp。 */

@@ -10,8 +10,12 @@ import { describe, expect, it } from 'vitest';
 import {
   KEYBOARD_AVOID_MARGIN_DP,
   KEYBOARD_AVOID_TOP_MARGIN_DP,
+  KEYBOARD_FALLBACK_PADDING_RATIO,
+  KEYBOARD_FALLBACK_SAFE_RATIO,
   computeKeyboardAvoidScrollY,
   normalizeKeyboardHeight,
+  resolveEffectiveKeyboardHeight,
+  resolveKeyboardSafeTopInWindow,
 } from '../components/keyboard-avoid-logic';
 
 function readSource(relativePath: string): string {
@@ -198,12 +202,139 @@ describe('keyboard-avoid-logic', () => {
   });
 });
 
+describe('键盘安全线兜底（不依赖 keyboardDidShow）', () => {
+  it('兜底比例常量：安全线 0.5 视口 / 留白 0.45 视口', () => {
+    expect(KEYBOARD_FALLBACK_SAFE_RATIO).toBe(0.5);
+    expect(KEYBOARD_FALLBACK_PADDING_RATIO).toBe(0.45);
+  });
+
+  it('无键盘事件 / 高度为 0：回落到视口上半部与视口底边上半部中更靠上者', () => {
+    // 视口 100~900：视口上半部 500，视口底边上半部 450 → 取更靠上的 450
+    expect(
+      resolveKeyboardSafeTopInWindow({
+        viewportTopInWindow: 100,
+        viewportHeight: 800,
+      }),
+    ).toBe(450);
+    // 页面有标题区（视口从 300 开始）：视口上半部 600 已接近键盘顶，仍取 450
+    expect(
+      resolveKeyboardSafeTopInWindow({
+        viewportTopInWindow: 300,
+        viewportHeight: 600,
+      }),
+    ).toBe(450);
+    // screenY=0 / 键盘高度 0 一律视为不可用
+    expect(
+      resolveKeyboardSafeTopInWindow({
+        viewportTopInWindow: 100,
+        viewportHeight: 800,
+        screenY: 0,
+        keyboardHeight: 0,
+      }),
+    ).toBe(450);
+  });
+
+  it('键盘事件可用：键盘顶边比兜底安全线更靠上时取键盘顶边', () => {
+    // 视口 0~900：兜底 450；键盘很高（顶边 380）时取 380
+    expect(
+      resolveKeyboardSafeTopInWindow({
+        viewportTopInWindow: 0,
+        viewportHeight: 900,
+        screenY: 380,
+        keyboardHeight: 520,
+      }),
+    ).toBe(380);
+    // 常见键盘（顶边 700 / 高度 300）：仍取兜底 450，避免陈旧或偏小高度把按钮留在键盘下
+    expect(
+      resolveKeyboardSafeTopInWindow({
+        viewportTopInWindow: 100,
+        viewportHeight: 800,
+        screenY: 700,
+        keyboardHeight: 300,
+      }),
+    ).toBe(450);
+  });
+
+  it('只有合理高度（≥80dp）时按视口底边反推键盘顶边（扣除底部安全区）', () => {
+    // 视口 0~900，高度 500，底部安全区 40 → 键盘顶边 360，比兜底 450 更靠上 → 360
+    expect(
+      resolveKeyboardSafeTopInWindow({
+        viewportTopInWindow: 0,
+        viewportHeight: 900,
+        keyboardHeight: 500,
+        bottomInset: 40,
+      }),
+    ).toBe(360);
+  });
+
+  it('越界 screenY / 过小或反推失败的 keyboardHeight 被忽略', () => {
+    expect(
+      resolveKeyboardSafeTopInWindow({
+        viewportTopInWindow: 100,
+        viewportHeight: 800,
+        screenY: 50,
+        keyboardHeight: 40,
+      }),
+    ).toBe(450);
+    expect(
+      resolveKeyboardSafeTopInWindow({
+        viewportTopInWindow: 100,
+        viewportHeight: 800,
+        screenY: 950,
+      }),
+    ).toBe(450);
+    // 反推顶边 50 落在视口上方 → 忽略
+    expect(
+      resolveKeyboardSafeTopInWindow({
+        viewportTopInWindow: 100,
+        viewportHeight: 800,
+        keyboardHeight: 850,
+      }),
+    ).toBe(450);
+  });
+
+  it('视口非法时返回 null（调用方放弃本次校正）', () => {
+    expect(
+      resolveKeyboardSafeTopInWindow({
+        viewportTopInWindow: 0,
+        viewportHeight: 0,
+      }),
+    ).toBeNull();
+    expect(
+      resolveKeyboardSafeTopInWindow({
+        viewportTopInWindow: Number.NaN,
+        viewportHeight: 800,
+      }),
+    ).toBeNull();
+    expect(
+      resolveKeyboardSafeTopInWindow({
+        viewportTopInWindow: 0,
+        viewportHeight: Number.POSITIVE_INFINITY,
+      }),
+    ).toBeNull();
+  });
+
+  it('有效键盘高度：真实高度优先，读不到时按视口 / 窗口较大者的 45% 兜底', () => {
+    expect(resolveEffectiveKeyboardHeight(320, 800)).toBe(320);
+    expect(resolveEffectiveKeyboardHeight(300.6, 800)).toBe(301);
+    expect(resolveEffectiveKeyboardHeight(0, 800)).toBe(360);
+    // 视口起点较低（视口 614、窗口 914）：用窗口 914 的 45% = 411，保证内容能滚到屏幕上半部
+    expect(resolveEffectiveKeyboardHeight(0, 614, 914)).toBe(411);
+    expect(resolveEffectiveKeyboardHeight(0, 800, 600)).toBe(360);
+    expect(resolveEffectiveKeyboardHeight(0, 0, 914)).toBe(411);
+    expect(resolveEffectiveKeyboardHeight(Number.NaN, 800)).toBe(360);
+    expect(resolveEffectiveKeyboardHeight(0, 0)).toBe(0);
+    expect(resolveEffectiveKeyboardHeight(Number.NaN, -10)).toBe(0);
+    expect(resolveEffectiveKeyboardHeight(undefined, undefined)).toBe(0);
+  });
+});
+
 describe('键盘避让接线', () => {
   const hookSource = readSource('../components/use-keyboard-avoid-scroll.ts');
   const todaySource = readSource('../today/TodayTab.tsx');
   const settingsSource = readSource('../settings/SettingsOverlay.tsx');
 
-  it('hook 用 measureInWindow 测量、延迟重测并精确 scrollTo', () => {
+  it('hook 用 measureInWindow 测量、多轮延迟重测并精确 scrollTo', () => {
     expect(hookSource).toContain("Keyboard.addListener('keyboardDidShow'");
     expect(hookSource).toContain("Keyboard.addListener('keyboardDidHide'");
     expect(hookSource).toContain('measureInWindow');
@@ -211,11 +342,32 @@ describe('键盘避让接线', () => {
     expect(hookSource).toContain('computeKeyboardAvoidScrollY');
     expect(hookSource).toContain('scrollTo({ y: nextY, animated: false })');
     expect(hookSource).toContain('currentScrollYRef');
-    expect(hookSource).toContain('KEYBOARD_SETTLE_DELAYS_MS = [100, 300, 600] as const');
+    expect(hookSource).toContain(
+      'KEYBOARD_SETTLE_DELAYS_MS = [50, 150, 300, 500, 800, 1200] as const',
+    );
     expect(hookSource).toContain('onContentSizeChange');
     expect(hookSource).toContain('onInputFocus');
     expect(hookSource).toContain('onInputBlur');
     expect(hookSource).not.toMatch(/scrollTo\s*End/);
+  });
+
+  it('hook 不依赖 keyboardDidShow：metrics 同步读取 + 兜底安全线 + 无条件校正', () => {
+    expect(hookSource).toContain('Keyboard.metrics()');
+    expect(hookSource).toContain("Dimensions.get('window')");
+    expect(hookSource).toContain('resolveKeyboardSafeTopInWindow');
+    expect(hookSource).toContain('resolveEffectiveKeyboardHeight');
+    // ensureVisible 不再以「keyboardHeight > 0」为前提
+    expect(hookSource).not.toContain('if (keyboardHeightRef.current <= 0)');
+    // onInputFocus 无条件排定多轮校正，不判断键盘高度
+    const focusStart = hookSource.indexOf('const onInputFocus');
+    const blurStart = hookSource.indexOf('const onInputBlur');
+    expect(focusStart).toBeGreaterThan(-1);
+    expect(blurStart).toBeGreaterThan(focusStart);
+    const focusBlock = hookSource.slice(focusStart, blurStart);
+    expect(focusBlock).not.toContain('keyboardHeightRef');
+    expect(focusBlock).toContain('scheduleSettleScroll()');
+    // 失焦延迟清理，避免切换输入框时把新焦点清掉
+    expect(hookSource).toContain('BLUR_CLEAR_DELAY_MS = 120');
   });
 
   it('TodayTab 打卡表单：以提交按钮为锚点，输入框与按钮一起绑定 ref', () => {
