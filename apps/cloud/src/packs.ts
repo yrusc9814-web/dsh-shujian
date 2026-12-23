@@ -29,6 +29,8 @@ interface ManifestEntry {
   summary: string | null;
   cover: Record<string, unknown> | {};
   questionCount: number;
+  /** 客观题数（single_choice / true_false），与冲榜赛抽题口径一致；旧 manifest 可缺失。 */
+  objectiveQuestionCount?: number;
   chapterCount: number;
   cardCount: number;
   sizeBytes: number;
@@ -183,6 +185,9 @@ export function createAdminPackRoutes() {
       summary: pack.book.summary ?? null,
       cover: pack.book.cover ?? {},
       questionCount: pack.questions.length,
+      objectiveQuestionCount: pack.questions.filter(
+        (question) => question.type === 'single_choice' || question.type === 'true_false',
+      ).length,
       chapterCount: pack.chapters?.length ?? 0,
       cardCount: pack.knowledgeCards.length,
       sizeBytes: rawBytes.byteLength,

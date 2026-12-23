@@ -15,6 +15,7 @@ import type { CardProgressStatus } from '@glint/core';
 import type { LibraryBookKind } from '../db/library-store';
 import { practiceAnswerKey, ROLEPLAY_TOTAL_ROUNDS } from './types';
 import type {
+  ExitDrillSessionOutcome,
   PracticeCardItem,
   PracticeMode,
   PracticeQuestionItem,
@@ -840,3 +841,74 @@ export function resolvePracticeRevalidation(input: {
 }
 export const ROLEPLAY_SCENARIO_EMPTY = '当前范围还没有可对练的情境。';
 export const ROLEPLAY_DIALOGUE_TITLE = '本场对话';
+
+// ---------------------------------------------------------------------------
+// 退出错题练习（UX-02）
+// ---------------------------------------------------------------------------
+
+/** 退出错题练习后读库失败时的温和提示（绝不触发新开普通练习）。 */
+export const DRILL_EXIT_READ_ERROR_COPY = '暂时没读到上次练习进度，再点一次试试';
+
+/** 退出练习后的下一步动作。 */
+export type DrillExitNextStep = 'noop' | 'start_ordinary' | 'notify_read_error';
+
+/**
+ * 退出练习后的决策：
+ * - `empty` 才允许新开普通练习；
+ * - `error`（读库失败）只提示重试，绝不调用 `ensureSession` 覆盖磁盘快照；
+ * - `restored` / `cancelled` 静默结束。
+ */
+export function resolveDrillExitNextStep(
+  status: ExitDrillSessionOutcome['status'],
+): DrillExitNextStep {
+  if (status === 'empty') {
+    return 'start_ordinary';
+  }
+  if (status === 'error') {
+    return 'notify_read_error';
+  }
+  return 'noop';
+}
+
+/** `performLeaveDrillForOrdinary` 的可注入依赖（便于单测异常分支）。 */
+export interface LeaveDrillForOrdinaryDeps {
+  readonly forceNewWhenMissing: boolean;
+  readonly scopeBookId: string | null;
+  readonly exitDrillSession: () => Promise<ExitDrillSessionOutcome>;
+  readonly ensureSession: (options: {
+    readonly bookId: string | null;
+    readonly forceNew: boolean;
+  }) => Promise<unknown>;
+  readonly showToast: (toast: { readonly message: string; readonly kind: 'poke' }) => void;
+}
+
+/**
+ * 执行「离开练习并恢复普通练习」：
+ *
+ * - `restored` → 已恢复磁盘快照（含原 `currentIndex`），结束；
+ * - `empty` → 确实没有快照，按调用方意图 `ensureSession`；
+ * - `error` → 读库失败，绝不 `ensureSession`，弹温和重试提示并保持原状；
+ * - `cancelled` → 静默返回；
+ * - 注入函数抛错同样按 `error` 处理，绝不误开新练习。
+ */
+export async function performLeaveDrillForOrdinary(
+  deps: LeaveDrillForOrdinaryDeps,
+): Promise<void> {
+  let outcome: ExitDrillSessionOutcome;
+  try {
+    outcome = await deps.exitDrillSession();
+  } catch {
+    outcome = { status: 'error' };
+  }
+  const step = resolveDrillExitNextStep(outcome.status);
+  if (step === 'start_ordinary') {
+    await deps.ensureSession({
+      bookId: deps.scopeBookId,
+      forceNew: deps.forceNewWhenMissing,
+    });
+    return;
+  }
+  if (step === 'notify_read_error') {
+    deps.showToast({ message: DRILL_EXIT_READ_ERROR_COPY, kind: 'poke' });
+  }
+}

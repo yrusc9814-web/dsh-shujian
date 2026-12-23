@@ -60,7 +60,8 @@ import {
 import {
   buildSprintInProgressCopy,
   CLUB_OFFLINE_BANNER_COPY,
-  CLUB_OFFLINE_EMPTY_COPY,
+  resolveClubOverviewEmptyState,
+  resolveClubStatusChipLabel,
   shouldRenderDevProbe,
 } from './view-model';
 import {
@@ -344,6 +345,7 @@ export function ClubTabView({
     sprintPackSelection,
     creatingSprint,
     offline,
+    overviewFailure,
     sprintRemainingSeconds,
     calendarModel,
     feedItems,
@@ -366,7 +368,19 @@ export function ClubTabView({
   );
   const myTotalPoints = me?.totalPoints ?? 0;
   const isAdmin = selfRole === 'admin';
-  const offlineEmpty = offline && overview === null;
+  const emptyState = resolveClubOverviewEmptyState({
+    hasOverview: overview !== null,
+    offline,
+    overviewFailure,
+  });
+  const overviewEmpty = emptyState.kind !== null;
+  const statusChipLabel = resolveClubStatusChipLabel({
+    isAdmin,
+    hasOverview: overview !== null,
+    leaderCount: overview?.leaderboard.length ?? 0,
+    offline,
+    overviewFailure,
+  });
   const sprintCard = useMemo(
     () =>
       buildSprintCardView(sprint, {
@@ -448,22 +462,14 @@ export function ClubTabView({
           subtitle={overview?.clubName ?? '亲友共读'}
           trailing={
             <Chip
-              label={
-                isAdmin
-                  ? '院长'
-                  : overview === null
-                    ? offline
-                      ? '离线'
-                      : '同步中'
-                    : `${overview.leaderboard.length} 人`
-              }
+              label={statusChipLabel}
               surface="felt"
               selected
             />
           }
         />
       }
-      {...(offlineEmpty
+      {...(overviewEmpty
         ? {}
         : {
             figures: (
@@ -478,17 +484,21 @@ export function ClubTabView({
           })}
     >
       <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollBody}>
-        {offlineEmpty ? (
+        {overviewEmpty ? (
           <WashWell style={styles.offlineEmptyWell}>
-            <SansText style={styles.offlineEmptyCopy}>{CLUB_OFFLINE_EMPTY_COPY}</SansText>
-            <KeyCapsule
-              label={overviewLoading ? '重试中…' : '重试'}
-              onPress={() => {
-                void handleManualRefresh();
-              }}
-              disabled={overviewLoading}
-              style={styles.sprintButton}
-            />
+            <SansText style={styles.offlineEmptyCopy}>{emptyState.copy}</SansText>
+            <View style={styles.emptyActions}>
+              {emptyState.showSettingsAction ? (
+                <KeyCapsule label="去设置" onPress={onOpenSettings} />
+              ) : null}
+              <KeyCapsule
+                label={overviewLoading ? '重试中…' : '重试'}
+                onPress={() => {
+                  void handleManualRefresh();
+                }}
+                disabled={overviewLoading}
+              />
+            </View>
           </WashWell>
         ) : (
           <>
@@ -703,7 +713,7 @@ export function ClubTabView({
           </SansText>
         </View>
 
-        {!offlineEmpty ? (
+        {!overviewEmpty ? (
           <>
             <Hairline style={styles.sectionDivider} />
 
@@ -711,7 +721,7 @@ export function ClubTabView({
             <SectionHead
               title="亲友读书打卡"
               count={feedItems.length > 0 ? `${feedItems.length} 条` : undefined}
-              subtitle="只展示真实的当周打卡，历史补录不会混进来。"
+              subtitle="展示亲友最近的真实打卡，历史补录不会混进来。"
             />
             <View style={styles.sectionGap}>
               {feedItems.length === 0 ? (
@@ -783,6 +793,12 @@ const styles = StyleSheet.create({
     lineHeight: 21,
     color: colors.ink2,
   },
+  emptyActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    columnGap: 10,
+    marginTop: 8,
+  },
   sprintPackChips: {
     flexDirection: 'row',
     flexWrap: 'wrap',
@@ -795,7 +811,7 @@ const styles = StyleSheet.create({
   },
   calendarLegend: {
     marginTop: 8,
-    color: colors.ink3,
+    color: colors.ink2,
   },
   summaryRow: {
     flexDirection: 'row',

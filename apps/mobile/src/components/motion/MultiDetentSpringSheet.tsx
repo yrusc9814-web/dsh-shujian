@@ -918,6 +918,7 @@ export const MultiDetentSpringSheet = forwardRef<
                 value={note}
                 onChangeText={setNote}
                 onFocus={handleInputFocus}
+                editable={!checkinBusy}
                 placeholder="写下今天的读书打卡"
                 placeholderTextColor={colors.ink3}
                 returnKeyType="done"

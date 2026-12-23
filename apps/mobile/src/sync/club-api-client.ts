@@ -68,6 +68,8 @@ export interface CloudPackManifestEntry {
   readonly summary: string | null;
   readonly cover: Record<string, unknown>;
   readonly questionCount: number;
+  /** 客观题数（single_choice / true_false）；旧服务端 / 旧书包可能缺失。 */
+  readonly objectiveQuestionCount?: number;
   readonly chapterCount: number;
   readonly cardCount: number;
   readonly sizeBytes: number;
@@ -423,6 +425,12 @@ function parseManifestEntry(value: unknown): CloudPackManifestEntry | null {
   if (typeof value.packId !== 'string' || value.packId.length === 0) {
     return null;
   }
+  const objectiveQuestionCount =
+    typeof value.objectiveQuestionCount === 'number' &&
+    Number.isFinite(value.objectiveQuestionCount) &&
+    value.objectiveQuestionCount >= 0
+      ? value.objectiveQuestionCount
+      : undefined;
   return {
     packId: value.packId,
     packVersion: finiteNumber(value.packVersion, 0),
@@ -433,6 +441,7 @@ function parseManifestEntry(value: unknown): CloudPackManifestEntry | null {
     summary: typeof value.summary === 'string' ? value.summary : null,
     cover: isRecord(value.cover) ? { ...value.cover } : {},
     questionCount: finiteNumber(value.questionCount, 0),
+    ...(objectiveQuestionCount !== undefined ? { objectiveQuestionCount } : {}),
     chapterCount: finiteNumber(value.chapterCount, 0),
     cardCount: finiteNumber(value.cardCount, 0),
     sizeBytes: finiteNumber(value.sizeBytes, 0),

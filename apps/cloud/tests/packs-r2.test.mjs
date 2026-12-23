@@ -185,6 +185,7 @@ describe('pack upload and download', () => {
       summary: '简介',
       cover: { hue: 'cobalt', motif: 'overlapping_discs' },
       questionCount: 1,
+      objectiveQuestionCount: 1,
       chapterCount: 1,
       cardCount: 1,
       sizeBytes: Buffer.byteLength(rawText, 'utf8'),
@@ -197,6 +198,7 @@ describe('pack upload and download', () => {
     expect(manifest.json.updatedAtMs).toBe(NOON);
     expect(manifest.json.packs).toHaveLength(1);
     expect(manifest.json.packs[0]).toEqual(entry);
+
 
     const download = await getPack(envState, admin.token, 'pack-1');
     expect(download.status).toBe(200);
@@ -217,6 +219,84 @@ describe('pack upload and download', () => {
       sha256: await sha256HexWebCrypto(rawText),
     });
     expect(head.httpMetadata.contentType).toContain('application/json');
+  });
+
+  it('records objectiveQuestionCount only for single_choice / true_false (9 objective + 2 subjective = 11 total)', async () => {
+    const envState = makeEnv();
+    const { admin } = await setupClub(envState);
+    const objective = (index) => ({
+      id: `q-${index}`,
+      type: 'single_choice',
+      prompt: `客观题 ${index}`,
+      options: ['A', 'B'],
+      correctOptionIndex: 0,
+      referenceAnswer: 'A',
+      explanation: '解析',
+      evidenceQuote: '引文',
+    });
+    const mixed = packFixture({
+      packId: 'pack-mixed',
+      questions: [
+        ...Array.from({ length: 9 }, (_, index) => objective(index + 1)),
+        {
+          id: 'q-10',
+          type: 'subjective',
+          prompt: '主观题一',
+          referenceAnswer: '参考要点一',
+          explanation: '解析',
+          evidenceQuote: '引文',
+        },
+        {
+          id: 'q-11',
+          type: 'subjective',
+          prompt: '主观题二',
+          referenceAnswer: '参考要点二',
+          explanation: '解析',
+          evidenceQuote: '引文',
+        },
+      ],
+    });
+
+    const put = await putPack(envState, admin.token, 'pack-mixed', mixed);
+    expect(put.status).toBe(200);
+    const putBody = await put.json();
+    expect(putBody.entry.questionCount).toBe(11);
+    expect(putBody.entry.objectiveQuestionCount).toBe(9);
+
+    const manifest = await getJson(await envState.app(), '/api/v1/packs/manifest', envState.env, bearer(admin.token));
+    expect(manifest.status).toBe(200);
+    expect(manifest.json.packs[0]).toMatchObject({
+      packId: 'pack-mixed',
+      questionCount: 11,
+      objectiveQuestionCount: 9,
+    });
+  });
+
+  it('passes through legacy manifest entries without objectiveQuestionCount', async () => {
+    const envState = makeEnv();
+    const { admin } = await setupClub(envState);
+    const legacyEntry = {
+      packId: 'pack-legacy',
+      packVersion: 1,
+      title: '旧书包',
+      author: '作者',
+      kind: 'literary',
+      subtitle: null,
+      summary: null,
+      cover: {},
+      questionCount: 12,
+      chapterCount: 1,
+      cardCount: 0,
+      sizeBytes: 100,
+      sha256: 'ab'.repeat(32),
+      updatedAtMs: NOON - 1000,
+    };
+    await envState.bucket.put('manifest.json', JSON.stringify({ updatedAtMs: NOON, packs: [legacyEntry] }));
+
+    const manifest = await getJson(await envState.app(), '/api/v1/packs/manifest', envState.env, bearer(admin.token));
+    expect(manifest.status).toBe(200);
+    expect(manifest.json.packs).toEqual([legacyEntry]);
+    expect(manifest.json.packs[0]).not.toHaveProperty('objectiveQuestionCount');
   });
 
   it('upgrades to v2 in place and refreshes manifest metadata and bytes', async () => {

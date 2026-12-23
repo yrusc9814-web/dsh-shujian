@@ -16,6 +16,37 @@ import {
   computeCalendarMonthGridHeight,
   resolveCalendarCheckedDays,
 } from '../calendar-grid';
+/* eslint-disable glint/no-serif-font-import -- 单测需要直接读取原始色值做 WCAG 对比度计算，不加载 RN 组件 */
+import { colors } from '../../../theme/tokens';
+/* eslint-enable glint/no-serif-font-import */
+
+function hexToRgb(hex: string): readonly [number, number, number] {
+  const normalized = hex.replace('#', '');
+  const value = Number.parseInt(normalized, 16);
+  return [(value >> 16) & 255, (value >> 8) & 255, value & 255];
+}
+
+function linearizeChannel(channel: number): number {
+  const unit = channel / 255;
+  return unit <= 0.04045 ? unit / 12.92 : ((unit + 0.055) / 1.055) ** 2.4;
+}
+
+function relativeLuminance(hex: string): number {
+  const [red, green, blue] = hexToRgb(hex);
+  return (
+    0.2126 * linearizeChannel(red) +
+    0.7152 * linearizeChannel(green) +
+    0.0722 * linearizeChannel(blue)
+  );
+}
+
+function contrastRatio(foreground: string, background: string): number {
+  const foregroundL = relativeLuminance(foreground);
+  const backgroundL = relativeLuminance(background);
+  const lighter = Math.max(foregroundL, backgroundL);
+  const darker = Math.min(foregroundL, backgroundL);
+  return (lighter + 0.05) / (darker + 0.05);
+}
 
 function readSource(relativePath: string): string {
   const url = new URL(relativePath, import.meta.url);
@@ -166,5 +197,23 @@ describe('CalendarWeekMonthMorph 接线', () => {
       'if (onDayPress !== undefined) {\n        onDayPress(day, checkedDays.has(day));\n        return;\n      }',
     );
     expect(source).not.toContain('const [checkedDays, setCheckedDays]');
+  });
+
+  it('R2-05 星期表头文字使用 colors.ink2，在白纸 / 暖灰纸上对比度 >= 4.5:1', () => {
+    expect(source).toContain('weekdayLabel: {\n    color: colors.ink2,\n  },');
+    expect(source).not.toMatch(/weekdayLabel:\s*\{\s*color:\s*colors\.ink3/);
+    expect(contrastRatio(colors.ink2, colors.sheet)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(colors.ink2, colors.wash)).toBeGreaterThanOrEqual(4.5);
+  });
+});
+
+describe('R2-05 书院日历图例对比度', () => {
+  const source = readSource('../../../club/ClubTabView.tsx');
+
+  it('calendarLegend 使用 colors.ink2，不再使用 ink3', () => {
+    expect(source).toContain('calendarLegend: {\n    marginTop: 8,\n    color: colors.ink2,\n  },');
+    expect(source).not.toMatch(/calendarLegend:\s*\{[^}]*color:\s*colors\.ink3/);
+    expect(contrastRatio(colors.ink2, colors.sheet)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(colors.ink2, colors.wash)).toBeGreaterThanOrEqual(4.5);
   });
 });

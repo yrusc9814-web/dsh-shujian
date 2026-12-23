@@ -61,6 +61,7 @@ import {
   shouldSkipSessionRevalidation,
 } from './view-model';
 import type {
+  ExitDrillSessionOutcome,
   PracticeCardItem,
   PracticeQuestionKey,
   PracticeReviewQueue,
@@ -185,10 +186,13 @@ export interface PracticeController {
   /**
    * 退出当前「现在练一遍」会话并恢复磁盘上的普通练习快照（UX-02）。
    *
-   * 只做被动恢复：绝不新建 / 覆盖普通快照；没有可恢复会话时返回 null，
-   * 由调用方决定是否新开普通练习。
+   * 只做被动恢复：绝不新建 / 覆盖普通快照；返回明确判别结果：
+   * - `restored`：恢复磁盘普通练习快照（含原 `currentIndex`）；
+   * - `empty`：读库成功但没有可恢复快照（调用方才可新开普通练习）；
+   * - `error`：读库失败 / 本地库未就绪（保持原状，绝不冒充无快照）；
+   * - `cancelled`：当前不是练习会话，或期间被切走 / 卸载。
    */
-  readonly exitDrillSession: () => Promise<PracticeSession | null>;
+  readonly exitDrillSession: () => Promise<ExitDrillSessionOutcome>;
   /** 当前会话是否为「现在练一遍」练习模式（UI 据此显示练习模式说明）。 */
   readonly isDrill: boolean;
   /** 当前作用域下的对练情境（内置剧本 + 知识卡兜底，VAN-246）。 */
@@ -1414,30 +1418,34 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
    * 退出「现在练一遍」并被动恢复磁盘上的普通练习（UX-02）。
    *
    * drill 只驻内存，正常返回后这里调用 `restorePracticeSession` 读回真实练习
-   * 快照（含原题序与当前题号），绝不新建、绝不覆盖。没有可恢复快照时清空会话
-   * 并返回 null，由调用方按需新开一轮普通练习。
+   * 快照（含原题序与当前题号），绝不新建、绝不覆盖。
+   * 返回值必须区分「无快照」「读库失败」「被切走」：读库失败绝不能当成空快照，
+   * 否则调用方会误开新一轮普通练习并覆盖磁盘既有进度。
    */
-  const exitDrillSession = useCallback(async (): Promise<PracticeSession | null> => {
+  const exitDrillSession = useCallback(async (): Promise<ExitDrillSessionOutcome> => {
     const current = sessionRef.current;
     if (current === null || !isDrillSnapshot(current.snapshot)) {
-      return current;
+      return { status: 'cancelled' };
     }
     const gen = ++sessionGenerationRef.current;
     releaseStaleBusy(gen);
     const driver = await resolveDriver();
-    if (!mountedRef.current || gen !== sessionGenerationRef.current || driver === null) {
-      return null;
+    if (!mountedRef.current || gen !== sessionGenerationRef.current) {
+      return { status: 'cancelled' };
+    }
+    if (driver === null) {
+      return { status: 'error' };
     }
     try {
       const restored = await restorePracticeSession(driver, {
         shouldCommit: () => mountedRef.current && gen === sessionGenerationRef.current,
       });
       if (!mountedRef.current || gen !== sessionGenerationRef.current) {
-        return null;
+        return { status: 'cancelled' };
       }
       if (restored === null) {
         applySession(null);
-        return null;
+        return { status: 'empty' };
       }
       applySession(restored);
       // 普通快照可能属于另一本书：与首次进入训练页的被动恢复保持同一口径。
@@ -1449,9 +1457,10 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
         void loadReviewQueue(restoredScope);
         void loadRoleplay(restoredScope);
       }
-      return restored;
+      return { status: 'restored', session: restored };
     } catch {
-      return null;
+      // 读库失败：保持当前会话与磁盘快照原样，交给调用方温和提示重试。
+      return { status: 'error' };
     }
   }, [
     applySession,

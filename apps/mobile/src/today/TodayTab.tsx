@@ -151,6 +151,7 @@ function CheckinComposer({
         ref={inputRef}
         value={draft}
         onChangeText={onChangeDraft}
+        editable={!busy}
         multiline
         onFocus={() => onInputFocus(inputRef)}
         onBlur={() => onInputBlur(inputRef)}
@@ -169,7 +170,7 @@ function CheckinComposer({
         }}
       />
       {showShareToggle ? (
-        <CheckinVisibilityToggle onlyMe={onlyMe} onToggle={onToggleOnlyMe} />
+        <CheckinVisibilityToggle onlyMe={onlyMe} onToggle={onToggleOnlyMe} disabled={busy} />
       ) : null}
       <View ref={submitRef} collapsable={false} style={{ marginTop: 10, alignSelf: 'flex-start' }}>
         <KeyCapsule

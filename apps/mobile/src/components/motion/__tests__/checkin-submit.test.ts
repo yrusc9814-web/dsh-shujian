@@ -277,6 +277,12 @@ describe('新建抽屉 / 宿主 / 数据层接线', () => {
     expect(sheetSource).toContain("label={checkinBusy ? '正在保存…' : '保存打卡'}");
     expect(sheetSource).toContain('disabled={checkinBusy}');
     expect(sheetSource).toContain('accessibilityLabel={checkinEmpty ? \'先写一句再保存\' : \'保存打卡\'}');
+    // R2-01：保存打卡期间锁定输入框编辑，防止提交中改写草稿。
+    const checkinInputBlock = sheetSource.slice(
+      sheetSource.indexOf('value={note}'),
+      sheetSource.indexOf('accessibilityLabel="读书打卡输入框"'),
+    );
+    expect(checkinInputBlock).toContain('editable={!checkinBusy}');
     // 只有成功回调才清空输入并关闭抽屉。
     expect(sheetSource).toContain("setNote('');");
     expect(sheetSource).toContain('resetOnlyMe();');
@@ -348,5 +354,16 @@ describe('新建抽屉 / 宿主 / 数据层接线', () => {
     expect(toggleSource).toContain('CHECKIN_ONLY_ME_LABEL');
     expect(toggleSource).toContain('resolveCheckinOnlyMeHint');
     expect(toggleSource).toContain('toggleCheckinOnlyMe');
+  });
+
+  it('R2-01：首页打卡保存期间锁定输入框与「仅自己可见」开关', () => {
+    const composerBlock = todaySource.slice(
+      todaySource.indexOf('function CheckinComposer('),
+      todaySource.indexOf('export function TodayTab('),
+    );
+    expect(composerBlock).toContain('editable={!busy}');
+    expect(composerBlock).toContain(
+      '<CheckinVisibilityToggle onlyMe={onlyMe} onToggle={onToggleOnlyMe} disabled={busy} />',
+    );
   });
 });

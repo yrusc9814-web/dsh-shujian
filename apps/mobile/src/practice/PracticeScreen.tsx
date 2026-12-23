@@ -72,6 +72,7 @@ import {
   ROLEPLAY_KEY_MISSING_HINT,
   ROLEPLAY_OPEN_SETTINGS_UNAVAILABLE,
   ROLEPLAY_SCENARIO_EMPTY,
+  performLeaveDrillForOrdinary,
   practiceModeLabel,
   questionTypeLabel,
   quizEyebrowLabel,
@@ -361,17 +362,17 @@ export function PracticeScreen({
 
   /**
    * 退出「现在练一遍」：先恢复磁盘上的普通练习快照（UX-02）。
-   * 只有确实没有可恢复的普通会话时，才按调用方意图新开普通练习。
+   * 只有确实没有可恢复的普通会话（`empty`）才按调用方意图新开普通练习；
+   * 读库失败（`error`）绝不调用 `ensureSession`，只温和提示重试并保持原状。
    */
   const leaveDrillForOrdinary = useCallback(
     async (forceNewWhenMissing: boolean): Promise<void> => {
-      const restored = await exitDrillSession();
-      if (restored !== null) {
-        return;
-      }
-      await ensureSession({
-        bookId: scopeBookId,
-        forceNew: forceNewWhenMissing,
+      await performLeaveDrillForOrdinary({
+        forceNewWhenMissing,
+        scopeBookId,
+        exitDrillSession,
+        ensureSession,
+        showToast: showPillToast,
       });
     },
     [ensureSession, exitDrillSession, scopeBookId],

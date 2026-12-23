@@ -354,6 +354,8 @@ export interface SprintPackOption {
   readonly packId: string;
   readonly title: string;
   readonly questionCount: number;
+  /** 客观题数（服务端提供且与总题数不同时用于展示口径）。 */
+  readonly objectiveQuestionCount?: number;
   /** 题数不足 10 题时为 true（UI 禁用不可选）。 */
   readonly disabled: boolean;
   readonly label: string;
@@ -368,36 +370,62 @@ export interface SprintPackSelection {
   readonly emptyCopy: string | null;
 }
 
-/** 书包题量是否满足发起答题赛（至少 10 题）。 */
-export function isSprintPackEligible(pack: { readonly questionCount: number }): boolean {
-  if (!Number.isFinite(pack.questionCount)) {
-    return false;
-  }
-  return Math.floor(pack.questionCount) >= SPRINT_PACK_MIN_QUESTIONS;
+/**
+ * 解析用于发起答题赛的有效题量：优先客观题数（单点题 / 判断题），
+ * 服务端未提供 `objectiveQuestionCount` 时回落总题数（兼容旧书包）。
+ */
+export function resolveSprintPackObjectiveCount(pack: {
+  readonly questionCount: number;
+  readonly objectiveQuestionCount?: number;
+}): number {
+  const raw =
+    typeof pack.objectiveQuestionCount === 'number' && Number.isFinite(pack.objectiveQuestionCount)
+      ? pack.objectiveQuestionCount
+      : pack.questionCount;
+  return typeof raw === 'number' && Number.isFinite(raw) ? Math.max(0, Math.floor(raw)) : 0;
+}
+
+/** 书包题量是否满足发起答题赛（至少 10 道客观题）。 */
+export function isSprintPackEligible(pack: {
+  readonly questionCount: number;
+  readonly objectiveQuestionCount?: number;
+}): boolean {
+  return resolveSprintPackObjectiveCount(pack) >= SPRINT_PACK_MIN_QUESTIONS;
 }
 
 /**
  * 构建发起答题赛的书包选择视图：标出不足 10 题的禁用项，
  * 默认选中第一本满 10 题的合格书包；全部不合格时给出清晰提示。
+ *
+ * 混合题包以客观题数为准；若客观题数与总题数不同，Chip 文案标明「客观 N 题」，
+ * 避免出现「总数 11 题但客观题只有 9 题却可选」的误导。
  */
 export function buildSprintPackSelection(
-  packs: readonly Pick<CloudPackManifestEntry, 'packId' | 'title' | 'questionCount'>[],
+  packs: readonly Pick<CloudPackManifestEntry, 'packId' | 'title' | 'questionCount' | 'objectiveQuestionCount'>[],
   selectedPackId?: string | null,
 ): SprintPackSelection {
   const options: SprintPackOption[] = packs.map((pack) => {
     const count = Number.isFinite(pack.questionCount)
       ? Math.max(0, Math.floor(pack.questionCount))
       : 0;
+    const hasObjective =
+      typeof pack.objectiveQuestionCount === 'number' && Number.isFinite(pack.objectiveQuestionCount);
+    const objectiveCount = hasObjective
+      ? Math.max(0, Math.floor(pack.objectiveQuestionCount as number))
+      : count;
+    const differsFromTotal = hasObjective && objectiveCount !== count;
     const title = pack.title.trim().length > 0 ? pack.title.trim() : pack.packId;
-    const disabled = count < SPRINT_PACK_MIN_QUESTIONS;
+    const disabled = objectiveCount < SPRINT_PACK_MIN_QUESTIONS;
+    const countLabel = differsFromTotal ? `客观 ${objectiveCount} 题` : `${objectiveCount} 题`;
     return {
       packId: pack.packId,
       title,
       questionCount: count,
+      ...(hasObjective ? { objectiveQuestionCount: objectiveCount } : {}),
       disabled,
       label: disabled
-        ? `${title} · ${count} 题（不足 ${SPRINT_PACK_MIN_QUESTIONS} 题）`
-        : `${title} · ${count} 题`,
+        ? `${title} · ${countLabel}（不足 ${SPRINT_PACK_MIN_QUESTIONS} 题）`
+        : `${title} · ${countLabel}`,
     };
   });
   const defaultPackId = options.find((option) => !option.disabled)?.packId ?? null;
@@ -421,7 +449,11 @@ export function buildSprintPackSelection(
  * - 未指定：默认取第一本满 10 题的合格书包。
  */
 export function resolveSprintCreatePack<
-  T extends { readonly packId: string; readonly questionCount: number },
+  T extends {
+    readonly packId: string;
+    readonly questionCount: number;
+    readonly objectiveQuestionCount?: number;
+  },
 >(packs: readonly T[], requestedPackId?: string | null): T | null {
   const eligible = packs.filter((pack) => isSprintPackEligible(pack));
   if (requestedPackId !== undefined && requestedPackId !== null && requestedPackId.length > 0) {

@@ -401,7 +401,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   weekdayLabel: {
-    color: colors.ink3,
+    color: colors.ink2,
   },
   viewport: {
     marginHorizontal: GRID_SIDE_BLEED,

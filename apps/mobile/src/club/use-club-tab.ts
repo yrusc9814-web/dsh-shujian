@@ -21,6 +21,7 @@ import { buildCalendarModel } from './calendar-view-model';
 import {
   describeClubApiError,
   describeManualRefreshFeedback,
+  type ClubOverviewFailureState,
   type ClubOverviewFetchFailure,
 } from './view-model';
 import {
@@ -108,6 +109,11 @@ export interface ClubTabController {
   readonly creatingSprint: boolean;
   /** 离线中（当前展示的是上次缓存数据；在线刷新成功后归 false）。 */
   readonly offline: boolean;
+  /**
+   * 总览拉取失败状态（UX-19）：区分 `none`（在线成功）/ `offline` /
+   * `server`（5xx 等服务端异常）/ `unauthorized`（401）。
+   */
+  readonly overviewFailure: ClubOverviewFailureState;
   /** 冲榜赛剩余秒数（服务端基准 + 本机单调流逝，每 500ms 更新）。 */
   readonly sprintRemainingSeconds: number;
   readonly calendarModel: ReturnType<typeof buildCalendarModel>;
@@ -134,6 +140,7 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
   const [sprintPackChoice, setSprintPackChoice] = useState<string | null>(null);
   const [creatingSprint, setCreatingSprint] = useState(false);
   const [offline, setOffline] = useState(false);
+  const [overviewFailure, setOverviewFailure] = useState<ClubOverviewFailureState>('none');
   const [checkinDates, setCheckinDates] = useState<readonly string[]>([]);
   const [likeOverrides, setLikeOverrides] = useState<
     ReadonlyMap<string, { readonly liked: boolean; readonly likeCount: number }>
@@ -246,6 +253,7 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
           // 未绑定：清掉可能残留的旧身份展示状态。
           setOverview(null);
           setSprint(null);
+          setOverviewFailure('none');
         }
       } catch {
         if (!cancelled) {
@@ -285,7 +293,7 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
     if (driver === null || !mountedRef.current) {
       return { failure: 'error' };
     }
-    let overviewFailure: ClubOverviewFetchFailure = 'error';
+    let fetchFailure: ClubOverviewFetchFailure = 'error';
     setOverviewLoading(true);
     try {
       // 离线打卡 / 待确认事件：刷新总览前先补传，书院的「我的本周总分」才能立刻对上。
@@ -303,25 +311,32 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
           setLikeOverrides(new Map());
           // `source === 'cache'` 说明在线拉取失败、回退到了上次缓存。
           setOffline(result.source === 'cache');
-          overviewFailure = result.source === 'cache' ? 'offline' : 'none';
+          fetchFailure = result.source === 'cache' ? 'offline' : 'none';
+          setOverviewFailure(result.source === 'cache' ? 'offline' : 'none');
           // UX-04：在线总览已把本人最新 role 写回本地，这里同步刷新 UI 角色。
           if (result.selfRole !== null && result.selfRole.length > 0) {
             setSelfRole(result.selfRole);
           }
         } else if (result.kind === 'network' || result.kind === 'timeout') {
           setOffline(true);
-          overviewFailure = 'offline';
+          fetchFailure = 'offline';
+          setOverviewFailure('offline');
         } else if (result.kind === 'unauthorized') {
-          overviewFailure = 'unauthorized';
+          setOffline(false);
+          fetchFailure = 'unauthorized';
+          setOverviewFailure('unauthorized');
         } else {
-          overviewFailure = 'error';
+          // 5xx / 非法响应等服务端异常：与离线区分，避免空态伪装成 0 人 0 分。
+          setOffline(false);
+          fetchFailure = 'error';
+          setOverviewFailure('server');
         }
       } else if (result.ok) {
-        overviewFailure = result.source === 'cache' ? 'offline' : 'none';
+        fetchFailure = result.source === 'cache' ? 'offline' : 'none';
       } else if (result.kind === 'network' || result.kind === 'timeout') {
-        overviewFailure = 'offline';
+        fetchFailure = 'offline';
       } else if (result.kind === 'unauthorized') {
-        overviewFailure = 'unauthorized';
+        fetchFailure = 'unauthorized';
       }
       const sprintResult = await fetchCurrentSprint(driver, expoSecureSecretStore);
       if (mountedRef.current && sprintResult.ok) {
@@ -378,13 +393,17 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
       }
     } catch {
       // 离线 / 异常：保留缓存帧，绝不崩页。
-      overviewFailure = 'offline';
+      fetchFailure = 'offline';
+      if (mountedRef.current) {
+        setOffline(true);
+        setOverviewFailure('offline');
+      }
     } finally {
       if (mountedRef.current) {
         setOverviewLoading(false);
       }
     }
-    return { failure: overviewFailure };
+    return { failure: fetchFailure };
   }, [active, onClubUnreadChange]);
 
   useEffect(() => {
@@ -609,6 +628,7 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
     sprintPackSelection,
     creatingSprint,
     offline,
+    overviewFailure,
     sprintRemainingSeconds,
     calendarModel,
     feedItems,

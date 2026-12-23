@@ -414,16 +414,26 @@ export const CLUB_OFFLINE_BANNER_COPY = '离线中，显示的是上次的数据
 /** 无缓存且离线时的空态文案（新绑定断网不渲染 0 人 / 0 分与空动态墙）。 */
 export const CLUB_OFFLINE_EMPTY_COPY = '离线中，暂无缓存数据';
 
+/** 无缓存且服务端异常（如 HTTP 503）时的空态文案。 */
+export const CLUB_SERVER_EMPTY_COPY = '书院暂时连不上，请稍后重试';
+
+/** 无缓存且登录失效（HTTP 401）时的空态文案。 */
+export const CLUB_UNAUTHORIZED_EMPTY_COPY = '登录已失效，请到设置里重新加入';
+
 /** 手动刷新提示文案。 */
 export const CLUB_MANUAL_REFRESH_SYNCED_COPY = '已与书院同步';
 export const CLUB_MANUAL_REFRESH_OFFLINE_COPY = '当前离线，联网后会自动同步';
 export const CLUB_MANUAL_REFRESH_UNAUTHORIZED_COPY = '登录已失效，请到设置里重新加入';
+export const CLUB_MANUAL_REFRESH_SERVER_COPY = '书院暂时连不上，请稍后重试';
 
 /** `syncClubNow` 状态口径。 */
 export type ClubSyncStatusKind = 'synced' | 'unauthorized' | 'offline' | 'not_configured';
 
 /** 总览在线拉取失败口径（`none` 表示在线成功）。 */
 export type ClubOverviewFetchFailure = 'none' | 'unauthorized' | 'offline' | 'error';
+
+/** `useClubTab` 暴露的总览失败状态（区分离线 / 服务端异常 / 登录失效；在线成功归 `none`）。 */
+export type ClubOverviewFailureState = 'none' | 'offline' | 'server' | 'unauthorized';
 
 /** 手动刷新胶囊提示。 */
 export interface ManualRefreshFeedback {
@@ -448,6 +458,10 @@ export function describeManualRefreshFeedback(input: {
   if (input.syncStatus === 'synced' && input.overviewFailure === 'none') {
     return { message: CLUB_MANUAL_REFRESH_SYNCED_COPY, tone: 'checkin', ok: true };
   }
+  // 5xx 服务端异常不是离线：明确提示书院暂时连不上，避免误报「当前离线」。
+  if (input.overviewFailure === 'error') {
+    return { message: CLUB_MANUAL_REFRESH_SERVER_COPY, tone: 'poke', ok: false };
+  }
   return { message: CLUB_MANUAL_REFRESH_OFFLINE_COPY, tone: 'poke', ok: false };
 }
 
@@ -457,6 +471,74 @@ export function shouldShowClubOfflineEmptyState(input: {
   readonly offline: boolean;
 }): boolean {
   return input.offline && !input.hasOverview;
+}
+
+/** 首次无缓存失败空态种类。 */
+export type ClubOverviewEmptyKind = 'offline' | 'server' | 'unauthorized';
+
+/** 首次无缓存失败空态视图。 */
+export interface ClubOverviewEmptyState {
+  readonly kind: ClubOverviewEmptyKind | null;
+  readonly copy: string | null;
+  readonly showSettingsAction: boolean;
+}
+
+/**
+ * 首次无缓存失败时的空态判定（UX-19）：
+ * - 已有总览：不进入空态；
+ * - 401 unauthorized：登录已失效空态 + 去设置；
+ * - 5xx / 服务端异常 server：独立「暂时连不上」空态；
+ * - 离线 offline：离线暂无缓存空态；
+ * - 其余（尚未加载 / 在线成功）：不进入空态。
+ */
+export function resolveClubOverviewEmptyState(input: {
+  readonly hasOverview: boolean;
+  readonly offline: boolean;
+  readonly overviewFailure: ClubOverviewFailureState;
+}): ClubOverviewEmptyState {
+  if (input.hasOverview) {
+    return { kind: null, copy: null, showSettingsAction: false };
+  }
+  if (input.overviewFailure === 'unauthorized') {
+    return {
+      kind: 'unauthorized',
+      copy: CLUB_UNAUTHORIZED_EMPTY_COPY,
+      showSettingsAction: true,
+    };
+  }
+  if (input.overviewFailure === 'server') {
+    return { kind: 'server', copy: CLUB_SERVER_EMPTY_COPY, showSettingsAction: false };
+  }
+  if (input.overviewFailure === 'offline' || input.offline) {
+    return { kind: 'offline', copy: CLUB_OFFLINE_EMPTY_COPY, showSettingsAction: false };
+  }
+  return { kind: null, copy: null, showSettingsAction: false };
+}
+
+/** 顶部状态 Chip 文案：首次无缓存失败时区分连接异常 / 登录失效 / 离线。 */
+export function resolveClubStatusChipLabel(input: {
+  readonly isAdmin: boolean;
+  readonly hasOverview: boolean;
+  readonly leaderCount: number;
+  readonly offline: boolean;
+  readonly overviewFailure: ClubOverviewFailureState;
+}): string {
+  if (input.isAdmin) {
+    return '院长';
+  }
+  if (input.hasOverview) {
+    return `${input.leaderCount} 人`;
+  }
+  if (input.overviewFailure === 'server') {
+    return '连接异常';
+  }
+  if (input.overviewFailure === 'unauthorized') {
+    return '登录失效';
+  }
+  if (input.offline) {
+    return '离线';
+  }
+  return '同步中';
 }
 
 /** 设备短码：安装 id 前 8 位；空值返回空串（不展示任何设备标识）。 */

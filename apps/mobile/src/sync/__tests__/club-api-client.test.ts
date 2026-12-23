@@ -402,6 +402,64 @@ describe('ClubApiClient packs 接口', () => {
     }
   });
 
+  it('packsManifest 解析 objectiveQuestionCount：仅接受有限非负数字，缺失 / 非法保持 undefined', async () => {
+    const { fetchImpl } = makeFetch(() =>
+      jsonInit(200, {
+        ok: true,
+        updatedAtMs: 1_700_000_000_000,
+        packs: [
+          {
+            packId: 'pack-mixed',
+            packVersion: 1,
+            title: '混合题包',
+            author: '作者',
+            kind: 'literary',
+            subtitle: null,
+            summary: null,
+            cover: {},
+            questionCount: 11,
+            objectiveQuestionCount: 9,
+            chapterCount: 1,
+            cardCount: 0,
+            sizeBytes: 100,
+            sha256: 'ab'.repeat(32),
+            updatedAtMs: 1_700_000_000_000,
+          },
+          {
+            packId: 'pack-legacy',
+            questionCount: 12,
+          },
+          {
+            packId: 'pack-bad-negative',
+            questionCount: 12,
+            objectiveQuestionCount: -1,
+          },
+          {
+            packId: 'pack-bad-string',
+            questionCount: 12,
+            objectiveQuestionCount: '9',
+          },
+          {
+            packId: 'pack-bad-nan',
+            questionCount: 12,
+            objectiveQuestionCount: null,
+          },
+        ],
+      }),
+    );
+    const client = new ClubApiClient({ baseUrl: BASE, fetchImpl });
+    const result = await client.packsManifest(TEST_TOKEN);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.data.packs[0]?.objectiveQuestionCount).toBe(9);
+      expect(result.data.packs[1]?.objectiveQuestionCount).toBeUndefined();
+      expect(result.data.packs[1]).not.toHaveProperty('objectiveQuestionCount');
+      expect(result.data.packs[2]?.objectiveQuestionCount).toBeUndefined();
+      expect(result.data.packs[3]?.objectiveQuestionCount).toBeUndefined();
+      expect(result.data.packs[4]?.objectiveQuestionCount).toBeUndefined();
+    }
+  });
+
   it('packsManifest updatedAtMs 缺失 → null；packs 非数组 → invalid_response', async () => {
     const { fetchImpl } = makeFetch(() => jsonInit(200, { ok: true, packs: 'nope' }));
     const client = new ClubApiClient({ baseUrl: BASE, fetchImpl });

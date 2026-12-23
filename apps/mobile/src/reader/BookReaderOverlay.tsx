@@ -131,6 +131,10 @@ import {
   type NoteDraftState,
 } from './reader-note-draft';
 import { shouldFlushReadingSeconds, listPendingSecondsBuckets, shouldRolloverReadingDate } from './reader-timer';
+import {
+  createScrollRestoreController,
+  type ScrollRestoreController,
+} from './scroll-restore';
 
 /** 三档纸色展示顺序与中文标签。 */
 const PAPER_OPTIONS: readonly { readonly key: ReaderPaperKey; readonly label: string }[] = [
@@ -469,6 +473,14 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
     const reachedEndRef = useRef(false);
     /** 正文列表可视高度（用于判断「整章完全可见」的极短书）。 */
     const listHeightRef = useRef(0);
+    /** 正文内容高度（`onContentSizeChange` 记录；首帧恢复必须同时具备视口与内容高度）。 */
+    const contentHeightRef = useRef(0);
+    /** 长章节续读防抢跑状态机（UX-12）。 */
+    const restoreControllerRef = useRef<ScrollRestoreController | null>(null);
+    const clearScrollRestore = useCallback((): void => {
+      restoreControllerRef.current?.cancel();
+      restoreControllerRef.current = null;
+    }, []);
     /** 首帧恢复保护窗口：期间不采信「比续读更靠前」的可视项，避免把落点写回首段。 */
     const restoreGuardUntilRef = useRef(Date.now() + 800);
     const scrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1547,21 +1559,25 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
           clearTimeout(crossfadeTimerRef.current);
           crossfadeTimerRef.current = null;
         }
+        clearScrollRestore();
         // 组件被宿主直接卸载（未走 requestExit）时兜底 flush 一次，绝不丢已攒秒数。
         void flushSecondsRef.current();
       };
-    }, [departingOpacity]);
+    }, [clearScrollRestore, departingOpacity]);
 
     /* ---------------- 越界守卫：章节数据变化时钳制 ---------------- */
     useEffect(() => {
       const clamped = clampChapterIndex(chapterSlotRef.current, chapters.length);
       if (clamped !== chapterSlotRef.current) {
+        clearScrollRestore();
         chapterSlotRef.current = clamped;
         setChapterSlot(clamped);
         paragraphIndexRef.current = 0;
+        restoreTargetRef.current = 0;
+        restoredRef.current = true;
         setParagraphIndex(0);
       }
-    }, [chapters.length]);
+    }, [chapters.length, clearScrollRestore]);
 
     /* ---------------- 首帧：保存落点（目录点击立即推进 resume） ---------------- */
     const didInitialSaveRef = useRef(false);
@@ -1685,6 +1701,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
         }
         // 先落盘旧章与偏移，再把续读位置推到新章首。
         void queueProgressSave();
+        clearScrollRestore();
         chapterSlotRef.current = clamped;
         paragraphIndexRef.current = 0;
         offsetRef.current = 0;
@@ -1704,7 +1721,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
         onPanelChange?.(false);
         void queueProgressSave();
       },
-      [chapters, onPanelChange, queueProgressSave],
+      [chapters, clearScrollRestore, onPanelChange, queueProgressSave],
     );
 
     /** 目录点击：切章（目录项下标即数组槽位）并收起面板。 */
@@ -1802,6 +1819,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
         }
         // 立即切到新轮次与第一章：此后任何残留 flush 都带新 epoch。
         epochRef.current = resetResult.resetEpoch;
+        clearScrollRestore();
         chapterSlotRef.current = 0;
         paragraphIndexRef.current = 0;
         offsetRef.current = 0;
@@ -1822,7 +1840,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
         }
         showPillToast({ message: '已重置阅读进度，从第一章重新开始', kind: 'checkin' });
       });
-    }, [chapters, onPanelChange, session.bookId]);
+    }, [chapters, clearScrollRestore, onPanelChange, session.bookId]);
 
     /* ---------------- 正文列表 ---------------- */
     const paragraphItems = useMemo<readonly ParagraphItem[]>(() => {
@@ -1914,20 +1932,45 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       [scheduleScrollFlush, updateEndReached],
     );
 
+    /** 首帧像素续读状态机（UX-12）：target > 0 时惰性创建，切章 / 重置 / 卸载时取消。 */
+    const resolveRestoreController = useCallback((): ScrollRestoreController => {
+      const existing = restoreControllerRef.current;
+      if (existing !== null) {
+        return existing;
+      }
+      const controller = createScrollRestoreController({
+        target: restoreTargetRef.current,
+        initialContentHeight: contentHeightRef.current,
+        initialListHeight: listHeightRef.current,
+        scrollToOffset: (offset) => {
+          listRef.current?.scrollToOffset({ offset, animated: false });
+        },
+        markRestored: (offset) => {
+          restoredRef.current = true;
+          if (offset !== null) {
+            offsetRef.current = offset;
+          }
+        },
+      });
+      restoreControllerRef.current = controller;
+      return controller;
+    }, []);
+
     const tryRestoreScroll = useCallback((contentHeight?: number) => {
       if (restoredRef.current) {
         return;
       }
       const target = restoreTargetRef.current;
       if (target > 0) {
-        // 内容还没测量到目标偏移（首帧高度不足）时继续等下一次 onContentSizeChange，
-        // 否则 scrollToOffset 会被 FlatList 静默吞掉，续读位置就丢了。
-        if (contentHeight !== undefined && contentHeight > 0 && contentHeight <= target) {
-          return;
+        // UX-12：视口高度与内容高度都就绪才允许判定；onLayout 先到时绝不再绕过
+        // 内容高度守卫直接抢滚，否则 scrollToOffset 会被 FlatList 静默吞掉。
+        const controller = resolveRestoreController();
+        if (contentHeight !== undefined) {
+          contentHeightRef.current = contentHeight;
+          controller.onContentSizeChange(contentHeight);
+        } else {
+          controller.onLayout(listHeightRef.current);
         }
-        listRef.current?.scrollToOffset({ offset: target, animated: false });
-        restoredRef.current = true;
-        offsetRef.current = target;
         return;
       }
       // 没有像素偏移但续读落在章中段（例如上次切换章节后直接退出）：按段落索引回锚。
@@ -1943,6 +1986,14 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
       }
       restoredRef.current = true;
       offsetRef.current = 0;
+    }, [resolveRestoreController]);
+
+    /** 用户主动拖动：立即接管并标完成，清掉兜底定时器，不再把位置抢回续读目标。 */
+    const handleScrollBeginDrag = useCallback((): void => {
+      if (restoreControllerRef.current !== null) {
+        restoreControllerRef.current.onUserDrag();
+      }
+      restoredRef.current = true;
     }, []);
 
 
@@ -2398,10 +2449,12 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
             tryRestoreScroll();
           }}
           onContentSizeChange={(_width, height) => {
+            contentHeightRef.current = height;
             tryRestoreScroll(height);
             // 内容高度足够后判断「不可滚动 / 已到底」，覆盖短书与首帧整章可见的情况。
             updateEndReached(height, listHeightRef.current, offsetRef.current);
           }}
+          onScrollBeginDrag={handleScrollBeginDrag}
           initialNumToRender={12}
           maxToRenderPerBatch={10}
           windowSize={9}

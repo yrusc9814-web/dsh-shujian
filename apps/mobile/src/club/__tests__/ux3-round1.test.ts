@@ -9,15 +9,21 @@ import { describe, expect, it } from 'vitest';
 import {
   buildSprintCardView,
   buildSprintPackSelection,
+  isSprintPackEligible,
   resolveSprintCreatePack,
   SPRINT_NO_ELIGIBLE_PACK_COPY,
 } from '../sprint-view-model';
 import {
   CLUB_MANUAL_REFRESH_OFFLINE_COPY,
+  CLUB_MANUAL_REFRESH_SERVER_COPY,
   CLUB_MANUAL_REFRESH_SYNCED_COPY,
   CLUB_MANUAL_REFRESH_UNAUTHORIZED_COPY,
   CLUB_OFFLINE_EMPTY_COPY,
+  CLUB_SERVER_EMPTY_COPY,
+  CLUB_UNAUTHORIZED_EMPTY_COPY,
   describeManualRefreshFeedback,
+  resolveClubOverviewEmptyState,
+  resolveClubStatusChipLabel,
   shouldShowClubOfflineEmptyState,
 } from '../view-model';
 import type {
@@ -245,6 +251,65 @@ describe('UX-16：发起答题赛选书与题量校验', () => {
     expect(SPRINT_NO_ELIGIBLE_PACK_COPY).toBe('暂无满 10 题的云端书包，请先上传题包');
   });
 
+  it('UX-16：混合题包按客观题数判定（9 单选 + 2 主观 = 11 总题，客观 9 禁选并标明客观题数）', () => {
+    const mixed = [
+      { packId: 'pack-mixed', title: '混合书', questionCount: 11, objectiveQuestionCount: 9 },
+    ];
+    const selection = buildSprintPackSelection(mixed);
+    expect(selection.hasEligiblePack).toBe(false);
+    expect(selection.selectedPackId).toBeNull();
+    expect(selection.defaultPackId).toBeNull();
+    const option = selection.options[0];
+    expect(option?.disabled).toBe(true);
+    expect(option?.questionCount).toBe(11);
+    expect(option?.objectiveQuestionCount).toBe(9);
+    expect(option?.label).toBe('混合书 · 客观 9 题（不足 10 题）');
+    expect(buildSprintPackSelection(mixed, 'pack-mixed').selectedPackId).toBeNull();
+    expect(resolveSprintCreatePack(mixed, 'pack-mixed')).toBeNull();
+    expect(isSprintPackEligible({ questionCount: 11, objectiveQuestionCount: 9 })).toBe(false);
+  });
+
+  it('UX-16：纯 10 客观题可选；客观题数与总题数不同但仍满 10 题时按客观数展示且可选', () => {
+    const eligible = [
+      { packId: 'pack-pure', title: '纯客观', questionCount: 10, objectiveQuestionCount: 10 },
+      { packId: 'pack-more', title: '混合满额', questionCount: 15, objectiveQuestionCount: 12 },
+      { packId: 'pack-mixed-low', title: '混合不足', questionCount: 11, objectiveQuestionCount: 9 },
+    ];
+    const selection = buildSprintPackSelection(eligible);
+    expect(selection.hasEligiblePack).toBe(true);
+    expect(selection.defaultPackId).toBe('pack-pure');
+    expect(selection.selectedPackId).toBe('pack-pure');
+    const pure = selection.options.find((option) => option.packId === 'pack-pure');
+    expect(pure?.disabled).toBe(false);
+    expect(pure?.label).toBe('纯客观 · 10 题');
+    const more = selection.options.find((option) => option.packId === 'pack-more');
+    expect(more?.disabled).toBe(false);
+    expect(more?.label).toBe('混合满额 · 客观 12 题');
+    const low = selection.options.find((option) => option.packId === 'pack-mixed-low');
+    expect(low?.disabled).toBe(true);
+    expect(low?.label).toBe('混合不足 · 客观 9 题（不足 10 题）');
+    expect(resolveSprintCreatePack(eligible, 'pack-more')?.packId).toBe('pack-more');
+    expect(resolveSprintCreatePack(eligible, 'pack-mixed-low')).toBeNull();
+  });
+
+  it('UX-16：老书包无 objectiveQuestionCount 时按 questionCount 回落', () => {
+    const legacy = [
+      { packId: 'pack-old-small', title: '旧小包', questionCount: 9 },
+      { packId: 'pack-old-ok', title: '旧合格包', questionCount: 10 },
+    ];
+    const selection = buildSprintPackSelection(legacy);
+    expect(selection.defaultPackId).toBe('pack-old-ok');
+    expect(selection.selectedPackId).toBe('pack-old-ok');
+    expect(selection.options[0]?.disabled).toBe(true);
+    expect(selection.options[0]?.objectiveQuestionCount).toBeUndefined();
+    expect(selection.options[0]?.label).toBe('旧小包 · 9 题（不足 10 题）');
+    expect(selection.options[1]?.disabled).toBe(false);
+    expect(selection.options[1]?.label).toBe('旧合格包 · 10 题');
+    expect(isSprintPackEligible({ questionCount: 10 })).toBe(true);
+    expect(isSprintPackEligible({ questionCount: 9 })).toBe(false);
+    expect(resolveSprintCreatePack(legacy, null)?.packId).toBe('pack-old-ok');
+  });
+
   it('resolveSprintCreatePack：把所选合格书包传给创建逻辑', () => {
     expect(resolveSprintCreatePack(packs, 'pack-c')?.packId).toBe('pack-c');
     expect(resolveSprintCreatePack(packs, null)?.packId).toBe('pack-b');
@@ -277,14 +342,137 @@ describe('UX-15：手动刷新三分支提示', () => {
     expect(describeManualRefreshFeedback({ syncStatus: 'unauthorized', overviewFailure: 'offline' })).toEqual(expected);
     expect(CLUB_MANUAL_REFRESH_UNAUTHORIZED_COPY).toBe('登录已失效，请到设置里重新加入');
   });
+
+  it('5xx / 服务端异常（overviewFailure = error）→ 书院暂时连不上，不误报当前离线', () => {
+    const expected = { message: '书院暂时连不上，请稍后重试', tone: 'poke', ok: false };
+    expect(describeManualRefreshFeedback({ syncStatus: 'synced', overviewFailure: 'error' })).toEqual(expected);
+    expect(describeManualRefreshFeedback({ syncStatus: 'offline', overviewFailure: 'error' })).toEqual(expected);
+    expect(describeManualRefreshFeedback({ syncStatus: 'not_configured', overviewFailure: 'error' })).toEqual(expected);
+    expect(CLUB_MANUAL_REFRESH_SERVER_COPY).toBe('书院暂时连不上，请稍后重试');
+  });
 });
 
-describe('UX-19：新绑定无缓存离线空态', () => {
+describe('UX-19：首次无缓存 5xx / 服务端异常空态（不伪装 0 人 0 分）', () => {
   it('无总览且离线才展示离线空态', () => {
     expect(CLUB_OFFLINE_EMPTY_COPY).toBe('离线中，暂无缓存数据');
     expect(shouldShowClubOfflineEmptyState({ hasOverview: false, offline: true })).toBe(true);
     expect(shouldShowClubOfflineEmptyState({ hasOverview: true, offline: true })).toBe(false);
     expect(shouldShowClubOfflineEmptyState({ hasOverview: false, offline: false })).toBe(false);
+  });
+
+  it('首次无缓存 503（server）展示独立空态，且不进入离线空态', () => {
+    expect(CLUB_SERVER_EMPTY_COPY).toBe('书院暂时连不上，请稍后重试');
+    expect(
+      resolveClubOverviewEmptyState({
+        hasOverview: false,
+        offline: false,
+        overviewFailure: 'server',
+      }),
+    ).toEqual({
+      kind: 'server',
+      copy: '书院暂时连不上，请稍后重试',
+      showSettingsAction: false,
+    });
+  });
+
+  it('首次无缓存 401（unauthorized）展示重新加入文案并提供去设置入口', () => {
+    expect(CLUB_UNAUTHORIZED_EMPTY_COPY).toBe('登录已失效，请到设置里重新加入');
+    expect(
+      resolveClubOverviewEmptyState({
+        hasOverview: false,
+        offline: false,
+        overviewFailure: 'unauthorized',
+      }),
+    ).toEqual({
+      kind: 'unauthorized',
+      copy: '登录已失效，请到设置里重新加入',
+      showSettingsAction: true,
+    });
+  });
+
+  it('离线空态 / 有总览 / 在线成功态判定', () => {
+    expect(
+      resolveClubOverviewEmptyState({
+        hasOverview: false,
+        offline: true,
+        overviewFailure: 'offline',
+      }),
+    ).toEqual({
+      kind: 'offline',
+      copy: '离线中，暂无缓存数据',
+      showSettingsAction: false,
+    });
+    expect(
+      resolveClubOverviewEmptyState({
+        hasOverview: true,
+        offline: true,
+        overviewFailure: 'offline',
+      }),
+    ).toEqual({ kind: null, copy: null, showSettingsAction: false });
+    expect(
+      resolveClubOverviewEmptyState({
+        hasOverview: false,
+        offline: false,
+        overviewFailure: 'none',
+      }),
+    ).toEqual({ kind: null, copy: null, showSettingsAction: false });
+  });
+
+  it('顶部状态 Chip：服务端异常显示「连接异常」，有总览显示人数，院长优先', () => {
+    expect(
+      resolveClubStatusChipLabel({
+        isAdmin: false,
+        hasOverview: false,
+        leaderCount: 0,
+        offline: false,
+        overviewFailure: 'server',
+      }),
+    ).toBe('连接异常');
+    expect(
+      resolveClubStatusChipLabel({
+        isAdmin: false,
+        hasOverview: false,
+        leaderCount: 0,
+        offline: false,
+        overviewFailure: 'unauthorized',
+      }),
+    ).toBe('登录失效');
+    expect(
+      resolveClubStatusChipLabel({
+        isAdmin: false,
+        hasOverview: false,
+        leaderCount: 0,
+        offline: true,
+        overviewFailure: 'offline',
+      }),
+    ).toBe('离线');
+    expect(
+      resolveClubStatusChipLabel({
+        isAdmin: false,
+        hasOverview: true,
+        leaderCount: 3,
+        offline: false,
+        overviewFailure: 'none',
+      }),
+    ).toBe('3 人');
+    expect(
+      resolveClubStatusChipLabel({
+        isAdmin: true,
+        hasOverview: false,
+        leaderCount: 0,
+        offline: false,
+        overviewFailure: 'server',
+      }),
+    ).toBe('院长');
+    expect(
+      resolveClubStatusChipLabel({
+        isAdmin: false,
+        hasOverview: false,
+        leaderCount: 0,
+        offline: false,
+        overviewFailure: 'none',
+      }),
+    ).toBe('同步中');
   });
 });
 
@@ -293,13 +481,31 @@ describe('接线断言（源码只读）', () => {
   const viewSource = readSource('../ClubTabView.tsx');
   const settingsSource = readSource('../../settings/SettingsOverlay.tsx');
 
-  it('ClubTabView：离线空态展示文案 + 重试，且隐藏 0 人 / 0 分与空动态墙', () => {
-    expect(viewSource).toContain('CLUB_OFFLINE_EMPTY_COPY');
+  it('ClubTabView：三类无缓存失败空态（离线 / 服务端异常 / 401）+ 重试，且隐藏 0 人 / 0 分与空动态墙', () => {
+    expect(viewSource).toContain('resolveClubOverviewEmptyState({');
+    expect(viewSource).toContain('resolveClubStatusChipLabel({');
+    expect(viewSource).toContain('{emptyState.copy}');
     expect(viewSource).toContain("overviewLoading ? '重试中…' : '重试'");
     expect(viewSource).toContain('void handleManualRefresh();');
-    expect(viewSource).toContain('const offlineEmpty = offline && overview === null;');
-    expect(viewSource).toContain('offlineEmpty\n        ? {}\n        : {\n            figures:');
-    expect(viewSource).toContain('{!offlineEmpty ? (');
+    expect(viewSource).toContain('const overviewEmpty = emptyState.kind !== null;');
+    expect(viewSource).toContain('overviewEmpty\n        ? {}\n        : {\n            figures:');
+    expect(viewSource).toContain('{!overviewEmpty ? (');
+    expect(viewSource).toContain('emptyState.showSettingsAction ? (');
+    expect(viewSource).toContain('<KeyCapsule label="去设置" onPress={onOpenSettings} />');
+  });
+
+  it('ClubTabView：R2-04 打卡墙副标题与真实历史过滤语义对齐', () => {
+    expect(viewSource).toContain('subtitle="展示亲友最近的真实打卡，历史补录不会混进来。"');
+    expect(viewSource).not.toContain('只展示真实的当周打卡，历史补录不会混进来。');
+  });
+
+  it('use-club-tab：暴露 overviewFailure 区分 none / offline / server / unauthorized', () => {
+    expect(useClubTabSource).toContain('readonly overviewFailure: ClubOverviewFailureState;');
+    expect(useClubTabSource).toContain("useState<ClubOverviewFailureState>('none')");
+    expect(useClubTabSource).toContain("setOverviewFailure('server')");
+    expect(useClubTabSource).toContain("setOverviewFailure('unauthorized')");
+    expect(useClubTabSource).toContain("setOverviewFailure('offline')");
+    expect(useClubTabSource).toContain("setOverviewFailure(result.source === 'cache' ? 'offline' : 'none')");
   });
 
   it('ClubTabView：发起区选书 Chip + 禁用不足 10 题 + 发起本周答题赛入口', () => {

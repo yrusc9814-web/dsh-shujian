@@ -223,6 +223,20 @@ export interface PracticeSession {
   readonly resumed: boolean;
 }
 
+/**
+ * 退出「现在练一遍」的结果判别（UX-02）。
+ *
+ * - `restored`：从磁盘恢复了普通练习快照（含原 `currentIndex`）；
+ * - `empty`：读库成功，但没有可恢复的普通快照；
+ * - `error`：读库失败 / 本地库未就绪；必须保留原状，绝不新开普通练习；
+ * - `cancelled`：当前不是练习会话，或期间被切走 / 卸载。
+ */
+export type ExitDrillSessionOutcome =
+  | { readonly status: 'restored'; readonly session: PracticeSession }
+  | { readonly status: 'empty' }
+  | { readonly status: 'error' }
+  | { readonly status: 'cancelled' };
+
 /** 一次客观题提交的结果。 */
 export interface PracticeSubmitResult {
   readonly answer: PracticeSessionAnswer;
