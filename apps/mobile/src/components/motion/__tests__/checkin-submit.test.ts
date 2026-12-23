@@ -8,7 +8,8 @@
  * - 统一共享开关：与首页共用同一组语义 / 组件，默认关 = 分享给书友、未入书院不显示、
  *   退出书院复位默认关。
  */
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
 import {
@@ -30,6 +31,29 @@ function readSource(relativePath: string): string {
   const url = new URL(relativePath, import.meta.url);
   const filePath = decodeURIComponent(url.pathname).replace(/^\/([A-Za-z]:)/, '$1');
   return readFileSync(filePath, 'utf8');
+}
+
+function mobileRoot(): string {
+  const url = new URL('../../../..', import.meta.url);
+  return decodeURIComponent(url.pathname).replace(/^\/([A-Za-z]:)/, '$1');
+}
+
+function collectProductionSources(directory: string): string[] {
+  const collected: string[] = [];
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const fullPath = join(directory, entry.name);
+    if (entry.isDirectory()) {
+      if (entry.name === '__tests__' || entry.name === 'node_modules') {
+        continue;
+      }
+      collected.push(...collectProductionSources(fullPath));
+      continue;
+    }
+    if (/\.(ts|tsx)$/.test(entry.name) && !/\.(test|spec)\.(ts|tsx)$/.test(entry.name)) {
+      collected.push(fullPath);
+    }
+  }
+  return collected;
 }
 
 function deferred<T>(): {
@@ -244,6 +268,7 @@ describe('新建抽屉 / 宿主 / 数据层接线', () => {
   const librarySource = readSource('../../../library/use-library.ts');
   const todaySource = readSource('../../../today/TodayTab.tsx');
   const toggleSource = readSource('../../CheckinVisibilityToggle.tsx');
+  const clubTabSource = readSource('../../../club/ClubTabView.tsx');
 
   it('抽屉：空串 / 单飞走共享控制器，按钮 busy 显示「正在保存…」并禁用', () => {
     expect(sheetSource).toContain('createCheckinSubmitController');
@@ -272,6 +297,24 @@ describe('新建抽屉 / 宿主 / 数据层接线', () => {
     );
     expect(indexSource).toContain('const saved = await library.saveCheckin(note, shareChoice);');
     expect(indexSource).toContain('return saved;');
+    // T-M5-UX3-round2：存档成功同时递增今日页与书院页刷新令牌，书院页日历立即变绿。
+    expect(indexSource).toMatch(
+      /if \(saved\) \{\s*setTodayRefreshToken\(\(previous\) => previous \+ 1\);\s*(?:\/\/[^\n]*\n\s*)?setClubRefreshToken\(\(previous\) => previous \+ 1\);\s*\}/,
+    );
+  });
+
+  it('生产代码（src 与 app）不再残留旧开关文案「同步分享到书院动态」', () => {
+    expect(clubTabSource).not.toContain('同步分享到书院动态');
+    const root = mobileRoot();
+    const files = [
+      ...collectProductionSources(join(root, 'src')),
+      ...collectProductionSources(join(root, 'app')),
+    ];
+    expect(files.length).toBeGreaterThan(0);
+    const offenders = files.filter((filePath) =>
+      readFileSync(filePath, 'utf8').includes('同步分享到书院动态'),
+    );
+    expect(offenders).toEqual([]);
   });
 
   it('use-library：saveCheckin 成功返回 true，失败 / 空串 / 未就绪返回 false 并弹提示', () => {

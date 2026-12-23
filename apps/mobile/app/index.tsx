@@ -1036,10 +1036,10 @@ export default function ShowcaseScreen(): React.JSX.Element {
     setClubWelcome(false);
   }, []);
 
-  /** 书院欢迎态「加入书院」：收起欢迎层并把设置页打开到最上层（设置页里有加入书院入口）。 */
+  /** 书院欢迎态「加入书院」：收起欢迎层并直达设置页「书院与同步」区块（与未绑定书院页入口一致）。 */
   const handleOpenSettingsFromWelcome = useCallback(() => {
     setClubWelcome(false);
-    setSettingsInitialSection(null);
+    setSettingsInitialSection('club');
     setSettingsOpen(true);
   }, []);
 
@@ -1069,6 +1069,8 @@ export default function ShowcaseScreen(): React.JSX.Element {
       const saved = await library.saveCheckin(note, shareChoice);
       if (saved) {
         setTodayRefreshToken((previous) => previous + 1);
+        // T-M5-UX3-round2：书院页停着时用底栏「+」打卡，立即重读本机打卡日期并刷新总览。
+        setClubRefreshToken((previous) => previous + 1);
       }
       return saved;
     },

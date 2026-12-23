@@ -122,15 +122,29 @@ describe('UX-07 设置页直达「书院与同步」', () => {
     expect(resolveInitialSectionScrollY('other', 420)).toBeNull();
   });
 
-  it('app/index：书院页入口传 club 定位，其余设置入口不强制滚动', () => {
+  it('app/index：书院页与欢迎态入口传 club 定位，其余设置入口不强制滚动', () => {
     const appSource = readSource('../../app/index.tsx');
     expect(appSource).toContain('useState<SettingsInitialSection | null>(null)');
-    expect(appSource).toContain("setSettingsInitialSection('club');");
+    expect(appSource.match(/setSettingsInitialSection\('club'\);/g)?.length ?? 0).toBe(2);
     expect(appSource).toContain('const handleOpenSettingsForClubJoin = useCallback(() => {');
     expect(appSource).toContain('onOpenSettings={handleOpenSettingsForClubJoin}');
+    expect(appSource).toContain('onOpenSettings={handleOpenSettingsFromWelcome}');
     expect(appSource).toContain('initialSection={settingsInitialSection}');
+    // 书院页「去设置页加入书院」与欢迎态「加入书院」都直达「书院与同步」区块。
+    expect(appSource).toMatch(
+      /const handleOpenSettingsForClubJoin = useCallback\(\(\) => \{\s*setSettingsInitialSection\('club'\);\s*setSettingsOpen\(true\);\s*\}, \[\]\);/,
+    );
+    expect(appSource).toMatch(
+      /const handleOpenSettingsFromWelcome = useCallback\(\(\) => \{\s*setClubWelcome\(false\);\s*setSettingsInitialSection\('club'\);\s*setSettingsOpen\(true\);\s*\}, \[\]\);/,
+    );
     // 普通打开入口 / 关闭设置页时清空，避免上次的 club 定位残留。
-    expect(appSource.match(/setSettingsInitialSection\(null\);/g)?.length ?? 0).toBeGreaterThanOrEqual(4);
+    expect(appSource.match(/setSettingsInitialSection\(null\);/g)?.length ?? 0).toBeGreaterThanOrEqual(3);
+    expect(appSource).toMatch(
+      /const handleOpenSettings = useCallback\(\(\) => \{\s*setSettingsInitialSection\(null\);\s*setSettingsOpen\(true\);\s*\}, \[\]\);/,
+    );
+    expect(appSource).toMatch(
+      /const handleNavigateToAiSettings = useCallback\(\(\) => \{\s*setSettingsInitialSection\(null\);\s*setSettingsOpen\(true\);\s*\}, \[\]\);/,
+    );
 
     const clubTabSource = readSource('../club/ClubTabView.tsx');
     expect(clubTabSource).toContain('label="去设置页加入书院" onPress={onOpenSettings}');

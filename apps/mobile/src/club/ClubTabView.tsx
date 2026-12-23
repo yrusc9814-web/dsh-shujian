@@ -716,7 +716,7 @@ export function ClubTabView({
             <View style={styles.sectionGap}>
               {feedItems.length === 0 ? (
                 <SansText variant="meta" style={styles.emptyHint}>
-                  还没有亲友分享打卡，到新建抽屉打卡时勾选「同步分享到书院动态」试试。
+                  还没有亲友分享打卡，去今日页或点底部「+」打卡，默认会分享给书友。
                 </SansText>
               ) : (
                 <View style={styles.feedList}>

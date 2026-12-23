@@ -120,13 +120,27 @@ describe('UX-18 书院页受控接线与点击反馈', () => {
     expect(describeCalendarDayTap('十二月', 23, after.has(23))).toBe('十二月23日已打卡');
     expect(describeCalendarDayTap('十二月', 22, after.has(22))).toBe('这天没有打卡');
   });
+
+  it('UX-18 收口：底栏「+」打卡成功后同时递增今日页与书院页刷新令牌', () => {
+    const appSource = readSource('../../../app/index.tsx');
+    expect(appSource).toMatch(
+      /const saved = await library\.saveCheckin\(note, shareChoice\);\s*if \(saved\) \{\s*setTodayRefreshToken\(\(previous\) => previous \+ 1\);\s*(?:\/\/[^\n]*\n\s*)?setClubRefreshToken\(\(previous\) => previous \+ 1\);\s*\}\s*return saved;/,
+    );
+  });
 });
 
-describe('UX-24 日历副标题准确', () => {
+describe('UX-24 日历副标题准确与空动态墙文案对齐', () => {
   const clubSource = readSource('../ClubTabView.tsx');
 
   it('副标题为「点按日期格查看当天是否打卡」', () => {
     expect(clubSource).toContain('subtitle="点按日期格查看当天是否打卡"');
     expect(clubSource).not.toContain('本机真实「读书打卡」日期，点按日期格查看当天打卡。');
+  });
+
+  it('空动态墙文案对齐默认分享语义，不再残留旧开关文案', () => {
+    expect(clubSource).toContain(
+      '还没有亲友分享打卡，去今日页或点底部「+」打卡，默认会分享给书友。',
+    );
+    expect(clubSource).not.toContain('同步分享到书院动态');
   });
 });
