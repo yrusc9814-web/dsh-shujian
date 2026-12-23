@@ -108,6 +108,8 @@ export const colors = {
  * （台呢 #0E3B2C + 白纸），这三档纸色绝不进入全局主题。
  * 夜读的正文是浅米 `#EAE4D7`，`ink2` / `link` 统一用 `#A9C4B7`（不新增颜色），
  * 正文与纸底对比度 ≥ 4.5:1。
+ * `evidenceInk` 专供「原书依据」高亮字色：暖纸 / 白纸上的水洼底与夜读 8% 暖色
+ * 高亮底上对比度均 ≥ 4.5:1（橙色竖线仍用 `colors.warning`，不随本字段变化）。
  */
 export const readerPaperThemes = {
   white: {
@@ -117,6 +119,7 @@ export const readerPaperThemes = {
     ink2: '#5E6064',
     link: '#3B36D9',
     hairline: '#E9E7E1',
+    evidenceInk: '#A8430B',
     barStyle: 'dark',
   },
   warm: {
@@ -126,6 +129,7 @@ export const readerPaperThemes = {
     ink2: '#5E6064',
     link: '#3B36D9',
     hairline: '#E4DCCB',
+    evidenceInk: '#A8430B',
     barStyle: 'dark',
   },
   night: {
@@ -135,6 +139,7 @@ export const readerPaperThemes = {
     ink2: '#A9C4B7',
     link: '#A9C4B7',
     hairline: 'rgba(234,228,215,0.18)',
+    evidenceInk: '#F6C177',
     barStyle: 'light',
   },
 } as const;

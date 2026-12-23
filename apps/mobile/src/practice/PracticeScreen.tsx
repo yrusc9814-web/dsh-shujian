@@ -218,6 +218,7 @@ export function PracticeScreen({
     setReviewControl,
     startDueReviewSession,
     startDrillSession,
+    exitDrillSession,
     isDrill,
     roleplayScenarios,
     roleplaySummaries,
@@ -358,6 +359,24 @@ export function PracticeScreen({
     [ensureSession],
   );
 
+  /**
+   * 退出「现在练一遍」：先恢复磁盘上的普通练习快照（UX-02）。
+   * 只有确实没有可恢复的普通会话时，才按调用方意图新开普通练习。
+   */
+  const leaveDrillForOrdinary = useCallback(
+    async (forceNewWhenMissing: boolean): Promise<void> => {
+      const restored = await exitDrillSession();
+      if (restored !== null) {
+        return;
+      }
+      await ensureSession({
+        bookId: scopeBookId,
+        forceNew: forceNewWhenMissing,
+      });
+    },
+    [ensureSession, exitDrillSession, scopeBookId],
+  );
+
   /** 切换作用域：问答模式下立即按新作用域重开一轮；review 只刷队列。 */
   const handleSelectScope = useCallback(
     (bookId: string | null) => {
@@ -389,10 +408,26 @@ export function PracticeScreen({
     setMode('quiz');
     setSummaryVisible(false);
     clearGradeFailure();
+    // 从 drill 返回问答：恢复磁盘普通练习，绝不留在临时练习会话里。
+    if (isDrill) {
+      setQuizPending(true);
+      void leaveDrillForOrdinary(false).finally(() => {
+        setQuizPending(false);
+      });
+      return;
+    }
     if (session === null || session.snapshot.completed) {
       bootQuiz(scopeBookId, false);
     }
-  }, [bootQuiz, cancelRoleplay, clearGradeFailure, scopeBookId, session]);
+  }, [
+    bootQuiz,
+    cancelRoleplay,
+    clearGradeFailure,
+    isDrill,
+    leaveDrillForOrdinary,
+    scopeBookId,
+    session,
+  ]);
 
   /** 切到错题复习：只刷新队列，不重置卡组 / 会话状态。 */
   const handleSelectReview = useCallback(() => {
@@ -552,8 +587,17 @@ export function PracticeScreen({
     }
     // 「再来一组 5 题」：明确 forceNew，避免恢复刚完成的旧会话。
     clearGradeFailure();
-    void ensureSession({ bookId: scopeBookId, forceNew: true });
     setSummaryVisible(false);
+    // drill 小结点「再来一组」：先退回普通练习；磁盘上有未完成进度时恢复它，
+    // 绝不用 drill 流程覆盖普通练习快照（UX-02）。
+    if (isDrill) {
+      setQuizPending(true);
+      void leaveDrillForOrdinary(true).finally(() => {
+        setQuizPending(false);
+      });
+      return;
+    }
+    void ensureSession({ bookId: scopeBookId, forceNew: true });
   }, [
     action,
     answerKey,
@@ -562,6 +606,8 @@ export function PracticeScreen({
     ensureSession,
     flushDraft,
     goNext,
+    isDrill,
+    leaveDrillForOrdinary,
     scopeBookId,
   ]);
 

@@ -18,10 +18,18 @@ import type { SqliteDriver } from '../db/driver';
 import { getMobileDatabase, initMobileLocalDatabase } from '../db/init';
 import { countPendingSyncOutbox } from '../db/outbox';
 import { buildCalendarModel } from './calendar-view-model';
-import { describeClubApiError } from './view-model';
 import {
+  describeClubApiError,
+  describeManualRefreshFeedback,
+  type ClubOverviewFetchFailure,
+} from './view-model';
+import {
+  buildSprintPackSelection,
   computeSprintDisplayRemainingSeconds,
   readMonotonicNowMs,
+  resolveSprintCreatePack,
+  SPRINT_NO_ELIGIBLE_PACK_COPY,
+  type SprintPackSelection,
 } from './sprint-view-model';
 import { SPRINT_BASE_SECONDS, SPRINT_GRACE_SECONDS } from '@glint/core';
 import { readClubOverviewCache } from '../sync/club-cache';
@@ -81,6 +89,11 @@ export interface UseClubTabOptions {
   readonly onClubOverviewChanged?: () => void;
 }
 
+/** `refreshAll` 结果：`failure === 'none'` 表示总览在线拉取成功。 */
+export interface ClubRefreshOutcome {
+  readonly failure: ClubOverviewFetchFailure;
+}
+
 /** `useClubTab` 返回值。 */
 export interface ClubTabController {
   readonly bound: boolean | null;
@@ -90,6 +103,8 @@ export interface ClubTabController {
   readonly overviewLoading: boolean;
   readonly sprint: SprintCurrentResponse | null;
   readonly cloudPacks: readonly CloudPackManifestEntry[];
+  /** 发起答题赛选书视图（默认第一本满 10 题的合格书包；不足 10 题禁用）。 */
+  readonly sprintPackSelection: SprintPackSelection;
   readonly creatingSprint: boolean;
   /** 离线中（当前展示的是上次缓存数据；在线刷新成功后归 false）。 */
   readonly offline: boolean;
@@ -97,11 +112,12 @@ export interface ClubTabController {
   readonly sprintRemainingSeconds: number;
   readonly calendarModel: ReturnType<typeof buildCalendarModel>;
   readonly feedItems: readonly ClubFeedItem[];
-  readonly refreshAll: () => Promise<void>;
+  readonly refreshAll: () => Promise<ClubRefreshOutcome>;
   readonly handleManualRefresh: () => Promise<void>;
   readonly handlePoke: (entry: ClubLeaderboardEntry) => Promise<void>;
   readonly handleToggleLike: (item: ClubFeedItem, nextLiked: boolean) => Promise<void>;
-  readonly handleCreateSprint: () => Promise<void>;
+  readonly handleSelectSprintPack: (packId: string | null) => void;
+  readonly handleCreateSprint: (packId?: string) => Promise<void>;
 }
 
 /** 书院页数据控制器。 */
@@ -115,6 +131,7 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
   const [overviewLoading, setOverviewLoading] = useState(false);
   const [sprint, setSprint] = useState<SprintCurrentResponse | null>(null);
   const [cloudPacks, setCloudPacks] = useState<readonly CloudPackManifestEntry[]>([]);
+  const [sprintPackChoice, setSprintPackChoice] = useState<string | null>(null);
   const [creatingSprint, setCreatingSprint] = useState(false);
   const [offline, setOffline] = useState(false);
   const [checkinDates, setCheckinDates] = useState<readonly string[]>([]);
@@ -263,11 +280,12 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
   }, []);
 
   /** 在线同步刷新：总览 + 冲榜赛 + 云书包（院长发起冲榜用）。 */
-  const refreshAll = useCallback(async (): Promise<void> => {
+  const refreshAll = useCallback(async (): Promise<ClubRefreshOutcome> => {
     const driver = await resolveClubDriver();
     if (driver === null || !mountedRef.current) {
-      return;
+      return { failure: 'error' };
     }
+    let overviewFailure: ClubOverviewFetchFailure = 'error';
     setOverviewLoading(true);
     try {
       // 离线打卡 / 待确认事件：刷新总览前先补传，书院的「我的本周总分」才能立刻对上。
@@ -285,9 +303,25 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
           setLikeOverrides(new Map());
           // `source === 'cache'` 说明在线拉取失败、回退到了上次缓存。
           setOffline(result.source === 'cache');
+          overviewFailure = result.source === 'cache' ? 'offline' : 'none';
+          // UX-04：在线总览已把本人最新 role 写回本地，这里同步刷新 UI 角色。
+          if (result.selfRole !== null && result.selfRole.length > 0) {
+            setSelfRole(result.selfRole);
+          }
         } else if (result.kind === 'network' || result.kind === 'timeout') {
           setOffline(true);
+          overviewFailure = 'offline';
+        } else if (result.kind === 'unauthorized') {
+          overviewFailure = 'unauthorized';
+        } else {
+          overviewFailure = 'error';
         }
+      } else if (result.ok) {
+        overviewFailure = result.source === 'cache' ? 'offline' : 'none';
+      } else if (result.kind === 'network' || result.kind === 'timeout') {
+        overviewFailure = 'offline';
+      } else if (result.kind === 'unauthorized') {
+        overviewFailure = 'unauthorized';
       }
       const sprintResult = await fetchCurrentSprint(driver, expoSecureSecretStore);
       if (mountedRef.current && sprintResult.ok) {
@@ -296,11 +330,16 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
       }
       if (mountedRef.current) {
         const status = await readClubSyncStatus(driver, expoSecureSecretStore);
-        if (status.member?.role === 'admin') {
+        const latestRole = status.member?.role ?? 'member';
+        setSelfRole(latestRole);
+        if (latestRole === 'admin') {
           const manifest = await fetchCloudPackManifest(driver, expoSecureSecretStore);
           if (mountedRef.current && manifest.ok) {
             setCloudPacks(manifest.manifest.packs);
           }
+        } else {
+          // 旧院长被移交后同步降级：清掉院长专属的云端书包选择。
+          setCloudPacks([]);
         }
         setCheckinDates(await readLocalCheckinDates(driver));
       }
@@ -339,11 +378,13 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
       }
     } catch {
       // 离线 / 异常：保留缓存帧，绝不崩页。
+      overviewFailure = 'offline';
     } finally {
       if (mountedRef.current) {
         setOverviewLoading(false);
       }
     }
+    return { failure: overviewFailure };
   }, [active, onClubUnreadChange]);
 
   useEffect(() => {
@@ -389,7 +430,7 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
     };
   }, [active, bound, refreshAll]);
 
-  /** 手动刷新：同步一轮 + 重拉总览 / 冲榜。 */
+  /** 手动刷新：同步一轮 + 重拉总览 / 冲榜；按真实结果提示，绝不假报已同步。 */
   const handleManualRefresh = useCallback(async (): Promise<void> => {
     if (overviewLoading) {
       return;
@@ -398,9 +439,13 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
     if (driver === null) {
       return;
     }
-    await syncClubNow(driver, expoSecureSecretStore);
-    await refreshAll();
-    showPillToast({ message: '已与书院同步', kind: 'checkin' });
+    const syncResult = await syncClubNow(driver, expoSecureSecretStore);
+    const refreshOutcome = await refreshAll();
+    const feedback = describeManualRefreshFeedback({
+      syncStatus: syncResult.status,
+      overviewFailure: refreshOutcome.failure,
+    });
+    showPillToast({ message: feedback.message, kind: feedback.tone });
     onClubDataChanged?.();
   }, [onClubDataChanged, overviewLoading, refreshAll]);
 
@@ -481,8 +526,18 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
     [],
   );
 
-  /** 院长一键发起周末冲榜赛（取云端已装 / 已传书包的第一本）。 */
-  const handleCreateSprint = useCallback(async (): Promise<void> => {
+  const sprintPackSelection = useMemo(
+    () => buildSprintPackSelection(cloudPacks, sprintPackChoice),
+    [cloudPacks, sprintPackChoice],
+  );
+
+  /** 切换发起答题赛所选书包（不可选 / 不合规的会在选择模型里回退到默认合格书包）。 */
+  const handleSelectSprintPack = useCallback((packId: string | null): void => {
+    setSprintPackChoice(packId);
+  }, []);
+
+  /** 院长发起周末冲榜赛：使用用户所选书包（默认第一本满 10 题的合格书包）。 */
+  const handleCreateSprint = useCallback(async (requestedPackId?: string): Promise<void> => {
     if (creatingSprint) {
       return;
     }
@@ -495,16 +550,19 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
       showPillToast({ message: describeClubApiError(manifest, Date.now()), kind: 'poke' });
       return;
     }
-    const firstPack = manifest.manifest.packs[0];
-    if (firstPack === undefined) {
-      showPillToast({ message: '书院云端还没有书包，先上传一本再发起答题赛吧', kind: 'poke' });
+    const targetPack = resolveSprintCreatePack(
+      manifest.manifest.packs,
+      requestedPackId ?? sprintPackSelection.selectedPackId,
+    );
+    if (targetPack === null) {
+      showPillToast({ message: SPRINT_NO_ELIGIBLE_PACK_COPY, kind: 'poke' });
       return;
     }
     setCreatingSprint(true);
     try {
       const created = await createClubSprint(driver, expoSecureSecretStore, {
-        packId: firstPack.packId,
-        title: `周末答题赛 · ${firstPack.title}`,
+        packId: targetPack.packId,
+        title: `周末答题赛 · ${targetPack.title}`,
       });
       if (!mountedRef.current) {
         return;
@@ -524,7 +582,7 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
         setCreatingSprint(false);
       }
     }
-  }, [creatingSprint, onClubOverviewChanged]);
+  }, [creatingSprint, onClubOverviewChanged, sprintPackSelection.selectedPackId]);
 
   const calendarModel = useMemo(() => buildCalendarModel(checkinDates, Date.now()), [checkinDates]);
 
@@ -548,6 +606,7 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
     overviewLoading,
     sprint,
     cloudPacks,
+    sprintPackSelection,
     creatingSprint,
     offline,
     sprintRemainingSeconds,
@@ -557,6 +616,7 @@ export function useClubTab(options: UseClubTabOptions): ClubTabController {
     handleManualRefresh,
     handlePoke,
     handleToggleLike,
+    handleSelectSprintPack,
     handleCreateSprint,
   };
 }

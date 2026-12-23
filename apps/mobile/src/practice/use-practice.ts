@@ -182,6 +182,13 @@ export interface PracticeController {
   readonly startDrillSession: (
     questions: readonly PracticeQuestionKey[],
   ) => Promise<PracticeSession | null>;
+  /**
+   * 退出当前「现在练一遍」会话并恢复磁盘上的普通练习快照（UX-02）。
+   *
+   * 只做被动恢复：绝不新建 / 覆盖普通快照；没有可恢复会话时返回 null，
+   * 由调用方决定是否新开普通练习。
+   */
+  readonly exitDrillSession: () => Promise<PracticeSession | null>;
   /** 当前会话是否为「现在练一遍」练习模式（UI 据此显示练习模式说明）。 */
   readonly isDrill: boolean;
   /** 当前作用域下的对练情境（内置剧本 + 知识卡兜底，VAN-246）。 */
@@ -1404,6 +1411,58 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
   );
 
   /**
+   * 退出「现在练一遍」并被动恢复磁盘上的普通练习（UX-02）。
+   *
+   * drill 只驻内存，正常返回后这里调用 `restorePracticeSession` 读回真实练习
+   * 快照（含原题序与当前题号），绝不新建、绝不覆盖。没有可恢复快照时清空会话
+   * 并返回 null，由调用方按需新开一轮普通练习。
+   */
+  const exitDrillSession = useCallback(async (): Promise<PracticeSession | null> => {
+    const current = sessionRef.current;
+    if (current === null || !isDrillSnapshot(current.snapshot)) {
+      return current;
+    }
+    const gen = ++sessionGenerationRef.current;
+    releaseStaleBusy(gen);
+    const driver = await resolveDriver();
+    if (!mountedRef.current || gen !== sessionGenerationRef.current || driver === null) {
+      return null;
+    }
+    try {
+      const restored = await restorePracticeSession(driver, {
+        shouldCommit: () => mountedRef.current && gen === sessionGenerationRef.current,
+      });
+      if (!mountedRef.current || gen !== sessionGenerationRef.current) {
+        return null;
+      }
+      if (restored === null) {
+        applySession(null);
+        return null;
+      }
+      applySession(restored);
+      // 普通快照可能属于另一本书：与首次进入训练页的被动恢复保持同一口径。
+      const restoredScope = restored.snapshot.scopeBookId;
+      if (restoredScope !== scopeBookIdRef.current) {
+        scopeBookIdRef.current = restoredScope;
+        setScopeBookIdState(restoredScope);
+        void loadCards(restoredScope);
+        void loadReviewQueue(restoredScope);
+        void loadRoleplay(restoredScope);
+      }
+      return restored;
+    } catch {
+      return null;
+    }
+  }, [
+    applySession,
+    loadCards,
+    loadReviewQueue,
+    loadRoleplay,
+    releaseStaleBusy,
+    resolveDriver,
+  ]);
+
+  /**
    * 选中一个情境开新局（VAN-246）。
    *
    * 铁律：开局只写内存态，**绝不落库**；切情境先失效在途请求，
@@ -1785,6 +1844,7 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
     setReviewControl,
     startDueReviewSession,
     startDrillSession,
+    exitDrillSession,
     isDrill: isDrillSnapshot(session?.snapshot ?? null),
     roleplayScenarios,
     roleplaySummaries,

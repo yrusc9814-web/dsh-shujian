@@ -19,7 +19,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactElement } from 'react';
-import { Keyboard, ScrollView, StyleSheet, TextInput, View } from 'react-native';
+import { Keyboard, ScrollView, Share, StyleSheet, TextInput, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ArrowLeft, RefreshCw, Upload } from 'lucide-react-native';
 
@@ -49,6 +49,7 @@ import {
   fetchAdminOverview,
   issueMemberTransferCode,
   readClubMemberProfile,
+  readClubServerUrl,
   removeClubMember,
   resetAdminRateLimit,
   revokeAdminInvite,
@@ -57,6 +58,7 @@ import {
   type ClubAdminOverviewResponse,
 } from '../sync';
 import {
+  buildAdminInviteShareMessage,
   describeAdminUploadSuccess,
   parseAdminUploadPack,
   resolveAdminError,
@@ -67,7 +69,6 @@ import {
   INLINE_CONFIRM_RESET_MS,
   buildClubAdminOverviewView,
   describeInlineConfirmLabel,
-  formatInviteExpiry,
   formatTransferCodeHint,
   type ClubAdminMemberView,
 } from './view-model';
@@ -85,6 +86,8 @@ export interface ClubAdminOverlayProps {
 interface IssuedInviteCode {
   readonly code: string;
   readonly expiresAtMs: number;
+  /** 本地配置中的书院服务地址，随邀请码一并展示与分享。 */
+  readonly serverUrl: string | null;
 }
 
 /** 瞬态明文换机码（只存内存，绝不落库）。 */
@@ -401,7 +404,21 @@ export function ClubAdminOverlay({
         handleAdminError(result);
         return;
       }
-      setIssuedCode({ code: result.data.code, expiresAtMs: result.data.expiresAtMs });
+      let serverUrl: string | null = null;
+      try {
+        serverUrl = await readClubServerUrl(activeDriver);
+      } catch {
+        // 读本地配置失败不拦截邀请码展示：地址行回落「请向院长确认」。
+        serverUrl = null;
+      }
+      if (!mountedRef.current) {
+        return;
+      }
+      setIssuedCode({
+        code: result.data.code,
+        expiresAtMs: result.data.expiresAtMs,
+        serverUrl,
+      });
       setNoteDraft('');
       showPillToast({ message: '已生成新的邀请码', kind: 'checkin' });
       await refreshOverview(activeDriver, true);
@@ -415,6 +432,26 @@ export function ClubAdminOverlay({
       }
     }
   }, [creatingInvite, guardDriver, handleAdminError, noteDraft, refreshOverview]);
+
+  /** 调起系统分享面板发送完整邀请信息（地址 + 8 位码 + 有效期）。 */
+  const handleShareInvite = useCallback(async () => {
+    if (issuedCode === null) {
+      return;
+    }
+    const message = buildAdminInviteShareMessage({
+      serverUrl: issuedCode.serverUrl,
+      code: issuedCode.code,
+      expiresAtMs: issuedCode.expiresAtMs,
+      nowMs: Date.now(),
+    });
+    try {
+      await Share.share({ message });
+    } catch {
+      if (mountedRef.current) {
+        showPillToast({ message: '暂时无法调起系统分享', kind: 'poke' });
+      }
+    }
+  }, [issuedCode]);
 
   const handleRevokeInvite = useCallback(
     async (inviteId: string) => {
@@ -693,15 +730,25 @@ export function ClubAdminOverlay({
                 }}
               />
             </View>
-            <SerifText selectable style={styles.codeGlyph}>
-              {formatClubCode(issuedCode.code)}
-            </SerifText>
-            <SansText variant="meta" style={styles.wellCopy}>
-              {formatInviteExpiry(issuedCode.expiresAtMs, nowMs)}
+            <SansText selectable style={styles.inviteShareBlock}>
+              {buildAdminInviteShareMessage({
+                serverUrl: issuedCode.serverUrl,
+                code: issuedCode.code,
+                expiresAtMs: issuedCode.expiresAtMs,
+                nowMs,
+              })}
             </SansText>
             <SansText variant="caption" style={styles.wellHint}>
               仅本次显示，关闭后仅存哈希
             </SansText>
+            <QuietCapsule
+              label="分享邀请信息"
+              size="small"
+              style={styles.inviteShareAction}
+              onPress={() => {
+                void handleShareInvite();
+              }}
+            />
           </WashWell>
         ) : null}
 
@@ -990,6 +1037,16 @@ const styles = StyleSheet.create({
   wellCopy: {
     marginTop: 4,
     color: colors.ink2,
+  },
+  inviteShareBlock: {
+    marginTop: 8,
+    color: colors.ink,
+    fontSize: 14,
+    lineHeight: 21,
+  },
+  inviteShareAction: {
+    marginTop: 12,
+    alignSelf: 'flex-start',
   },
   wellHint: {
     marginTop: 6,

@@ -55,10 +55,12 @@ import { colors, SerifText, SansText } from '../theme';
 import { degreesToPosterHue } from './avatar-hue';
 import {
   buildSprintCardView,
+  SPRINT_NO_ELIGIBLE_PACK_COPY,
 } from './sprint-view-model';
 import {
   buildSprintInProgressCopy,
   CLUB_OFFLINE_BANNER_COPY,
+  CLUB_OFFLINE_EMPTY_COPY,
   shouldRenderDevProbe,
 } from './view-model';
 import {
@@ -339,7 +341,7 @@ export function ClubTabView({
     overview,
     overviewLoading,
     sprint,
-    cloudPacks,
+    sprintPackSelection,
     creatingSprint,
     offline,
     sprintRemainingSeconds,
@@ -348,6 +350,7 @@ export function ClubTabView({
     handleManualRefresh,
     handlePoke,
     handleToggleLike,
+    handleSelectSprintPack,
     handleCreateSprint,
   } = useClubTab({
     active,
@@ -363,14 +366,18 @@ export function ClubTabView({
   );
   const myTotalPoints = me?.totalPoints ?? 0;
   const isAdmin = selfRole === 'admin';
+  const offlineEmpty = offline && overview === null;
   const sprintCard = useMemo(
     () =>
       buildSprintCardView(sprint, {
         isAdmin,
-        hasCloudPacks: cloudPacks.length > 0,
+        hasCloudPacks: sprintPackSelection.hasEligiblePack,
       }),
-    [cloudPacks.length, isAdmin, sprint],
+    [isAdmin, sprint, sprintPackSelection.hasEligiblePack],
   );
+  const showCreateSection = isAdmin && sprintCard.createWindowOpen;
+  const createButtonLabel =
+    sprintCard.phase === 'none' ? '发起周末答题赛' : '发起本周答题赛';
 
   /** 未绑定引导态（Baize Folio 白纸）：一键跳设置 + 折叠调试探针。 */
   if (bound !== true) {
@@ -441,24 +448,50 @@ export function ClubTabView({
           subtitle={overview?.clubName ?? '亲友共读'}
           trailing={
             <Chip
-              label={isAdmin ? '院长' : `${overview?.leaderboard.length ?? 0} 人`}
+              label={
+                isAdmin
+                  ? '院长'
+                  : overview === null
+                    ? offline
+                      ? '离线'
+                      : '同步中'
+                    : `${overview.leaderboard.length} 人`
+              }
               surface="felt"
               selected
             />
           }
         />
       }
-      figures={
-        <FigureTrio
-          items={[
-            { value: `${overview?.leaderboard.length ?? 0}`, unit: '人', label: '共读亲友' },
-            { value: `${myTotalPoints}`, unit: '分', label: '我的本周总分' },
-            { value: `${me?.studyDayCount ?? 0}`, unit: '天', label: '本周学习' },
-          ]}
-        />
-      }
+      {...(offlineEmpty
+        ? {}
+        : {
+            figures: (
+              <FigureTrio
+                items={[
+                  { value: `${overview?.leaderboard.length ?? 0}`, unit: '人', label: '共读亲友' },
+                  { value: `${myTotalPoints}`, unit: '分', label: '我的本周总分' },
+                  { value: `${me?.studyDayCount ?? 0}`, unit: '天', label: '本周学习' },
+                ]}
+              />
+            ),
+          })}
     >
       <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollBody}>
+        {offlineEmpty ? (
+          <WashWell style={styles.offlineEmptyWell}>
+            <SansText style={styles.offlineEmptyCopy}>{CLUB_OFFLINE_EMPTY_COPY}</SansText>
+            <KeyCapsule
+              label={overviewLoading ? '重试中…' : '重试'}
+              onPress={() => {
+                void handleManualRefresh();
+              }}
+              disabled={overviewLoading}
+              style={styles.sprintButton}
+            />
+          </WashWell>
+        ) : (
+          <>
         {offline ? (
           <View collapsable={false} style={styles.offlineBanner}>
             <SansText variant="meta" style={styles.offlineBannerText}>
@@ -541,15 +574,45 @@ export function ClubTabView({
                 style={styles.sprintButton}
               />
             ) : null}
-            {sprintCard.canCreate || (isAdmin && sprintCard.phase === 'none') ? (
-              <KeyCapsule
-                label={creatingSprint ? '正在发起…' : '发起周末答题赛'}
-                disabled={creatingSprint || cloudPacks.length === 0}
-                onPress={() => {
-                  void handleCreateSprint();
-                }}
-                style={styles.sprintButton}
-              />
+            {showCreateSection ? (
+              <>
+                {sprintPackSelection.hasEligiblePack ? (
+                  <>
+                    <SansText variant="caption" style={styles.sprintWindow}>
+                      选择发起比赛的书包
+                    </SansText>
+                    <View style={styles.sprintPackChips}>
+                      {sprintPackSelection.options.map((option) => (
+                        <Chip
+                          key={option.packId}
+                          label={option.label}
+                          selected={sprintPackSelection.selectedPackId === option.packId}
+                          style={option.disabled ? styles.packChipDisabled : undefined}
+                          {...(option.disabled
+                            ? {}
+                            : {
+                                onPress: () => {
+                                  handleSelectSprintPack(option.packId);
+                                },
+                              })}
+                        />
+                      ))}
+                    </View>
+                  </>
+                ) : (
+                  <SansText variant="caption" style={styles.sprintWindow}>
+                    {sprintPackSelection.emptyCopy ?? SPRINT_NO_ELIGIBLE_PACK_COPY}
+                  </SansText>
+                )}
+                <KeyCapsule
+                  label={creatingSprint ? '正在发起…' : createButtonLabel}
+                  disabled={creatingSprint || !sprintCard.canCreate}
+                  onPress={() => {
+                    void handleCreateSprint(sprintPackSelection.selectedPackId ?? undefined);
+                  }}
+                  style={styles.sprintButton}
+                />
+              </>
             ) : null}
             {sprintCard.showBadge && sprintCard.badgeTitle !== null ? (
               <View style={styles.badgeBlock}>
@@ -613,18 +676,21 @@ export function ClubTabView({
           )}
         </View>
         <Hairline style={styles.sectionDivider} />
+          </>
+        )}
 
         {/* 个人周 / 月打卡日历 */}
         <SectionHead
           title="我的打卡日历"
-          subtitle="本机真实「读书打卡」日期，点按日期格查看当天打卡。"
+          subtitle="点按日期格查看当天是否打卡"
         />
         <View style={styles.sectionGap}>
           <CalendarWeekMonthMorph
             monthLabel={calendarModel.monthLabel}
             daysInMonth={calendarModel.daysInMonth}
             today={calendarModel.today}
-            initialCheckedDays={calendarModel.checkedDays}
+            firstWeekdayOffset={calendarModel.firstWeekdayOffset}
+            checkedDays={calendarModel.checkedDays}
             onDayPress={(day, checked) => {
               showPillToast({
                 message: describeCalendarDayTap(calendarModel.monthLabel, day, checked),
@@ -636,35 +702,40 @@ export function ClubTabView({
             {CALENDAR_CHECKED_LEGEND_COPY}
           </SansText>
         </View>
-        <Hairline style={styles.sectionDivider} />
 
-        {/* 亲友读书打卡墙（云端已过滤 historical: true） */}
-        <SectionHead
-          title="亲友读书打卡"
-          count={feedItems.length > 0 ? `${feedItems.length} 条` : undefined}
-          subtitle="只展示真实的当周打卡，历史补录不会混进来。"
-        />
-        <View style={styles.sectionGap}>
-          {feedItems.length === 0 ? (
-            <SansText variant="meta" style={styles.emptyHint}>
-              还没有亲友分享打卡，到新建抽屉打卡时勾选「同步分享到书院动态」试试。
-            </SansText>
-          ) : (
-            <View style={styles.feedList}>
-              {feedItems.map((item, index) => (
-                <View key={item.checkinId}>
-                  {index === 0 ? null : <Hairline style={styles.feedDivider} />}
-                  <ClubFeedRow
-                    item={item}
-                    onToggleLike={(target, nextLiked) => {
-                      void handleToggleLike(target, nextLiked);
-                    }}
-                  />
+        {!offlineEmpty ? (
+          <>
+            <Hairline style={styles.sectionDivider} />
+
+            {/* 亲友读书打卡墙（云端已过滤 historical: true） */}
+            <SectionHead
+              title="亲友读书打卡"
+              count={feedItems.length > 0 ? `${feedItems.length} 条` : undefined}
+              subtitle="只展示真实的当周打卡，历史补录不会混进来。"
+            />
+            <View style={styles.sectionGap}>
+              {feedItems.length === 0 ? (
+                <SansText variant="meta" style={styles.emptyHint}>
+                  还没有亲友分享打卡，到新建抽屉打卡时勾选「同步分享到书院动态」试试。
+                </SansText>
+              ) : (
+                <View style={styles.feedList}>
+                  {feedItems.map((item, index) => (
+                    <View key={item.checkinId}>
+                      {index === 0 ? null : <Hairline style={styles.feedDivider} />}
+                      <ClubFeedRow
+                        item={item}
+                        onToggleLike={(target, nextLiked) => {
+                          void handleToggleLike(target, nextLiked);
+                        }}
+                      />
+                    </View>
+                  ))}
                 </View>
-              ))}
+              )}
             </View>
-          )}
-        </View>
+          </>
+        ) : null}
 
         {/* 展台调试与探针（默认折叠；正式包整块不渲染） */}
         {shouldRenderDevProbe(__DEV__) ? (
@@ -701,6 +772,26 @@ const styles = StyleSheet.create({
   },
   offlineBannerText: {
     color: colors.ink2,
+  },
+  offlineEmptyWell: {
+    paddingHorizontal: 16,
+    paddingVertical: 16,
+    rowGap: 6,
+  },
+  offlineEmptyCopy: {
+    fontSize: 14,
+    lineHeight: 21,
+    color: colors.ink2,
+  },
+  sprintPackChips: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    columnGap: 8,
+    rowGap: 8,
+    marginTop: 4,
+  },
+  packChipDisabled: {
+    opacity: 0.45,
   },
   calendarLegend: {
     marginTop: 8,

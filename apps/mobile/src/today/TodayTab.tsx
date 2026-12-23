@@ -19,12 +19,13 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { RefObject } from 'react';
-import { Keyboard, Pressable, ScrollView, TextInput, View } from 'react-native';
+import { Keyboard, ScrollView, TextInput, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Settings } from 'lucide-react-native';
 
 import {
   CheckRing,
+  CheckinVisibilityToggle,
   FeltTitleBlock,
   FigureTrio,
   Hairline,
@@ -39,6 +40,7 @@ import {
   TextLink,
   WashWell,
   showPillToast,
+  useCheckinOnlyMe,
 } from '../components';
 import { useKeyboardAvoidScroll } from '../components/use-keyboard-avoid-scroll';
 import { colors, SansText, SerifText } from '../theme';
@@ -167,52 +169,7 @@ function CheckinComposer({
         }}
       />
       {showShareToggle ? (
-        <Pressable
-          onPress={onToggleOnlyMe}
-          accessibilityRole="switch"
-          accessibilityLabel="仅自己可见"
-          accessibilityState={{ checked: onlyMe }}
-          style={({ pressed }) => [
-            {
-              minHeight: 48,
-              marginTop: 4,
-              flexDirection: 'row',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              columnGap: 12,
-              opacity: pressed ? 0.7 : 1,
-            },
-          ]}
-        >
-          <View style={{ flex: 1 }}>
-            <SansText variant="caption" style={{ color: colors.ink }}>
-              仅自己可见
-            </SansText>
-            <SansText variant="caption" style={{ marginTop: 2, color: colors.ink3 }}>
-              {onlyMe ? '这条打卡只有自己看得到' : '关闭时打卡会分享给书院书友'}
-            </SansText>
-          </View>
-          <View
-            style={{
-              width: 40,
-              height: 24,
-              borderRadius: 12,
-              padding: 2,
-              justifyContent: 'center',
-              alignItems: onlyMe ? 'flex-end' : 'flex-start',
-              backgroundColor: onlyMe ? colors.ink : colors.hairline,
-            }}
-          >
-            <View
-              style={{
-                width: 20,
-                height: 20,
-                borderRadius: 10,
-                backgroundColor: colors.sheet,
-              }}
-            />
-          </View>
-        </Pressable>
+        <CheckinVisibilityToggle onlyMe={onlyMe} onToggle={onToggleOnlyMe} />
       ) : null}
       <View ref={submitRef} collapsable={false} style={{ marginTop: 10, alignSelf: 'flex-start' }}>
         <KeyCapsule
@@ -263,8 +220,8 @@ export function TodayTab({
   } = controller;
 
   const [checkinDraft, setCheckinDraft] = useState('');
-  /** 打卡可见性开关：默认关 = 共享给书友；打开 = 仅自己可见。 */
-  const [onlyMe, setOnlyMe] = useState(false);
+  /** 打卡可见性开关：与新建抽屉共用同一 hook（默认关 = 共享给书友；退出书院复位）。 */
+  const { onlyMe, toggleOnlyMe, resetOnlyMe, showShareToggle } = useCheckinOnlyMe(joinedClub);
   const [checkinBusy, setCheckinBusy] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   /** 打卡速记输入框 ref：键盘避让时限制滚动上限，避免把输入框顶出视口。 */
@@ -290,13 +247,6 @@ export function TodayTab({
     Keyboard.dismiss();
     setHistoryOpen(false);
   }, [closeCheckinToken]);
-  /** 未加入书院时开关不显示，也不保留上次打开状态，避免再次入院时默认「仅自己可见」。 */
-  useEffect(() => {
-    if (!joinedClub) {
-      setOnlyMe(false);
-    }
-  }, [joinedClub]);
-
   /**
    * 键盘避让：以打卡表单最下方的「保存打卡」按钮为锚点，测量按钮底边与聚焦输入框顶边，
    * 精确滚到按钮底边位于键盘顶上方 16dp；不再把很长的今日页整页滚到底。
@@ -372,10 +322,6 @@ export function TodayTab({
     onOpenReader({ bookId: recommendation.bookId, kind: 'continue' });
   }, [onOpenReader, recommendation]);
 
-  const toggleOnlyMe = useCallback(() => {
-    setOnlyMe((previous) => !previous);
-  }, []);
-
   const toggleHistory = useCallback(() => {
     if (historyOpen) {
       setHistoryOpen(false);
@@ -405,7 +351,7 @@ export function TodayTab({
           return;
         }
         setCheckinDraft('');
-        setOnlyMe(false);
+        resetOnlyMe();
         await controller.refresh();
         if (historyOpen) {
           await controller.loadCheckinHistory();
@@ -425,6 +371,7 @@ export function TodayTab({
     joinedClub,
     onSaveCheckin,
     onlyMe,
+    resetOnlyMe,
   ]);
 
   const showLoading = status === 'loading' && snapshot === null;
@@ -548,7 +495,7 @@ export function TodayTab({
                         <SansText
                           variant="caption"
                           numberOfLines={1}
-                          style={{ marginTop: 8, color: colors.ink3 }}
+                          style={{ marginTop: 8, color: colors.ink2 }}
                         >
                           {`摘自《${inspiration.bookTitle}》`}
                         </SansText>
@@ -610,7 +557,7 @@ export function TodayTab({
                 onSubmit={submitCheckin}
                 busy={busy || checkinBusy}
                 onlyMe={onlyMe}
-                showShareToggle={joinedClub}
+                showShareToggle={showShareToggle}
                 onToggleOnlyMe={toggleOnlyMe}
                 inputRef={checkinInputRef}
                 submitRef={checkinSubmitRef}

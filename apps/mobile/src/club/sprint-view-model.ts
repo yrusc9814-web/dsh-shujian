@@ -8,9 +8,16 @@
  * - 视图态映射：未开赛 / 进行中 / 已交卷 / 已结束 / 无赛事；
  * - 文案生成与 3D 徽章展示条件。
  */
-import { SPRINT_BASE_SECONDS, SPRINT_GRACE_SECONDS } from '@glint/core';
+import {
+  SPRINT_BASE_SECONDS,
+  SPRINT_GRACE_SECONDS,
+  SPRINT_QUESTION_COUNT,
+  toShanghaiDate,
+  toShanghaiWeekStart,
+} from '@glint/core';
 
 import type {
+  CloudPackManifestEntry,
   SprintCurrentResponse,
   SprintEventSummary,
   SprintLeaderboardEntry,
@@ -32,6 +39,8 @@ export interface SprintCardView {
   readonly windowLabel: string;
   readonly canStart: boolean;
   readonly canCreate: boolean;
+  /** 当前是否处于「可发起新一期」的窗口（无赛事，或上一期已结束且已跨上海自然周）。 */
+  readonly createWindowOpen: boolean;
   readonly showBadge: boolean;
   readonly badgeTitle: string | null;
   readonly badgeSubtitle: string | null;
@@ -334,6 +343,117 @@ export function shouldShowSprintBadge(
   return memberState === 'submitted';
 }
 
+/** 发起答题赛所需的最小题量（与后端 10 题一致）。 */
+export const SPRINT_PACK_MIN_QUESTIONS = SPRINT_QUESTION_COUNT;
+
+/** 全部云端书包都不满 10 题时的提示文案。 */
+export const SPRINT_NO_ELIGIBLE_PACK_COPY = '暂无满 10 题的云端书包，请先上传题包';
+
+/** 发起答题赛选书 Chip 视图。 */
+export interface SprintPackOption {
+  readonly packId: string;
+  readonly title: string;
+  readonly questionCount: number;
+  /** 题数不足 10 题时为 true（UI 禁用不可选）。 */
+  readonly disabled: boolean;
+  readonly label: string;
+}
+
+/** 发起答题赛选书视图模型。 */
+export interface SprintPackSelection {
+  readonly options: readonly SprintPackOption[];
+  readonly defaultPackId: string | null;
+  readonly selectedPackId: string | null;
+  readonly hasEligiblePack: boolean;
+  readonly emptyCopy: string | null;
+}
+
+/** 书包题量是否满足发起答题赛（至少 10 题）。 */
+export function isSprintPackEligible(pack: { readonly questionCount: number }): boolean {
+  if (!Number.isFinite(pack.questionCount)) {
+    return false;
+  }
+  return Math.floor(pack.questionCount) >= SPRINT_PACK_MIN_QUESTIONS;
+}
+
+/**
+ * 构建发起答题赛的书包选择视图：标出不足 10 题的禁用项，
+ * 默认选中第一本满 10 题的合格书包；全部不合格时给出清晰提示。
+ */
+export function buildSprintPackSelection(
+  packs: readonly Pick<CloudPackManifestEntry, 'packId' | 'title' | 'questionCount'>[],
+  selectedPackId?: string | null,
+): SprintPackSelection {
+  const options: SprintPackOption[] = packs.map((pack) => {
+    const count = Number.isFinite(pack.questionCount)
+      ? Math.max(0, Math.floor(pack.questionCount))
+      : 0;
+    const title = pack.title.trim().length > 0 ? pack.title.trim() : pack.packId;
+    const disabled = count < SPRINT_PACK_MIN_QUESTIONS;
+    return {
+      packId: pack.packId,
+      title,
+      questionCount: count,
+      disabled,
+      label: disabled
+        ? `${title} · ${count} 题（不足 ${SPRINT_PACK_MIN_QUESTIONS} 题）`
+        : `${title} · ${count} 题`,
+    };
+  });
+  const defaultPackId = options.find((option) => !option.disabled)?.packId ?? null;
+  const requested =
+    selectedPackId !== undefined && selectedPackId !== null && selectedPackId.length > 0
+      ? options.find((option) => option.packId === selectedPackId && !option.disabled) ?? null
+      : null;
+  const effectiveSelectedId = requested?.packId ?? defaultPackId;
+  return {
+    options,
+    defaultPackId,
+    selectedPackId: effectiveSelectedId,
+    hasEligiblePack: defaultPackId !== null,
+    emptyCopy: defaultPackId === null ? SPRINT_NO_ELIGIBLE_PACK_COPY : null,
+  };
+}
+
+/**
+ * 解析实际用于发起比赛的书包：
+ * - 指定了 `requestedPackId`：必须是满 10 题的合格书包，否则返回 null；
+ * - 未指定：默认取第一本满 10 题的合格书包。
+ */
+export function resolveSprintCreatePack<
+  T extends { readonly packId: string; readonly questionCount: number },
+>(packs: readonly T[], requestedPackId?: string | null): T | null {
+  const eligible = packs.filter((pack) => isSprintPackEligible(pack));
+  if (requestedPackId !== undefined && requestedPackId !== null && requestedPackId.length > 0) {
+    return eligible.find((pack) => pack.packId === requestedPackId) ?? null;
+  }
+  return eligible[0] ?? null;
+}
+
+/** 毫秒时间戳 → 上海自然周周一（`YYYY-MM-DD`）；非法输入返回 null。 */
+function shanghaiWeekStartOfMs(epochMs: number): string | null {
+  if (!Number.isFinite(epochMs)) {
+    return null;
+  }
+  try {
+    return toShanghaiWeekStart(toShanghaiDate(Math.trunc(epochMs)));
+  } catch {
+    return null;
+  }
+}
+
+/** 规范化上海自然周周一；非法输入返回 null。 */
+function normalizeShanghaiWeekStart(value: string): string | null {
+  if (value.trim().length === 0) {
+    return null;
+  }
+  try {
+    return toShanghaiWeekStart(value);
+  } catch {
+    return null;
+  }
+}
+
 /** 构建冲榜赛卡片视图模型。 */
 export function buildSprintCardView(
   current: SprintCurrentResponse | null,
@@ -354,6 +474,7 @@ export function buildSprintCardView(
       windowLabel: '',
       canStart: false,
       canCreate: options.isAdmin && options.hasCloudPacks,
+      createWindowOpen: true,
       showBadge: false,
       badgeTitle: null,
       badgeSubtitle: null,
@@ -389,7 +510,12 @@ export function buildSprintCardView(
   };
   let statusLine: string;
   if (phase === 'submitted' && submission !== null) {
-    const rankLabel = submission.rank !== null ? `第 ${submission.rank} 名` : '练习成绩';
+    const rankLabel =
+      submission.rank !== null
+        ? `第 ${submission.rank} 名`
+        : submission.eligibleForLeaderboard
+          ? '已入榜，待结算'
+          : '练习成绩';
     statusLine = submission.eligibleForLeaderboard
       ? `答对 ${submission.correctCount} 题 · 得分 ${submission.score} · ${rankLabel}`
       : `答对 ${submission.correctCount} 题 · 得分 ${submission.score} · 超时仅作练习不入榜`;
@@ -419,6 +545,21 @@ export function buildSprintCardView(
           : '周末答题赛 · 入榜纪念';
     badgeSubtitle = `答对 ${submission.correctCount} 题 · 用时 ${submission.effectiveElapsedSec} 秒`;
   }
+  // UX-03：上一期已结束且已跨上海自然周，允许院长发起本周新答题赛，
+  // 同时保留历史结果（名次 / 徽章 / 小榜单）展示。
+  const sprintEnded =
+    phase === 'ended' ||
+    phase === 'missed' ||
+    sprint.settledAtMs !== null ||
+    current.serverNowMs > sprint.windowEndMs;
+  const sprintWeekStart =
+    shanghaiWeekStartOfMs(sprint.windowStartMs) ?? normalizeShanghaiWeekStart(sprint.awardWeekStart);
+  const currentWeekStart = shanghaiWeekStartOfMs(current.serverNowMs);
+  const crossWeekEnded =
+    sprintEnded &&
+    sprintWeekStart !== null &&
+    currentWeekStart !== null &&
+    sprintWeekStart !== currentWeekStart;
   return {
     phase,
     phaseLabel: phaseLabels[phase],
@@ -427,7 +568,8 @@ export function buildSprintCardView(
     statusLine,
     windowLabel: describeSprintWindow(sprint),
     canStart: phase === 'not_started' || phase === 'in_progress',
-    canCreate: false,
+    canCreate: crossWeekEnded && options.isAdmin && options.hasCloudPacks,
+    createWindowOpen: crossWeekEnded,
     showBadge,
     badgeTitle,
     badgeSubtitle,

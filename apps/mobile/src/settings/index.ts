@@ -33,6 +33,7 @@ export {
   describeAiProvider,
   describeClubRoleLabel,
   describeClubSyncStatusLine,
+  describeUnboundClubSyncLine,
   formatReminderTime,
   isReminderPresetSelected,
   maskStoredApiKey,
@@ -42,5 +43,10 @@ export {
   placeholderModel,
   shiftReminderTime,
   summarizeSyncStatus,
+  resolveInitialSectionScrollY,
 } from './view-model';
-export type { ReminderPreset, SyncStatusSummary } from './view-model';
+export type {
+  ReminderPreset,
+  SettingsInitialSection,
+  SyncStatusSummary,
+} from './view-model';

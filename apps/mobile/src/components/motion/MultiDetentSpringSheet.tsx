@@ -15,6 +15,10 @@
  *   keyboardBlurBehavior="none"：收键盘不回弹到上一档（否则关闭后会自动重开）；
  * - 「收入书房」用同步单飞锁防重（连点 5 次只提交 1 次），失败给内联错误，
  *   标题 / 正文自动存草稿（`src/library/paste-draft`），再次打开时恢复；
+ * - 打卡：空串只弹「先写一句再保存」不写库；提交用单飞锁防连点并显示「正在保存…」，
+ *   等回调返回 `true` 才清空并关闭；失败 / 抛错保留原文与开关可重试；
+ * - 打卡可见性开关「仅自己可见」与首页共用同一组件（默认关 = 分享给书友，
+ *   未加入书院不显示，退出书院复位默认关）；
  * - 系统「移除动画」或展台「减弱动态」时，动画配置降级为 150ms 平稳 timing。
  *
  * 工艺红线：零 Skia、零模糊、零渐变；抽屉纸张零阴影零描边；颜色只取 `../../theme`。
@@ -46,15 +50,22 @@ import type { BottomSheetBackdropProps } from '@gorhom/bottom-sheet';
 
 import { colors, layout, radii, SansText, SerifText } from '../../theme';
 import { Chip, GlyphTile, KeyCapsule, QuietCapsule, RoundKey, StateRow } from '../primitives';
+import { CheckinVisibilityToggle, useCheckinOnlyMe } from '../CheckinVisibilityToggle';
+import { showPillToast } from './DynamicPillToast';
 import { REDUCED_MOTION_DURATION_MS, useEffectiveReducedMotion } from './ReducedMotionContext';
 import { ImportProgressCard } from '../ImportProgressCard';
 import { createSingleFlight, type SingleFlight } from './single-flight';
+import {
+  createCheckinSubmitController,
+  type CheckinSubmitController,
+} from './checkin-submit';
 import {
   PASTE_ERROR_COPY,
   resolveAutoGrowHeight,
   resolveKeyboardBottomPadding,
   type PasteSubmitOutcome,
 } from './sheet-guards';
+import type { CheckinShareChoice } from '../../library/checkin-visibility';
 import {
   clearPasteDraft,
   PASTE_DRAFT_DEBOUNCE_MS,
@@ -122,9 +133,17 @@ export interface SheetImportJob {
 
 /** MultiDetentSpringSheet 的 props。 */
 export interface MultiDetentSpringSheetProps {
-  /** 保存打卡（已 trim，可能为空字符串）。`sharedToClub` 表示是否同步分享到书院动态。 */
-  readonly onCheckinNote?: (note: string, sharedToClub?: boolean) => void;
-  /** 本机是否已绑定书院：绑定时才展示「同步分享到书院动态」开关。 */
+  /**
+   * 保存打卡（已 trim；空串已在抽屉内拦截并提示「先写一句再保存」）。
+   * `shareChoice` 与首页口径一致：已加入书院传 `{ sharedToClub: !onlyMe }`，
+   * 未加入书院传 `undefined`。返回 `true` 表示写入成功（抽屉才清空并关闭）；
+   * 返回 `false` 或抛错时保留原文、不关闭，用户可直接重试。
+   */
+  readonly onCheckinNote?: (
+    note: string,
+    shareChoice?: CheckinShareChoice,
+  ) => Promise<boolean>;
+  /** 本机是否已绑定书院：已加入书院才展示「仅自己可见」开关（与首页同一组件）。 */
   readonly hasClubSession?: boolean;
   /** 选中导入条目。 */
   readonly onImportItemPress?: (kind: SheetImportKind, label: string) => void;
@@ -306,8 +325,10 @@ export const MultiDetentSpringSheet = forwardRef<
   /** 导入列表里的「高级导入」（题包 .glint.json）默认折叠。 */
   const [advancedImportOpen, setAdvancedImportOpen] = useState(false);
   const [note, setNote] = useState('');
-  // 绑定书院时默认开启「同步分享到书院动态」；未绑定不打扰。
-  const [shareToClub, setShareToClub] = useState(true);
+  /** 打卡提交进行中：按钮显示「正在保存…」并禁用连点。 */
+  const [checkinBusy, setCheckinBusy] = useState(false);
+  /** 打卡可见性开关：与首页共用同一套语义 / 组件（默认关 = 分享给书友）。 */
+  const { onlyMe, toggleOnlyMe, resetOnlyMe, showShareToggle } = useCheckinOnlyMe(hasClubSession);
   const [pasteOpen, setPasteOpen] = useState(false);
   const [pasteTitle, setPasteTitle] = useState('');
   const [pasteBody, setPasteBody] = useState('');
@@ -564,15 +585,53 @@ export const MultiDetentSpringSheet = forwardRef<
   }, [sheetIndex]);
 
   /**
-   * 保存打卡：先回调再清空并收起；空串不拦截，提示文案由调用方决定。
+   * 打卡提交控制器依赖的最新值（组件常驻挂载，控制器只建一次，
+   * 通过 ref 读取当前输入 / 开关 / 回调，避免闭包过期）。
+   */
+  const checkinNoteRef = useRef(note);
+  checkinNoteRef.current = note;
+  const checkinClubRef = useRef(hasClubSession);
+  checkinClubRef.current = hasClubSession;
+  const checkinOnlyMeRef = useRef(onlyMe);
+  checkinOnlyMeRef.current = onlyMe;
+  const onCheckinNoteRef = useRef(onCheckinNote);
+  onCheckinNoteRef.current = onCheckinNote;
+  const closeRef = useRef(close);
+  closeRef.current = close;
+  const checkinSubmitRef = useRef<CheckinSubmitController | null>(null);
+  if (checkinSubmitRef.current === null) {
+    checkinSubmitRef.current = createCheckinSubmitController({
+      getDraft: () => checkinNoteRef.current,
+      getJoinedClub: () => checkinClubRef.current,
+      getOnlyMe: () => checkinOnlyMeRef.current,
+      submit: async (noteText, shareChoice) => {
+        const saved = await onCheckinNoteRef.current?.(noteText, shareChoice);
+        return saved === true;
+      },
+      onToast: (toast) => {
+        showPillToast(toast);
+      },
+      onBusyChange: (busy) => {
+        setCheckinBusy(busy);
+      },
+      onSuccess: () => {
+        setNote('');
+        resetOnlyMe();
+        closeRef.current();
+      },
+    });
+  }
+
+  /**
+   * 保存打卡（T-M5-UX3 / UX-10 + UX-01）：
+   * - 空串（含纯空白）只弹「先写一句再保存」，不写库、不清空、不关闭抽屉；
+   * - 同步单飞锁防连点：提交中按钮显示「正在保存…」并禁用；
+   * - 等待回调返回 `true` 才清空并关闭；`false` / 抛错保留原文与开关，可重试。
    * 关闭前先收键盘，避免键盘收起事件在关闭动画期间把抽屉恢复到上一档（高频-3）。
    */
   const handleSaveCheckin = useCallback(() => {
-    const trimmed = note.trim();
-    onCheckinNote?.(trimmed, hasClubSession && shareToClub);
-    setNote('');
-    close();
-  }, [close, hasClubSession, note, onCheckinNote, shareToClub]);
+    void checkinSubmitRef.current?.submit();
+  }, []);
 
   /** 导入条目点击：进入粘贴表单或回调 UI 层选文件（抽屉保持打开以便看进度）。 */
   const handleImportPress = useCallback(
@@ -709,6 +768,7 @@ export const MultiDetentSpringSheet = forwardRef<
   );
 
   const isCheckin = mode === 'checkin';
+  const checkinEmpty = note.trim().length === 0;
   const showProgress = importJob !== null && importJob !== undefined;
   const showBinding = pendingBinding !== null && pendingBinding !== undefined;
   const pasteBodyEmpty = pasteBody.trim().length === 0;
@@ -872,25 +932,19 @@ export const MultiDetentSpringSheet = forwardRef<
                   marginTop: 10,
                 }}
               />
-              {hasClubSession ? (
-                <View
-                  style={{
-                    flexDirection: 'row',
-                    flexWrap: 'wrap',
-                    marginTop: 10,
-                  }}
-                >
-                  <Chip
-                    label="同步分享到书院动态"
-                    selected={shareToClub}
-                    onPress={() => {
-                      setShareToClub((previous) => !previous);
-                    }}
+              {showShareToggle ? (
+                <View style={{ marginTop: 4 }}>
+                  <CheckinVisibilityToggle
+                    onlyMe={onlyMe}
+                    onToggle={toggleOnlyMe}
+                    disabled={checkinBusy}
                   />
                 </View>
               ) : null}
               <KeyCapsule
-                label="保存打卡"
+                label={checkinBusy ? '正在保存…' : '保存打卡'}
+                disabled={checkinBusy}
+                accessibilityLabel={checkinEmpty ? '先写一句再保存' : '保存打卡'}
                 onPress={handleSaveCheckin}
                 style={{ marginTop: 12 }}
               />

@@ -53,7 +53,7 @@ import {
   type FavoritesOrigin,
 } from '../src/navigation/favorites-return';
 import { shouldIgnoreCreatePress } from '../src/components/motion/sheet-guards';
-import { SettingsOverlay } from '../src/settings';
+import { SettingsOverlay, type SettingsInitialSection } from '../src/settings';
 import { ClubAdminOverlay, ClubTabView, SprintQuizOverlay } from '../src/club';
 import type { SprintQuizOverlayHandle } from '../src/club';
 import { expoSecureSecretStore } from '../src/ai';
@@ -566,6 +566,9 @@ export default function ShowcaseScreen(): React.JSX.Element {
   const [todayCheckinCloseToken, setTodayCheckinCloseToken] = useState(0);
   /** 设置页覆盖层（层级高于阅读器与单书详情，返回键只关它）。 */
   const [settingsOpen, setSettingsOpen] = useState(false);
+  /** 设置页打开时直达的区块（`'club'` = 书院页「去设置页加入书院」）。 */
+  const [settingsInitialSection, setSettingsInitialSection] =
+    useState<SettingsInitialSection | null>(null);
   /** 书院管理页覆盖层（设置页内的子页面，层级高于设置页、低于新建抽屉）。 */
   const [clubAdminOpen, setClubAdminOpen] = useState(false);
   /** 周末限时冲榜赛全屏答题层：保存当前 sprintId（null = 关闭）。 */
@@ -654,6 +657,7 @@ export default function ShowcaseScreen(): React.JSX.Element {
   const closeSettingsLayer = useCallback(() => {
     setClubAdminOpen(false);
     setSettingsOpen(false);
+    setSettingsInitialSection(null);
   }, []);
   /** 书房「书院云端书包」刷新：手动重取云端清单，不阻塞页面。 */
   const handleRefreshCloudPacks = useCallback(() => {
@@ -668,6 +672,12 @@ export default function ShowcaseScreen(): React.JSX.Element {
   );
   /** 阅读器伴读抽屉「去设置」承接：收起抽屉后顶层打开设置，返回即回到当前页。 */
   const handleOpenSettings = useCallback(() => {
+    setSettingsInitialSection(null);
+    setSettingsOpen(true);
+  }, []);
+  /** 书院页「去设置页加入书院」：打开设置页并直达「书院与同步」区域。 */
+  const handleOpenSettingsForClubJoin = useCallback(() => {
+    setSettingsInitialSection('club');
     setSettingsOpen(true);
   }, []);
   /** 打开金句本：记下来源页签，关闭时原路返回（高频-12）。 */
@@ -808,6 +818,7 @@ export default function ShowcaseScreen(): React.JSX.Element {
    * 阅读器会话与当前页位置全部保留，返回键只关设置页，填完密钥即可回到原来那一页。
    */
   const handleNavigateToAiSettings = useCallback(() => {
+    setSettingsInitialSection(null);
     setSettingsOpen(true);
   }, []);
 
@@ -1028,6 +1039,7 @@ export default function ShowcaseScreen(): React.JSX.Element {
   /** 书院欢迎态「加入书院」：收起欢迎层并把设置页打开到最上层（设置页里有加入书院入口）。 */
   const handleOpenSettingsFromWelcome = useCallback(() => {
     setClubWelcome(false);
+    setSettingsInitialSection(null);
     setSettingsOpen(true);
   }, []);
 
@@ -1048,11 +1060,17 @@ export default function ShowcaseScreen(): React.JSX.Element {
    *
    * M-15：必须 **await 落库完成** 后再递增刷新令牌 —— 否则今日页会在打卡写入前
    * 就读库，读到旧的打卡数与旧得分，界面表现成「刚打完卡数字没变」。
+   * T-M5-UX3：与首页共用分享语义（已入书院传 `{ sharedToClub: !onlyMe }`，未入传
+   * `undefined`）；写入成功返回 `true`，失败返回 `false`（错误提示由数据层弹出），
+   * 抽屉据此决定清空并关闭，还是保留草稿让用户重试。
    */
   const handleCheckinNote = useCallback(
-    async (note: string, sharedToClub?: boolean) => {
-      await library.saveCheckin(note, sharedToClub === true);
-      setTodayRefreshToken((previous) => previous + 1);
+    async (note: string, shareChoice?: SaveCheckinShareChoice): Promise<boolean> => {
+      const saved = await library.saveCheckin(note, shareChoice);
+      if (saved) {
+        setTodayRefreshToken((previous) => previous + 1);
+      }
+      return saved;
     },
     [library],
   );
@@ -1071,7 +1089,11 @@ export default function ShowcaseScreen(): React.JSX.Element {
       bookId: string | null,
     ): Promise<boolean> => {
       const sinceMs = Date.now();
-      await library.saveCheckin(note, shareChoice);
+      const savedCall = await library.saveCheckin(note, shareChoice);
+      if (!savedCall) {
+        // 保存失败：保留今日页草稿，直接返回 false 供用户重试（错误提示已弹出）。
+        return false;
+      }
       const localDate = localDateOf();
       const driver = getMobileDatabase();
       if (driver === null) {
@@ -1379,7 +1401,7 @@ export default function ShowcaseScreen(): React.JSX.Element {
                 bottomInset={bottomInset}
                 bootValue={bootValue}
                 sqliteValue={sqliteValue}
-                onOpenSettings={handleOpenSettings}
+                onOpenSettings={handleOpenSettingsForClubJoin}
                 onOpenClubAdmin={handleOpenClubAdmin}
                 onOpenFavorites={handleOpenFavoritesFromClub}
                 onOpenSprintQuiz={handleOpenSprintQuiz}
@@ -1471,6 +1493,7 @@ export default function ShowcaseScreen(): React.JSX.Element {
         {settingsOpen ? (
           <View collapsable={false} style={[StyleSheet.absoluteFill, styles.settingsLayer]}>
             <SettingsOverlay
+              initialSection={settingsInitialSection}
               onClose={() => {
                 closeSettingsLayer();
               }}

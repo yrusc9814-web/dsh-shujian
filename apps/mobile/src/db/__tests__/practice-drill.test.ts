@@ -23,6 +23,7 @@ import { runLocalMigrations } from '../migrations';
 import { upsertBookPack } from '../book-pack-store';
 import { APP_META_KEYS, readAppMeta } from '../app-meta';
 import {
+  advancePracticeSessionCursor,
   listReviewQueue,
   loadOrStartPracticeSession,
   loadPracticeSessionSnapshot,
@@ -39,7 +40,12 @@ import {
   type PracticeReviewQueue,
   type PracticeSession,
 } from '../../practice/types';
-import { openNodeSqliteTestDriver } from './node-sqlite-driver';
+import {
+  currentPid,
+  loadNodeFs,
+  loadNodeOs,
+  openNodeSqliteTestDriver,
+} from './node-sqlite-driver';
 
 /** 本文件固定使用的书与题（示范书包 `demo-active-reading`）。 */
 const BOOK_ID = 'demo-active-reading';
@@ -245,6 +251,8 @@ describe('D. 「现在练一遍」练习模式必须零副作用', () => {
       for (const questionId of [SINGLE_Q, TRUE_FALSE_Q, SUBJECTIVE_Q]) {
         await seedRealMistake(driver, questionId);
       }
+      const normalBefore = await loadPersistedSnapshot(driver);
+      const normalRawBefore = await readAppMeta(driver, APP_META_KEYS.practiceActiveSession);
       const before = await captureSideEffects(driver);
       expect(before.quizAttempts).toBe(3);
       expect(before.syncOutbox).toBe(3);
@@ -314,12 +322,14 @@ describe('D. 「现在练一遍」练习模式必须零副作用', () => {
       expect(after.outboxEventTypes).toEqual(before.outboxEventTypes);
       expect(after.queue).toEqual(before.queue);
 
-      // 但会话快照里确实记下了这三道题的作答（练习对用户可见）。
-      const persisted = await loadPracticeSessionSnapshot(driver);
-      expect(persisted).not.toBeNull();
+      // 但本轮练习会话中确实记下了这三道题的作答（练习对用户可见）。
+      // UX-02：drill 只驻内存，磁盘上的普通练习快照完全没被改写。
+      const persisted = subjectiveResult.snapshot;
+      expect(await loadPracticeSessionSnapshot(driver)).toEqual(normalBefore);
+      expect(await readAppMeta(driver, APP_META_KEYS.practiceActiveSession)).toBe(normalRawBefore);
       for (const questionId of [SINGLE_Q, TRUE_FALSE_Q, SUBJECTIVE_Q]) {
         const key = practiceAnswerKey(BOOK_ID, questionId);
-        const answer = persisted?.answers[key];
+        const answer = persisted.answers[key];
         expect(answer, `快照缺少 ${questionId} 的作答`).toBeDefined();
         expect(answer?.isCorrect).toBe(false);
         expect(answer?.isNewMistake).toBe(false);
@@ -341,7 +351,7 @@ describe('D. 「现在练一遍」练习模式必须零副作用', () => {
       // 这道题此前从未答错过：普通模式下答错会进错题本，练习模式下绝不能。
       const drill = await startDrill(driver, [SINGLE_Q]);
       const question = itemOf(drill, BOOK_ID, SINGLE_Q);
-      await submitObjectiveAttempt(driver, {
+      const drillResult = await submitObjectiveAttempt(driver, {
         sessionId: drill.snapshot.sessionId,
         bookId: BOOK_ID,
         questionId: SINGLE_Q,
@@ -352,12 +362,14 @@ describe('D. 「现在练一遍」练习模式必须零副作用', () => {
 
       const summary = summarizePracticeSession({
         ...drill,
-        snapshot: await loadPersistedSnapshot(driver),
+        snapshot: drillResult.snapshot,
       });
       expect(summary.answeredCount).toBe(1);
       expect(summary.wrongCount).toBe(1);
       expect(summary.newMistakeCount).toBe(0);
       expect(summary.dueCount).toBe(0);
+      // drill 只驻内存：磁盘上没有普通快照，也绝不能被 drill 创建出来。
+      expect(await loadPracticeSessionSnapshot(driver)).toBeNull();
 
       const queue = await listReviewQueue(driver, {
         asOfLocalDate: LOCAL_DATE,
@@ -440,6 +452,7 @@ describe('D. 「现在练一遍」练习模式必须零副作用', () => {
       });
       const rawBefore = await readAppMeta(driver, APP_META_KEYS.practiceQuestionDrafts);
       expect(rawBefore).toContain('真实练习里写的草稿');
+      const activeRawBefore = await readAppMeta(driver, APP_META_KEYS.practiceActiveSession);
 
       // 练习模式：开轮不带入草稿，写草稿不落持久表，提交也不清持久表。
       const drill = await startDrill(driver, [SUBJECTIVE_Q]);
@@ -466,8 +479,131 @@ describe('D. 「现在练一遍」练习模式必须零副作用', () => {
       });
       // 提交后持久表仍原封不动：真实草稿没有被练习清掉。
       expect(await readAppMeta(driver, APP_META_KEYS.practiceQuestionDrafts)).toBe(rawBefore);
+      expect(await readAppMeta(driver, APP_META_KEYS.practiceActiveSession)).toBe(activeRawBefore);
     } finally {
       await driver.close();
+    }
+  });
+
+  it('D7 drill 进入 / 作答 / 退出绝不覆盖普通快照，冷启动恢复到普通练习第 3 题', async () => {
+    const os = loadNodeOs();
+    const fs = loadNodeFs();
+    const path = `${os.tmpdir()}/glint-practice-drill-${currentPid()}-${Date.now()}.db`;
+    let killedDriver: SqliteDriver | null = null;
+    try {
+      killedDriver = await openNodeSqliteTestDriver(path);
+      await runLocalMigrations(killedDriver);
+      for (const pack of DEMO_BOOK_PACKS) {
+        await upsertBookPack(killedDriver, pack, { sourceType: 'demo_pack', nowMs: 1000 });
+      }
+
+      // 普通练习做到第 2 题后停在 / 恢复到第 3 题（currentIndex = 2）。
+      const normal = (await loadOrStartPracticeSession(killedDriver, {
+        scopeBookId: null,
+        localDate: LOCAL_DATE,
+        nowMs: 2000,
+      })) as PracticeSession;
+      expect(normal).not.toBeNull();
+      for (const question of normal.questions.slice(0, 2)) {
+        if (question.type === 'subjective') {
+          await submitSubjectiveAttempt(killedDriver, {
+            sessionId: normal.snapshot.sessionId,
+            bookId: question.bookId,
+            questionId: question.questionId,
+            userAnswerText: '普通练习的真实作答',
+            localDate: LOCAL_DATE,
+            nowMs: 2500,
+            grade: { mode: 'self', selfRatedMastered: true },
+          });
+        } else {
+          await submitObjectiveAttempt(killedDriver, {
+            sessionId: normal.snapshot.sessionId,
+            bookId: question.bookId,
+            questionId: question.questionId,
+            ...(question.type === 'true_false'
+              ? { selectedBoolean: question.correctOptionIndex === 0 }
+              : { selectedOptionIndex: question.correctOptionIndex ?? 0 }),
+            localDate: LOCAL_DATE,
+            nowMs: 2600,
+          });
+        }
+      }
+      await advancePracticeSessionCursor(killedDriver, {
+        sessionId: normal.snapshot.sessionId,
+        nextIndex: 2,
+        nowMs: 2700,
+      });
+
+      const diskBefore = await loadPracticeSessionSnapshot(killedDriver);
+      const rawBefore = await readAppMeta(killedDriver, APP_META_KEYS.practiceActiveSession);
+      const outboxBefore = await countRows(killedDriver, 'sync_outbox');
+      expect(diskBefore?.currentIndex).toBe(2);
+      expect(Object.keys(diskBefore?.answers ?? {})).toHaveLength(2);
+
+      // 进入 drill：启动、作答、推进并标记完成都应只改内存。
+      const drill = await startDrill(killedDriver, [SINGLE_Q]);
+      expect(drill.snapshot.sessionId).not.toBe(normal.snapshot.sessionId);
+      const drillQuestion = itemOf(drill, BOOK_ID, SINGLE_Q);
+      const drillResult = await submitObjectiveAttempt(killedDriver, {
+        sessionId: drill.snapshot.sessionId,
+        bookId: BOOK_ID,
+        questionId: SINGLE_Q,
+        selectedOptionIndex: wrongIndexOf(drillQuestion),
+        localDate: LOCAL_DATE,
+        nowMs: 3000,
+      });
+      expect(drillResult.answer.isNewMistake).toBe(false);
+      await advancePracticeSessionCursor(killedDriver, {
+        sessionId: drill.snapshot.sessionId,
+        nextIndex: 0,
+        completed: true,
+        nowMs: 3100,
+      });
+
+      // 进入、作答、完成 / 退出之后，磁盘普通快照逐字节不变。
+      expect(await readAppMeta(killedDriver, APP_META_KEYS.practiceActiveSession)).toBe(rawBefore);
+      expect(await loadPracticeSessionSnapshot(killedDriver)).toEqual(diskBefore);
+      expect(await countRows(killedDriver, 'sync_outbox')).toBe(outboxBefore);
+
+      // 同一进程内从 drill 返回普通练习：被动恢复仍是原来的第 3 题。
+      const restoredBeforeRestart = await restorePracticeSession(killedDriver);
+      expect(restoredBeforeRestart?.snapshot.sessionId).toBe(normal.snapshot.sessionId);
+      expect(restoredBeforeRestart?.snapshot.currentIndex).toBe(2);
+      expect(restoredBeforeRestart?.snapshot.completed).toBe(false);
+
+      // 模拟杀掉 App 后冷启动：关闭连接、重开同一 WAL 文件库。
+      await killedDriver.close();
+      killedDriver = null;
+      const revived = await openNodeSqliteTestDriver(path);
+      try {
+        await runLocalMigrations(revived);
+        expect(await readAppMeta(revived, APP_META_KEYS.practiceActiveSession)).toBe(rawBefore);
+        const restored = await restorePracticeSession(revived);
+        expect(restored?.snapshot.sessionId).toBe(normal.snapshot.sessionId);
+        expect(restored?.snapshot.currentIndex).toBe(2);
+        expect(restored?.snapshot.completed).toBe(false);
+        expect(Object.keys(restored?.snapshot.answers ?? {})).toHaveLength(2);
+        // drill 驻内存，新 driver 上不存在，迟到的 drill 会话不能被提交。
+        await expect(
+          submitObjectiveAttempt(revived, {
+            sessionId: drill.snapshot.sessionId,
+            bookId: BOOK_ID,
+            questionId: SINGLE_Q,
+            selectedOptionIndex: 0,
+            localDate: LOCAL_DATE,
+            nowMs: 4000,
+          }),
+        ).rejects.toThrow();
+      } finally {
+        await revived.close();
+      }
+    } finally {
+      if (killedDriver !== null) {
+        await killedDriver.close();
+      }
+      fs.rmSync(path, { force: true });
+      fs.rmSync(`${path}-wal`, { force: true });
+      fs.rmSync(`${path}-shm`, { force: true });
     }
   });
 });

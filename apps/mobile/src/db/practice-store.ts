@@ -868,7 +868,7 @@ function isGradeableRow(row: QuestionRow): boolean {
  * 1. `seedQuestions`（知识卡关联题）最优先；
  * 2. 今日及之前到期的活跃错题（按到期日升序）；
  * 3. 从未作答过的新题（按 sort_order）；
- * 4. 其余非暂停活跃错题 / 已练题温习补齐。
+ * 4. 其余非暂停活跃错题 / 已练题温习补齐（温习按最久未练优先轮换）。
  *
  * `dueOnly === true`（错题复习队列专用）：只取「到期错题 ∩ 当前可练题池」，
  * 来源全部为 `due`，按到期日 + 复合键升序；绝不补新题 / 温习题，
@@ -1016,7 +1016,7 @@ async function composePracticeSession(
     push(entry.key, 'extra');
   }
   const selectedKeys = new Set<string>([...chosen]);
-  // 4b) 其余已练题温习：最近练过的优先，其次题池顺序。
+  // 4b) 其余已练题温习：最久未练优先，其次题池顺序。
   //     显式排除 `review_control` 暂停的题：暂停是用户意图，温习也不得违背。
   const practicedRest = pool
     .filter(
@@ -1029,7 +1029,7 @@ async function composePracticeSession(
       const seqA = history.lastAttemptSeq.get(a.composite) ?? -1;
       const seqB = history.lastAttemptSeq.get(b.composite) ?? -1;
       if (seqA !== seqB) {
-        return seqB - seqA;
+        return seqA - seqB;
       }
       return (poolOrder.get(a.composite) ?? 0) - (poolOrder.get(b.composite) ?? 0);
     });
@@ -1342,12 +1342,57 @@ function parseSessionSnapshot(raw: string | null): PracticeSessionSnapshot | nul
   };
 }
 
-/** 读取当前未完成会话快照（若无 / 脏值返回 null）。 */
+/**
+ * 读取磁盘上的普通练习快照（若无 / 脏值返回 null）。
+ *
+ * 练习模式（drill）只驻内存、绝不写这个 key，因此这里永远不会返回 drill 快照；
+ * 它读取的是用户尚未完成的真实练习进度。
+ */
 export async function loadPracticeSessionSnapshot(
   driver: SqliteDriver,
 ): Promise<PracticeSessionSnapshot | null> {
   const raw = await readAppMeta(driver, APP_META_KEYS.practiceActiveSession);
   return parseSessionSnapshot(raw);
+}
+
+/**
+ * 「现在练一遍」会话的内存态寄存器（UX-02）。
+ *
+ * drill 只属于当前这一轮，绝不写 `app_meta.practice_active_session`：
+ * 快照按 `SqliteDriver` 存进 WeakMap，进入 / 作答 / 推进 / 草稿全部只改内存。
+ * 冷启动或换库后新 driver 自动拿到空表，磁盘上的普通练习快照原封不动。
+ * 同一 driver 只保留最近一轮 drill，与当前会话 id 不匹配的迟到写入会被拒绝。
+ */
+const drillSessionSnapshots = new WeakMap<SqliteDriver, PracticeSessionSnapshot>();
+
+/** 读取与指定 sessionId 匹配的内存 drill 快照；不是当前 drill 返回 null。 */
+function readDrillSessionSnapshot(
+  driver: SqliteDriver,
+  sessionId: string,
+): PracticeSessionSnapshot | null {
+  const snapshot = drillSessionSnapshots.get(driver);
+  return snapshot !== undefined && snapshot.sessionId === sessionId ? snapshot : null;
+}
+
+/** 写入 / 推进内存 drill 快照；只允许推进当前仍指向同一 sessionId 的 drill。 */
+function writeDrillSessionSnapshot(
+  driver: SqliteDriver,
+  sessionId: string,
+  snapshot: PracticeSessionSnapshot,
+): void {
+  const current = drillSessionSnapshots.get(driver);
+  if (current === undefined || current.sessionId !== sessionId) {
+    throw new Error('练习会话已切换，拒绝写入旧会话');
+  }
+  drillSessionSnapshots.set(driver, snapshot);
+}
+
+/** 首次创建 drill 会话时放入内存；不会触碰磁盘快照。 */
+function setDrillSessionSnapshot(
+  driver: SqliteDriver,
+  snapshot: PracticeSessionSnapshot,
+): void {
+  drillSessionSnapshots.set(driver, snapshot);
 }
 
 /** 持久化会话快照（单条 upsert）。 */
@@ -1597,8 +1642,9 @@ export interface LoadOrStartPracticeOptions {
    * true = 「现在练一遍」练习模式：只练 `seedQuestions` 点名的题，
    * 来源一律标成 `drill`；跳过会话恢复、不补任何题。
    *
-   * 练习模式下的作答**不写 `quiz_attempts`、不入队 `quiz_attempt`、不改复习排期**，
-   * 见 `submitObjectiveAttempt` / `submitSubjectiveAttempt`。
+   * 练习模式下的会话**只驻内存**（UX-02）：不写 `app_meta.practice_active_session`，
+   * 绝不覆盖 / 清除磁盘上未完成的普通练习快照；作答也不写 `quiz_attempts`、
+   * 不入队 `quiz_attempt`、不改复习排期。
    */
   readonly drill?: boolean;
   readonly limit?: number;
@@ -1828,7 +1874,7 @@ export async function restorePracticeSession(
  *   （`sessionId` / 题序 / `currentIndex` / `answers` / `draftTexts`）；
  * - `dueOnly` 只取到期错题交集，交集为空返回 null（UI 展示「今日已复习完」）；
  * - `drill` 只取 `seedQuestions` 点名的题（来源全为 `drill`），点名的题都不可练时
- *   返回 null；练习模式同样跳过会话恢复；
+ *   返回 null；练习模式跳过会话恢复，且只驻内存、不写磁盘快照（UX-02）；
  * - 题池为空返回 null（UI 展示清晰空状态），不覆盖既有会话。
  */
 export async function loadOrStartPracticeSession(
@@ -1995,6 +2041,11 @@ export async function loadOrStartPracticeSession(
   if (options.shouldCommit !== undefined && !options.shouldCommit()) {
     return null;
   }
+  // UX-02：drill 只驻内存，绝不覆写 / 清除磁盘上的普通练习快照。
+  if (drill) {
+    setDrillSessionSnapshot(driver, snapshot);
+    return { snapshot, questions, resumed: false };
+  }
   await driver.withTransaction(async (tx) => {
     await writePracticeSessionSnapshot(tx, snapshot, nowMs);
     if (persistedChanged) {
@@ -2013,8 +2064,38 @@ export interface AdvancePracticeCursorInput {
   readonly nowMs?: number;
 }
 
+/** 纯计算：按输入推进快照游标；无变化时原样返回同一对象。 */
+function buildAdvancedCursorSnapshot(
+  snapshot: PracticeSessionSnapshot,
+  input: AdvancePracticeCursorInput,
+  nowMs: number,
+): PracticeSessionSnapshot {
+  if (snapshot.sessionId !== input.sessionId) {
+    throw new Error(
+      `advancePracticeSessionCursor：会话 id 不匹配（${input.sessionId} vs ${snapshot.sessionId}）`,
+    );
+  }
+  const lastIndex = snapshot.items.length - 1;
+  const rawIndex = Number.isFinite(input.nextIndex)
+    ? Math.floor(input.nextIndex)
+    : snapshot.currentIndex;
+  const nextIndex = Math.min(lastIndex, Math.max(0, rawIndex));
+  const completed = input.completed === true ? true : snapshot.completed;
+  if (nextIndex === snapshot.currentIndex && completed === snapshot.completed) {
+    return snapshot;
+  }
+  return {
+    ...snapshot,
+    currentIndex: nextIndex,
+    completed,
+    // M-09：每次快照更新都推进单调版本号，异步回包据此拒绝陈旧覆盖。
+    revision: (snapshot.revision ?? 0) + 1,
+    updatedAtMs: nowMs,
+  };
+}
+
 /**
- * 推进会话游标并立即持久化。
+ * 推进会话游标并立即持久化（drill 只推进内存快照，不碰磁盘）。
  *
  * 停在未作答的第 3 题时强杀重启仍精准落在第 3 题（而不是退回第 2 题）。
  */
@@ -2023,34 +2104,25 @@ export async function advancePracticeSessionCursor(
   input: AdvancePracticeCursorInput,
 ): Promise<PracticeSessionSnapshot> {
   const nowMs = input.nowMs ?? Date.now();
+  // UX-02：drill 只改内存状态，不读写磁盘普通练习快照。
+  const drillSnapshot = readDrillSessionSnapshot(driver, input.sessionId);
+  if (drillSnapshot !== null) {
+    const next = buildAdvancedCursorSnapshot(drillSnapshot, input, nowMs);
+    if (next !== drillSnapshot) {
+      writeDrillSessionSnapshot(driver, input.sessionId, next);
+    }
+    return next;
+  }
   return driver.withTransaction(async (tx) => {
     const raw = await readAppMeta(tx, APP_META_KEYS.practiceActiveSession);
     const snapshot = parseSessionSnapshot(raw);
     if (snapshot === null) {
       throw new Error('advancePracticeSessionCursor：没有可推进的微练会话');
     }
-    if (snapshot.sessionId !== input.sessionId) {
-      throw new Error(
-        `advancePracticeSessionCursor：会话 id 不匹配（${input.sessionId} vs ${snapshot.sessionId}）`,
-      );
-    }
-    const lastIndex = snapshot.items.length - 1;
-    const rawIndex = Number.isFinite(input.nextIndex)
-      ? Math.floor(input.nextIndex)
-      : snapshot.currentIndex;
-    const nextIndex = Math.min(lastIndex, Math.max(0, rawIndex));
-    const completed = input.completed === true ? true : snapshot.completed;
-    if (nextIndex === snapshot.currentIndex && completed === snapshot.completed) {
+    const next = buildAdvancedCursorSnapshot(snapshot, input, nowMs);
+    if (next === snapshot) {
       return snapshot;
     }
-    const next: PracticeSessionSnapshot = {
-      ...snapshot,
-      currentIndex: nextIndex,
-      completed,
-      // M-09：每次快照更新都推进单调版本号，异步回包据此拒绝陈旧覆盖。
-      revision: (snapshot.revision ?? 0) + 1,
-      updatedAtMs: nowMs,
-    };
     await writePracticeSessionSnapshot(tx, next, nowMs);
     return next;
   });
@@ -2130,14 +2202,81 @@ export function gradeObjectiveAnswer(
   throw new Error(`该入口只判客观 / 判断题，收到题型 ${question.type}`);
 }
 
+/** drill 客观题提交：只推进内存快照，零磁盘写入、零同步事件。 */
+async function submitDrillObjectiveAttempt(
+  driver: SqliteDriver,
+  input: SubmitObjectiveAttemptInput,
+  snapshot: PracticeSessionSnapshot,
+): Promise<PracticeSubmitResult> {
+  const answerKey = practiceAnswerKey(input.bookId, input.questionId);
+  if (!snapshot.items.some((item) => practiceAnswerKey(item.bookId, item.questionId) === answerKey)) {
+    throw new Error('submitObjectiveAttempt：该题不属于当前会话');
+  }
+  const activeSnapshot =
+    snapshot.itemSignatures === undefined
+      ? await resolveSnapshotSignaturesForSubmit(driver, snapshot)
+      : snapshot;
+  const rows = await readSessionQuestions(driver, [input]);
+  const row = rows.get(answerKey);
+  if (row === undefined) {
+    throw new PracticeSessionInvalidatedError(
+      'question_missing',
+      'submitObjectiveAttempt：这道题已从题包中移除，已为你刷新本组练习',
+    );
+  }
+  const expectedSignature = activeSnapshot.itemSignatures?.[answerKey];
+  if (expectedSignature !== undefined && expectedSignature !== questionContentSignature(row)) {
+    throw new PracticeSessionInvalidatedError(
+      'content_changed',
+      'submitObjectiveAttempt：这道题在练习途中更新了，请重新开始这一组',
+    );
+  }
+  const chapterWindows = await readChapterWindows(driver);
+  const source = activeSnapshot.sources[answerKey] ?? 'new';
+  const question = toPracticeQuestionItem(row, source, chapterWindows);
+  if (question === null) {
+    throw new Error('submitObjectiveAttempt：题目数据不完整，无法判分');
+  }
+  const existing = activeSnapshot.answers[answerKey];
+  if (existing !== undefined) {
+    return { answer: existing, alreadyAnswered: true, snapshot: activeSnapshot, question };
+  }
+  const graded = gradeObjectiveAnswer(question, {
+    selectedOptionIndex: input.selectedOptionIndex ?? null,
+    selectedBoolean: input.selectedBoolean ?? null,
+  });
+  const nowMs = input.nowMs ?? Date.now();
+  const answer: PracticeSessionAnswer = {
+    selectedOptionIndex: graded.selectedOptionIndex,
+    selectedBoolean: graded.selectedBoolean,
+    isCorrect: graded.isCorrect,
+    // 练习模式零副作用：本地唯一 id，不对应任何 outbox / quiz_attempts 行。
+    clientEventId: generateUuidV4(),
+    answeredAtMs: nowMs,
+    isNewMistake: false,
+    userAnswerText: null,
+    aiScore: null,
+    aiFeedback: null,
+    selfRatedMastered: null,
+  };
+  const next: PracticeSessionSnapshot = {
+    ...activeSnapshot,
+    answers: { ...activeSnapshot.answers, [answerKey]: answer },
+    revision: (activeSnapshot.revision ?? 0) + 1,
+    updatedAtMs: nowMs,
+  };
+  writeDrillSessionSnapshot(driver, input.sessionId, next);
+  return { answer, alreadyAnswered: false, snapshot: next, question };
+}
+
 /**
  * 提交一道客观 / 判断题：本地即时判分，单笔事务原子落库。
  *
  * 幂等：同一会话内该题已有作答记录时直接返回既有判分结果，
  * 绝不重复入队 `quiz_attempt`、绝不重复插入 `quiz_attempts`。
  *
- * 练习模式（该题来源为 `drill`）：只更新会话快照与本地判分，
- * **不 INSERT `quiz_attempts`、不入队 `quiz_attempt`、不写 / 不清持久草稿**，
+ * 练习模式（该题来源为 `drill`）：只更新内存会话快照与本地判分，
+ * **不 INSERT `quiz_attempts`、不入队 `quiz_attempt`、不写 / 不清持久草稿、不写磁盘快照**，
  * `isNewMistake` 恒为 false —— 因此绝不改复习排期、绝不加积分、绝不产生云端事件。
  */
 export async function submitObjectiveAttempt(
@@ -2148,6 +2287,11 @@ export async function submitObjectiveAttempt(
     throw new Error(
       `submitObjectiveAttempt：localDate 非法 ${JSON.stringify(input.localDate)}`,
     );
+  }
+  // UX-02：drill 驻内存，提交只更新内存快照，绝不走磁盘事务。
+  const drillSnapshot = readDrillSessionSnapshot(driver, input.sessionId);
+  if (drillSnapshot !== null) {
+    return submitDrillObjectiveAttempt(driver, input, drillSnapshot);
   }
   const answerKey = practiceAnswerKey(input.bookId, input.questionId);
   return executeAtomicSyncWrite(
@@ -2314,6 +2458,35 @@ export async function savePracticeDraft(
 ): Promise<PracticeSessionSnapshot> {
   const answerKey = practiceAnswerKey(input.bookId, input.questionId);
   const nowMs = input.nowMs ?? Date.now();
+  // UX-02：drill 草稿只改内存快照，不读写磁盘普通练习快照与持久草稿表。
+  const drillSnapshot = readDrillSessionSnapshot(driver, input.sessionId);
+  if (drillSnapshot !== null) {
+    if (
+      !drillSnapshot.items.some(
+        (item) => practiceAnswerKey(item.bookId, item.questionId) === answerKey,
+      )
+    ) {
+      throw new Error('savePracticeDraft：该题不属于当前会话');
+    }
+    if (drillSnapshot.answers[answerKey] !== undefined) {
+      return drillSnapshot;
+    }
+    const drafts: Record<string, string> = { ...(drillSnapshot.draftTexts ?? {}) };
+    const trimmed = input.text.trim();
+    if (trimmed.length === 0) {
+      delete drafts[answerKey];
+    } else {
+      drafts[answerKey] = trimmed;
+    }
+    const next: PracticeSessionSnapshot = {
+      ...drillSnapshot,
+      draftTexts: drafts,
+      revision: (drillSnapshot.revision ?? 0) + 1,
+      updatedAtMs: nowMs,
+    };
+    writeDrillSessionSnapshot(driver, input.sessionId, next);
+    return next;
+  }
   return driver.withTransaction(async (tx) => {
     const raw = await readAppMeta(tx, APP_META_KEYS.practiceActiveSession);
     const snapshot = parseSessionSnapshot(raw);
@@ -2457,6 +2630,82 @@ export function formatSubjectiveFeedback(
   return lines.join('\n').trim();
 }
 
+/** drill 主观题提交：只推进内存快照，零磁盘写入、零同步事件。 */
+async function submitDrillSubjectiveAttempt(
+  driver: SqliteDriver,
+  input: SubmitSubjectiveAttemptInput,
+  snapshot: PracticeSessionSnapshot,
+  graded: {
+    readonly userAnswerText: string;
+    readonly isCorrect: boolean;
+    readonly aiScore: number | null;
+    readonly aiFeedback: string | null;
+    readonly selfRatedMastered: boolean | null;
+  },
+): Promise<PracticeSubmitResult> {
+  const answerKey = practiceAnswerKey(input.bookId, input.questionId);
+  if (!snapshot.items.some((item) => practiceAnswerKey(item.bookId, item.questionId) === answerKey)) {
+    throw new Error('submitSubjectiveAttempt：该题不属于当前会话');
+  }
+  const activeSnapshot =
+    snapshot.itemSignatures === undefined
+      ? await resolveSnapshotSignaturesForSubmit(driver, snapshot)
+      : snapshot;
+  const rows = await readSessionQuestions(driver, [input]);
+  const row = rows.get(answerKey);
+  if (row === undefined) {
+    throw new PracticeSessionInvalidatedError(
+      'question_missing',
+      'submitSubjectiveAttempt：这道题已从题包中移除，已为你刷新本组练习',
+    );
+  }
+  const expectedSignature = activeSnapshot.itemSignatures?.[answerKey];
+  if (expectedSignature !== undefined && expectedSignature !== questionContentSignature(row)) {
+    throw new PracticeSessionInvalidatedError(
+      'content_changed',
+      'submitSubjectiveAttempt：这道题在练习途中更新了，请重新开始这一组',
+    );
+  }
+  if (row.type !== 'subjective') {
+    throw new Error(`submitSubjectiveAttempt：只接受主观题，收到题型 ${row.type}`);
+  }
+  const chapterWindows = await readChapterWindows(driver);
+  const source = activeSnapshot.sources[answerKey] ?? 'new';
+  const question = toPracticeQuestionItem(row, source, chapterWindows);
+  if (question === null) {
+    throw new Error('submitSubjectiveAttempt：题目数据不完整，无法判分');
+  }
+  const existing = activeSnapshot.answers[answerKey];
+  if (existing !== undefined) {
+    return { answer: existing, alreadyAnswered: true, snapshot: activeSnapshot, question };
+  }
+  const nowMs = input.nowMs ?? Date.now();
+  const answer: PracticeSessionAnswer = {
+    selectedOptionIndex: null,
+    selectedBoolean: null,
+    isCorrect: graded.isCorrect,
+    // 练习模式零副作用：本地唯一 id，不对应任何 outbox / quiz_attempts 行。
+    clientEventId: generateUuidV4(),
+    answeredAtMs: nowMs,
+    isNewMistake: false,
+    userAnswerText: graded.userAnswerText,
+    aiScore: graded.aiScore,
+    aiFeedback: graded.aiFeedback,
+    selfRatedMastered: graded.selfRatedMastered,
+  };
+  const drafts: Record<string, string> = { ...(activeSnapshot.draftTexts ?? {}) };
+  delete drafts[answerKey];
+  const next: PracticeSessionSnapshot = {
+    ...activeSnapshot,
+    answers: { ...activeSnapshot.answers, [answerKey]: answer },
+    draftTexts: drafts,
+    revision: (activeSnapshot.revision ?? 0) + 1,
+    updatedAtMs: nowMs,
+  };
+  writeDrillSessionSnapshot(driver, input.sessionId, next);
+  return { answer, alreadyAnswered: false, snapshot: next, question };
+}
+
 /**
  * 提交一道主观简答题（AI 判分 / 自评双轨），单笔事务原子落库。
  *
@@ -2464,8 +2713,8 @@ export function formatSubjectiveFeedback(
  * 绝不重复入队 `quiz_attempt`、绝不重复插入 `quiz_attempts`。
  * AI 分必须是 0..10 整数，否则在写库前 throw（事务未开始即拒绝）。
  *
- * 练习模式（该题来源为 `drill`）：只更新会话快照与本地判分，
- * **不 INSERT `quiz_attempts`、不入队 `quiz_attempt`、不写 / 不清持久草稿**，
+ * 练习模式（该题来源为 `drill`）：只更新内存会话快照与本地判分，
+ * **不 INSERT `quiz_attempts`、不入队 `quiz_attempt`、不写 / 不清持久草稿、不写磁盘快照**，
  * `isNewMistake` 恒为 false —— 因此绝不改复习排期、绝不加积分、绝不产生云端事件。
  */
 export async function submitSubjectiveAttempt(
@@ -2522,6 +2771,17 @@ export async function submitSubjectiveAttempt(
   }
 
   const answerKey = practiceAnswerKey(input.bookId, input.questionId);
+  // UX-02：drill 驻内存，提交只更新内存快照，绝不走磁盘事务。
+  const drillSnapshot = readDrillSessionSnapshot(driver, input.sessionId);
+  if (drillSnapshot !== null) {
+    return submitDrillSubjectiveAttempt(driver, input, drillSnapshot, {
+      userAnswerText,
+      isCorrect,
+      aiScore,
+      aiFeedback,
+      selfRatedMastered,
+    });
+  }
   return executeAtomicSyncWrite(
     driver,
     async ({ tx, enqueueSyncEvent, nowMs }) => {

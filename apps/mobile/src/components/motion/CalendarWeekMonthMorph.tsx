@@ -3,20 +3,24 @@
  *
  * 行为约定：
  * - 顶部一行是月份标题与模式 Chip，点一次切换一次；
- * - 固定 5 行 7 列的 35 格网格，超出当月天数的格子渲染为空占位，不填底色、不参与无障碍；
+ * - 按真实年月排布：`firstWeekdayOffset`（0=周一..6=周日）与当月天数动态生成
+ *   4~6 行 7 列网格，前导与末尾空格渲染为空占位，不填底色、不参与无障碍；
  * - 每格热区 48 见方（外层 48 高、内层 44 高 + 上下 2dp 留白），不额外 hitSlop；
- * - 周历只显示今天所在那一周，月历显示整月；切换由同一个共享值驱动，
- *   容器高度在 48 与 264 之间弹簧变化，非当前行只做透明度与 10dp 上移的淡入；
+ * - 周历只显示今天所在那一周（真实周一~周日），月历显示整月；切换由同一个共享值驱动，
+ *   容器高度在 48 与按实际行数计算的整月高度之间弹簧变化，非当前行只做透明度与
+ *   10dp 上移的淡入；
  * - 首次进入周历只挂载今天所在那一行的 7 个日期格，其余整行渲染等高
  *   占位 View（不挂 Pressable / Animated 单元）；点开月历（hasExpandedMonth）
  *   后才挂载全部行，之后收起也不再回退占位，保证轨道对齐与零闪烁；
+ * - 展示模式（传入 `onDayPress`）或显式受控 `checkedDays` 时实时跟随最新打卡集合，
+ *   打卡 / 补传后日期格立即变绿且点击反馈同步；非受控模式保留本地切换；
  * - 系统「移除动画」或展台「减弱动态」时，只保留 150ms 平稳 height / opacity 过渡，
  *   去掉 translateY 位移与弹簧回弹。
  *
  * 工艺红线：零 Skia、零模糊、零渐变；纸面零阴影零描边（今日细环除外）；
  * 颜色只取 `../../theme`，中文文案只用常见规范汉字。
  */
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactElement, ReactNode } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 import type { StyleProp, ViewStyle } from 'react-native';
@@ -31,6 +35,13 @@ import type { SharedValue } from 'react-native-reanimated';
 
 import { colors, radii, SansText, SerifText } from '../../theme';
 import { Chip } from '../primitives';
+import {
+  buildCalendarMonthGrid,
+  CALENDAR_DAY_CELL_HEIGHT,
+  CALENDAR_ROW_GAP,
+  calendarCheckedDaysKey,
+  resolveCalendarCheckedDays,
+} from './calendar-grid';
 import {
   REDUCED_MOTION_DURATION_MS,
   useEffectiveReducedMotion,
@@ -47,8 +58,12 @@ export interface CalendarWeekMonthMorphProps {
   readonly daysInMonth?: number;
   /** 今天（1 起），默认 11。 */
   readonly today?: number;
-  /** 初始已打卡日期，默认 1 至 5、8 至 11。 */
+  /** 当月 1 号是周几：0=周一..6=周日；默认 0（兼容旧调用）。 */
+  readonly firstWeekdayOffset?: number;
+  /** 初始已打卡日期，默认 1 至 5、8 至 11；内容变化时会同步到内部状态。 */
   readonly initialCheckedDays?: readonly number[];
+  /** 受控已打卡日期；传入后始终以它为准（打卡 / 补传后实时变绿）。 */
+  readonly checkedDays?: readonly number[];
   /** 点按日期格后回调，参数为日期与切换后的打卡状态。 */
   readonly onToggleDay?: (day: number, checked: boolean) => void;
   /** 展示型日历的日期点按回调：传入后只上报当前日期是否已打卡，不改变色块状态。 */
@@ -56,21 +71,12 @@ export interface CalendarWeekMonthMorphProps {
   readonly style?: StyleProp<ViewStyle>;
 }
 
-/** 一周 7 天。 */
-const DAYS_PER_WEEK = 7;
-/** 固定 5 行。 */
-const CALENDAR_ROWS = 5;
 /** 单格热区高度。 */
-const DAY_CELL_HEIGHT = 48;
+const DAY_CELL_HEIGHT = CALENDAR_DAY_CELL_HEIGHT;
 /** 行间距。 */
-const ROW_GAP = 6;
+const ROW_GAP = CALENDAR_ROW_GAP;
 /** 一行连同间距占用的高度（48 + 6）。 */
 const ROW_TOTAL_HEIGHT = DAY_CELL_HEIGHT + ROW_GAP;
-/** 整月网格高度：5*48 + 4*6 = 264。 */
-const MONTH_GRID_HEIGHT =
-  CALENDAR_ROWS * DAY_CELL_HEIGHT + (CALENDAR_ROWS - 1) * ROW_GAP;
-/** 展开增量：264 - 48 = 216。 */
-const EXPAND_HEIGHT_DELTA = MONTH_GRID_HEIGHT - DAY_CELL_HEIGHT;
 /**
  * 左右负外边距：恒为 0。
  *
@@ -136,13 +142,15 @@ function CalendarRow({
 }
 
 /**
- * 日历周历 / 月历形变：同一份 35 格数据在两种高度之间弹簧切换。
+ * 日历周历 / 月历形变：同一份真实日历网格在周历与月历高度之间弹簧切换。
  */
 export function CalendarWeekMonthMorph({
   monthLabel = '十二月',
   daysInMonth = 31,
   today = 11,
+  firstWeekdayOffset = 0,
   initialCheckedDays = DEFAULT_CHECKED_DAYS,
+  checkedDays: controlledCheckedDays,
   onToggleDay,
   onDayPress,
   style,
@@ -152,23 +160,55 @@ export function CalendarWeekMonthMorph({
   // 是否真正展开过月历：首次进入只挂当前周的 7 个日期格，其余整行占位；
   // 一旦展开过就保持全部行挂载，收起后不再回退占位。
   const [hasExpandedMonth, setHasExpandedMonth] = useState(mode === 'month');
-  const [checkedDays, setCheckedDays] = useState<ReadonlySet<number>>(
+  const [localCheckedDays, setLocalCheckedDays] = useState<ReadonlySet<number>>(
     () => new Set(initialCheckedDays),
   );
 
-  // 今天所在行（0 起），钳制在 0..4；今天 11 日落在第二行（index 1）。
-  const currentWeek = Math.min(
-    CALENDAR_ROWS - 1,
-    Math.max(0, Math.ceil(today / DAYS_PER_WEEK) - 1),
+  // 父级打卡 / 补传数据内容真的变化时同步本地集合；内容相同的新数组不覆盖用户本地点按。
+  const initialCheckedKey = useMemo(
+    () => calendarCheckedDaysKey(initialCheckedDays),
+    [initialCheckedDays],
+  );
+  const lastInitialCheckedKeyRef = useRef(initialCheckedKey);
+  useEffect(() => {
+    if (lastInitialCheckedKeyRef.current === initialCheckedKey) {
+      return;
+    }
+    lastInitialCheckedKeyRef.current = initialCheckedKey;
+    setLocalCheckedDays(new Set(initialCheckedDays));
+  }, [initialCheckedDays, initialCheckedKey]);
+
+  // 展示模式（传入 onDayPress）或显式受控 checkedDays：直接跟随 props 实时渲染，
+  // 不读滞后的本地 state，保证打卡 / 补传后日期格与点击反馈同时变绿。
+  const checkedDays = useMemo(
+    () =>
+      resolveCalendarCheckedDays({
+        checkedDays: controlledCheckedDays,
+        initialCheckedDays,
+        displayMode: onDayPress !== undefined,
+        localCheckedDays,
+      }),
+    [controlledCheckedDays, initialCheckedDays, localCheckedDays, onDayPress],
   );
 
-  // 0 = 周历（单行 48），1 = 月历（五行 264）。
+  // 真实日历排布：按 1 号星期偏移生成 4~6 行网格，并定位今天所在周。
+  const { rows, currentWeek, expandHeightDelta } = useMemo(
+    () =>
+      buildCalendarMonthGrid({
+        daysInMonth,
+        firstWeekdayOffset,
+        today,
+      }),
+    [daysInMonth, firstWeekdayOffset, today],
+  );
+
+  // 0 = 周历（单行 48），1 = 月历（按实际行数 4~6 行自适应高度）。
   const expand = useSharedValue(mode === 'month' ? 1 : 0);
 
   // 弹簧允许瞬时超调，统一钳制到 0..1：高度不越界、轨道不露出多余行。
   const viewportStyle = useAnimatedStyle(() => {
     const p = Math.min(1, Math.max(0, expand.value));
-    return { height: DAY_CELL_HEIGHT + p * EXPAND_HEIGHT_DELTA };
+    return { height: DAY_CELL_HEIGHT + p * expandHeightDelta };
   });
 
   // 周历时把整个轨道上移到当前行，月历时归零。
@@ -201,18 +241,21 @@ export function CalendarWeekMonthMorph({
         return;
       }
       const willCheck = !checkedDays.has(day);
-      setCheckedDays((previous) => {
-        const next = new Set(previous);
-        if (willCheck) {
-          next.add(day);
-        } else {
-          next.delete(day);
-        }
-        return next;
-      });
+      // 显式受控时只上报，不在本地改状态；非受控保留原有本地切换。
+      if (controlledCheckedDays === undefined) {
+        setLocalCheckedDays((previous) => {
+          const next = new Set(previous);
+          if (willCheck) {
+            next.add(day);
+          } else {
+            next.delete(day);
+          }
+          return next;
+        });
+      }
       onToggleDay?.(day, willCheck);
     },
-    [checkedDays, onDayPress, onToggleDay],
+    [checkedDays, controlledCheckedDays, onDayPress, onToggleDay],
   );
 
   const isMonth = mode === 'month';
@@ -255,7 +298,7 @@ export function CalendarWeekMonthMorph({
       {/* 网格视口：高度随 expand 变化，超出部分裁掉 */}
       <Animated.View style={[styles.viewport, viewportStyle]}>
         <Animated.View style={[styles.track, trackStyle]}>
-          {Array.from({ length: CALENDAR_ROWS }, (_, rowIndex) => {
+          {rows.map((row, rowIndex) => {
             const isCurrent = rowIndex === currentWeek;
             // 首次进入周历：非当前行且从未展开过月历时只挂等高占位，
             // 不挂 CalendarRow 与 7 个 Pressable / Animated 单元；
@@ -277,12 +320,11 @@ export function CalendarWeekMonthMorph({
                 reduceMotion={reduceMotion}
                 interactive={interactive}
               >
-                {Array.from({ length: DAYS_PER_WEEK }, (_, columnIndex) => {
-                  const day = rowIndex * DAYS_PER_WEEK + columnIndex + 1;
-                  if (day > daysInMonth) {
+                {row.map((day, columnIndex) => {
+                  if (day === null) {
                     return (
                       <View
-                        key={`empty-${day}`}
+                        key={`empty-${rowIndex}-${columnIndex}`}
                         style={styles.emptyCell}
                         accessibilityElementsHidden
                         importantForAccessibility="no"

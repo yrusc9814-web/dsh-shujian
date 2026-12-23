@@ -20,6 +20,7 @@ import {
   readClubServerUrl,
   readClubSessionToken,
   readClubSyncStatus,
+  syncClubMemberProfileRole,
   updateClubMemberProfileRole,
   type ClubMemberProfile,
 } from './club-config-store';
@@ -698,6 +699,33 @@ export interface ClubOverviewOutcome {
   readonly status: number;
   readonly source: 'online' | 'cache';
   readonly data: ClubOverviewData;
+  /**
+   * 当前成员的最新角色（UX-04）：优先取在线总览 leaderboard 里本人行的 role，
+   * 已写回本地 `club_member_profile`；回退缓存时取本地资料角色。
+   */
+  readonly selfRole: string | null;
+}
+
+/** 从总览 leaderboard 中解析本人最新角色并写回本地资料（失败静默，不阻塞总览）。 */
+async function syncSelfRoleFromLeaderboard(
+  driver: SqliteDriver,
+  data: ClubOverviewData,
+  nowMs: number,
+): Promise<string | null> {
+  try {
+    const localProfile = await readClubMemberProfile(driver);
+    if (localProfile === null) {
+      return null;
+    }
+    const selfEntry = data.leaderboard.find((entry) => entry.memberId === localProfile.memberId) ?? null;
+    if (selfEntry === null || typeof selfEntry.role !== 'string' || selfEntry.role.trim().length === 0) {
+      return localProfile.role;
+    }
+    const synced = await syncClubMemberProfileRole(driver, selfEntry.role, nowMs);
+    return synced.profile?.role ?? selfEntry.role;
+  } catch {
+    return null;
+  }
 }
 
 /** 读取当前周书院总览：在线写穿缓存，断网回退 `club_overview_cache`。 */
@@ -712,6 +740,9 @@ export async function fetchClubOverview(
   );
   if (outcome !== null && outcome.ok) {
     const data = outcome.data;
+    const nowMs = options?.now?.() ?? Date.now();
+    // UX-04：每次在线拉到最新总览，都核对本人在 leaderboard 中的最新 role 并写回本地。
+    const selfRole = await syncSelfRoleFromLeaderboard(driver, data, nowMs);
     try {
       const weekStart = data.weekStart.length > 0 ? data.weekStart : (weekStartInput ?? '');
       if (weekStart.length > 0) {
@@ -725,13 +756,13 @@ export async function fetchClubOverview(
           feed: data.feed,
           unreadPokes: data.unreadPokes,
           unreadPokeCount: data.unreadPokeCount,
-          updatedAtMs: options?.now?.() ?? Date.now(),
+          updatedAtMs: nowMs,
         });
       }
     } catch {
       // 缓存写失败不影响在线结果。
     }
-    return { ok: true, status: outcome.status, source: 'online', data };
+    return { ok: true, status: outcome.status, source: 'online', data, selfRole };
   }
   // 在线失败：断网 / 超时 / 5xx 回退缓存（401 不回退）。
   if (outcome !== null && outcome.kind !== 'network' && outcome.kind !== 'timeout' && outcome.kind !== 'http') {
@@ -739,12 +770,63 @@ export async function fetchClubOverview(
   }
   const cached = await readFallbackOverviewCache(driver, secretStore, weekStartInput);
   if (cached !== null) {
-    return { ok: true, status: 200, source: 'cache', data: cached };
+    let selfRole: string | null = null;
+    try {
+      selfRole = (await readClubMemberProfile(driver))?.role ?? null;
+    } catch {
+      selfRole = null;
+    }
+    return { ok: true, status: 200, source: 'cache', data: cached, selfRole };
   }
   if (outcome !== null) {
     return outcome;
   }
   return notBoundError();
+}
+
+/** 刷新当前成员角色的结果（UX-04）。 */
+export interface ClubSelfRoleRefreshSuccess {
+  readonly ok: true;
+  readonly role: string;
+  readonly changed: boolean;
+  readonly profile: ClubMemberProfile | null;
+}
+
+/** 刷新当前成员角色结果 / 错误。 */
+export type ClubSelfRoleRefreshOutcome = ClubSelfRoleRefreshSuccess | ClubApiError;
+
+/**
+ * 用 `/api/v1/auth/me` 核对当前成员最新 role 并写回本地（设置页刷新 / 立即同步时调用）。
+ *
+ * 401 清 Token（绝不动 SQLite 学习数据）；网络失败原样返回；绝不抛错。
+ */
+export async function refreshClubSelfRole(
+  driver: SqliteDriver,
+  secretStore: SecretKeyValueStore,
+  options?: ClubServiceOptions,
+): Promise<ClubSelfRoleRefreshOutcome> {
+  const outcome = await withAuthedClient(driver, secretStore, options, (client, token) =>
+    client.me(token),
+  );
+  if (outcome === null) {
+    return notBoundError();
+  }
+  if (!outcome.ok) {
+    return outcome;
+  }
+  const role = outcome.data.member.role;
+  try {
+    const nowMs = options?.now?.() ?? Date.now();
+    const synced = await syncClubMemberProfileRole(driver, role, nowMs);
+    return {
+      ok: true,
+      role: synced.profile?.role ?? role,
+      changed: synced.changed,
+      profile: synced.profile,
+    };
+  } catch {
+    return internalError('书院成员角色同步失败，请稍后重试');
+  }
 }
 
 /** 断网回退：读取 `club_overview_cache`（按指定 weekStart 或最新一周）。 */

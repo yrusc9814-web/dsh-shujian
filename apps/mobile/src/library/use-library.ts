@@ -54,6 +54,7 @@ import {
   syncClubNow,
   type CloudPackLocalBook,
 } from '../sync';
+import { CHECKIN_EMPTY_TOAST, CHECKIN_SAVE_FAILED_TOAST } from './checkin-visibility';
 import { buildCloudPackViewItems } from './view-model';
 import type {
   CloudPackViewItem,
@@ -169,8 +170,12 @@ export interface LibraryController {
   readonly bindPendingPackTo: (bookId: string) => Promise<void>;
   /** 放弃本次绑定选择。 */
   readonly dismissPendingBinding: () => void;
-  /** 保存一次「书见于行」打卡（原子写 `action_checkins` + `sync_outbox`）。省略分享选择时按是否已加入书院取默认值。 */
-  readonly saveCheckin: (note: string, shareChoice?: SaveCheckinShareChoice) => Promise<void>;
+  /**
+   * 保存一次「书见于行」打卡（原子写 `action_checkins` + `sync_outbox`）。
+   * 省略分享选择时按是否已加入书院取默认值；成功返回 `true`，失败返回 `false`
+   * （失败提示已由本函数弹出，调用方据此决定是否清空草稿 / 关闭抽屉）。
+   */
+  readonly saveCheckin: (note: string, shareChoice?: SaveCheckinShareChoice) => Promise<boolean>;
   /** 书院云端书包三态条目（未绑定书院时为空数组）。 */
   readonly cloudPacks: readonly CloudPackViewItem[];
   readonly cloudPacksStatus: CloudPacksStatus;
@@ -859,7 +864,7 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
    * 绝不显示一个根本没到账的 +5。
    */
   const saveCheckin = useCallback(
-    async (note: string, shareChoice?: SaveCheckinShareChoice): Promise<void> => {
+    async (note: string, shareChoice?: SaveCheckinShareChoice): Promise<boolean> => {
       let driver: SqliteDriver | null = driverRef.current ?? getMobileDatabase();
       if (driver === null) {
         const init = await initMobileLocalDatabase();
@@ -867,9 +872,14 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
       }
       if (driver === null) {
         showPillToast({ message: '本地书房还没准备好，稍等片刻再打卡', kind: 'poke' });
-        return;
+        return false;
       }
       const trimmed = note.trim();
+      if (trimmed.length === 0) {
+        // UX-10：空串（含纯空白）不落库、不建记录，只提示先写一句。
+        showPillToast(CHECKIN_EMPTY_TOAST);
+        return false;
+      }
       try {
         const explicitShare =
           typeof shareChoice === 'boolean'
@@ -883,19 +893,13 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
         const result = await writeBookActionCheckin(driver, trimmed, { sharedToClub });
         if (result.awardedPoints > 0) {
           showPillToast({
-            message:
-              trimmed.length === 0
-                ? '已打卡 · 空白的也算数'
-                : `已打卡：${trimmed}`,
+            message: `已打卡：${trimmed}`,
             kind: 'checkin',
             points: '+5',
           });
         } else {
           showPillToast({
-            message:
-              trimmed.length === 0
-                ? '已打卡（今日打卡积分已满）'
-                : `已打卡：${trimmed}（今日打卡积分已满）`,
+            message: `已打卡：${trimmed}（今日打卡积分已满）`,
             kind: 'checkin',
           });
         }
@@ -904,8 +908,10 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
           // 非阻塞触发后台同步：把分享到书院动态的打卡推到云端。
           void syncClubNow(driver, expoSecureSecretStore).catch(() => undefined);
         }
+        return true;
       } catch {
-        showPillToast({ message: '这次打卡没写进去，再点一次就好', kind: 'poke' });
+        showPillToast(CHECKIN_SAVE_FAILED_TOAST);
+        return false;
       }
     },
     [refresh],

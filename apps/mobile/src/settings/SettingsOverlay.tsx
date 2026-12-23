@@ -19,6 +19,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactElement, RefObject } from 'react';
 import { Pressable, ScrollView, StyleSheet, TextInput, View } from 'react-native';
+import type { LayoutChangeEvent } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ArrowLeft } from 'lucide-react-native';
 
@@ -57,7 +58,6 @@ import {
   degreesToPosterHue,
   describeClubApiError,
   describeJoinError,
-  describeJoinQueueCopy,
   formatClubCode,
   formatTransferCodeHint,
   isClubCodeComplete,
@@ -75,6 +75,7 @@ import {
   readClubServerUrl,
   readClubSyncStatus,
   recoverClubWithTransferCode,
+  refreshClubSelfRole,
   syncClubNow,
 } from '../sync';
 import type { ClubMemberProfile, ClubSyncStatus } from '../sync';
@@ -95,6 +96,7 @@ import {
   countNameCodePoints,
   describeClubRoleLabel,
   describeClubSyncStatusLine,
+  describeUnboundClubSyncLine,
   formatReminderTime,
   isReminderPresetSelected,
   maskStoredApiKey,
@@ -103,11 +105,12 @@ import {
   placeholderBaseUrl,
   placeholderModel,
   resolveFormBottomPadding,
+  resolveInitialSectionScrollY,
   shiftReminderTime,
   summarizeSyncStatus,
   validateJoinForm,
 } from './view-model';
-import type { JoinFormErrors } from './view-model';
+import type { JoinFormErrors, SettingsInitialSection } from './view-model';
 
 /** 覆盖层 props（宿主据此接线，字段名不可更动）。 */
 export interface SettingsOverlayProps {
@@ -120,6 +123,8 @@ export interface SettingsOverlayProps {
   readonly onClubStateChanged?: () => void;
   /** 新增：宿主自增该数字时重新读取书院状态（例如院长转让后管理页关闭）。 */
   readonly clubAdminVersion?: number;
+  /** 新增（T-M5-UX3 round1）：打开时直达的区块；`'club'` 滚动到「书院与同步」。 */
+  readonly initialSection?: SettingsInitialSection | null;
 }
 
 /** 取得本机驱动：已有单例直接用，否则触发一次初始化并等待结果。 */
@@ -233,6 +238,7 @@ export function SettingsOverlay({
   onOpenClubAdmin,
   onClubStateChanged,
   clubAdminVersion,
+  initialSection = null,
 }: SettingsOverlayProps): ReactElement {
   const insets = useSafeAreaInsets();
   const port = useMemo(() => createExpoNotificationScheduler(), []);
@@ -319,6 +325,43 @@ export function SettingsOverlay({
     onLayout: handleScrollLayout,
     onContentSizeChange: handleScrollContentSizeChange,
   } = useKeyboardAvoidScroll({ bottomInset: insets.bottom });
+
+  /**
+   * UX-07：「去设置页加入书院」直达「书院与同步」。
+   *
+   * 记录书院区块相对 ScrollView 内容顶部的 y；等待驱动与 AI 配置首屏回填完成
+   * 后再按最终 y 滚动，避免上方表单晚出现把书院区顶下去后仍停在旧位置。
+   * 每次 y 变化都重新校正一次，同一 y 不重复滚动；其他入口 `initialSection`
+   * 为空，停在顶部不动。
+   */
+  const [clubSectionY, setClubSectionY] = useState<number | null>(null);
+  const lastInitialScrollYRef = useRef<number | null>(null);
+  const handleClubSectionLayout = useCallback((event: LayoutChangeEvent) => {
+    const nextY = event.nativeEvent.layout.y;
+    if (typeof nextY === 'number' && Number.isFinite(nextY)) {
+      setClubSectionY(nextY);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!driverReady || !aiHydrated) {
+      return undefined;
+    }
+    const targetY = resolveInitialSectionScrollY(initialSection, clubSectionY);
+    if (targetY === null || lastInitialScrollYRef.current === targetY) {
+      return undefined;
+    }
+    const timer = setTimeout(() => {
+      if (!mountedRef.current) {
+        return;
+      }
+      lastInitialScrollYRef.current = targetY;
+      scrollRef.current?.scrollTo({ y: targetY, animated: false });
+    }, 80);
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [aiHydrated, clubSectionY, driverReady, initialSection, scrollRef]);
 
   // 首屏加载：驱动 → AI 配置 → 提醒配置 → 本机同步状态 → 书院状态与服务地址。
   useEffect(() => {
@@ -689,6 +732,38 @@ export function SettingsOverlay({
     }
   }, [driver]);
 
+  /**
+   * UX-04：核对 `/api/v1/auth/me` 的最新角色并写回本地（院长移交后无需重登）。
+   * 角色变化时通知宿主刷新书院页 / 设置页；失败静默容忍，绝不打断设置页。
+   */
+  const refreshClubRoleFromServer = useCallback(async () => {
+    if (driver === null) {
+      return;
+    }
+    try {
+      const outcome = await refreshClubSelfRole(driver, expoSecureSecretStore);
+      if (!mountedRef.current) {
+        return;
+      }
+      if (outcome.ok && outcome.changed) {
+        onClubStateChanged?.();
+      }
+      await refreshClubStatus();
+    } catch {
+      // 网络 / 解析异常：保持现状。
+    }
+  }, [driver, onClubStateChanged, refreshClubStatus]);
+
+  const clubHasBoundToken = clubStatus?.hasToken === true;
+
+  // 进入设置页 / 院长移交后（clubAdminVersion 变化）核对最新角色，新院长 / 旧院长即时生效。
+  useEffect(() => {
+    if (driver === null || !clubHasBoundToken) {
+      return;
+    }
+    void refreshClubRoleFromServer();
+  }, [clubAdminVersion, clubHasBoundToken, driver, refreshClubRoleFromServer]);
+
   /** 收起「退出书院」确认框并复位勾选。 */
   const closeLogoutConfirm = useCallback(() => {
     setLogoutConfirmOpen(false);
@@ -946,7 +1021,8 @@ export function SettingsOverlay({
       if (result.status === 'synced') {
         showPillToast({ message: '同步完成，本机与书院已对齐', kind: 'checkin' });
         onClubStateChanged?.();
-        await refreshClubStatus();
+        // UX-04：同步成功后一并核对角色（院长移交后立即刷新管理 / 发赛入口）。
+        await refreshClubRoleFromServer();
       } else if (result.status === 'unauthorized') {
         await refreshClubStatus();
         showPillToast({ message: '会话已失效，请重新加入书院', kind: 'poke' });
@@ -965,7 +1041,7 @@ export function SettingsOverlay({
         setClubBusyKind('none');
       }
     }
-  }, [clubBusyKind, driver, onClubStateChanged, refreshClubStatus]);
+  }, [clubBusyKind, driver, onClubStateChanged, refreshClubRoleFromServer, refreshClubStatus]);
 
   /** 生成我的换机码（瞬态展示，绝不落库）。 */
   const handleGenerateTransferCode = useCallback(async () => {
@@ -1083,11 +1159,26 @@ export function SettingsOverlay({
     pendingOutboxCount: clubBound ? clubPending : (syncStatus?.pendingOutboxCount ?? 0),
     ackedEventCount: syncStatus?.ackedEventCount ?? 0,
   });
+  /**
+   * 未绑定书院时只留 join 表单内一处同步提示；状态行与同步行仅绑定后展示，
+   * 避免同一条「N 条记录待同步」在设置页里连续出现三遍。
+   */
+  const clubSyncStatusLine = clubBound
+    ? describeClubSyncStatusLine({
+        hasToken: clubStatus?.hasToken ?? false,
+        pendingOutboxCount: clubPending,
+        member: member === null ? null : { role: member.role },
+      })
+    : null;
+  const syncRows = clubBound
+    ? buildSettingsSyncRows({ queueLabel: syncSummary.queueLabel })
+    : [];
   const clubBusy = clubBusyKind !== 'none';
   const clubInputsDisabled = clubBusy || driver === null;
 
   const renderUnboundClub = (): ReactElement => {
-    const queueCopy = describeJoinQueueCopy(clubPending);
+    // 未绑定只显示这一条同步提示（不再叠加状态行与待同步记录行造成三行重复）。
+    const queueCopy = describeUnboundClubSyncLine(clubPending);
     return (
       <>
         <SansText variant="meta" style={styles.statusLine}>
@@ -1664,44 +1755,39 @@ export function SettingsOverlay({
         <Hairline style={styles.sectionDivider} />
 
         {/* 3. 书院与同步 */}
-        <SectionHead title="书院与同步" subtitle="绑定书院后进度跨设备同步；不绑定也能离线阅读。" />
-        <View style={styles.sectionBody}>
-          <SansText variant="meta" style={styles.statusLine}>
-            {describeClubSyncStatusLine({
-              hasToken: clubStatus?.hasToken ?? false,
-              pendingOutboxCount: clubPending,
-              member:
-                clubStatus?.member === null || clubStatus?.member === undefined
-                  ? null
-                  : { role: clubStatus.member.role },
-            })}
-          </SansText>
-          {buildSettingsSyncRows({
-            queueLabel: syncSummary.queueLabel,
-          }).map((row) => (
-            <StateRow
-              key={row.key}
-              title={row.title}
-              meta={row.meta}
-              showDivider={false}
-            />
-          ))}
-          {clubReady ? (
-            clubBound ? (
-              renderBoundClub()
+        <View collapsable={false} onLayout={handleClubSectionLayout}>
+          <SectionHead title="书院与同步" subtitle="绑定书院后进度跨设备同步；不绑定也能离线阅读。" />
+          <View style={styles.sectionBody}>
+            {clubSyncStatusLine !== null ? (
+              <SansText variant="meta" style={styles.statusLine}>
+                {clubSyncStatusLine}
+              </SansText>
+            ) : null}
+            {syncRows.map((row) => (
+              <StateRow
+                key={row.key}
+                title={row.title}
+                meta={row.meta}
+                showDivider={false}
+              />
+            ))}
+            {clubReady ? (
+              clubBound ? (
+                renderBoundClub()
+              ) : (
+                renderUnboundClub()
+              )
             ) : (
-              renderUnboundClub()
-            )
-          ) : (
-            <SansText variant="meta" style={styles.placeholderCopy}>
-              {driverReady ? '数据正在准备，请稍后再试' : '正在准备…'}
-            </SansText>
-          )}
-          {!clubBound && !serverUrlTouched && serverUrlDraft.length === 0 && driverReady ? (
-            <SansText variant="caption" style={styles.syncFootnote}>
-              无需登录即可完整使用全部离线阅读与练习功能。
-            </SansText>
-          ) : null}
+              <SansText variant="meta" style={styles.placeholderCopy}>
+                {driverReady ? '数据正在准备，请稍后再试' : '正在准备…'}
+              </SansText>
+            )}
+            {!clubBound && !serverUrlTouched && serverUrlDraft.length === 0 && driverReady ? (
+              <SansText variant="caption" style={styles.syncFootnote}>
+                无需登录即可完整使用全部离线阅读与练习功能。
+              </SansText>
+            ) : null}
+          </View>
         </View>
       </ScrollView>
       </SheetLedScreen>

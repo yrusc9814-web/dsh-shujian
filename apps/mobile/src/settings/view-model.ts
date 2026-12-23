@@ -153,6 +153,46 @@ export function permissionGuidanceCopy(): string {
   return '通知权限尚未开启：请在系统设置中允许“书见”发送通知，再打开每日提醒。';
 }
 
+/**
+ * 设置页打开时直达的区块。
+ *
+ * `'club'` 用于书院页「去设置页加入书院」：打开后自动滚动到「书院与同步」，
+ * 不让新书友先停在顶部的 AI 伴读 API Key 配置区。
+ */
+export type SettingsInitialSection = 'club';
+
+/**
+ * 未加入书院时的同步提示（只渲染这一条，不重复展示状态行与待同步行）。
+ *
+ * - 有待同步记录：明确给出条数并说明加入后会自动同步；
+ * - 无待同步记录：只说明当前没有待同步记录，不再重复「0 条已保存」等无意义文案。
+ */
+export function describeUnboundClubSyncLine(pendingOutboxCount: number): string {
+  const pending = toNonNegativeInt(pendingOutboxCount);
+  return pending > 0
+    ? `${pending} 条记录待同步，加入书院后会自动同步`
+    : '当前没有待同步记录，加入书院后会自动与云端对齐';
+}
+
+/**
+ * 是否需要在打开设置页时滚动到书院区块。
+ *
+ * 只有明确传入 `initialSection === 'club'` 且书院区块已布局（y 为有限数）才返回
+ * 目标滚动位置；其余打开方式返回 null（停在顶部，不强制滚动）。
+ */
+export function resolveInitialSectionScrollY(
+  initialSection: string | null | undefined,
+  sectionY: number | null,
+): number | null {
+  if (initialSection !== 'club' || sectionY === null) {
+    return null;
+  }
+  if (!Number.isFinite(sectionY) || sectionY < 0) {
+    return null;
+  }
+  return sectionY;
+}
+
 // ---------------------------------------------------------------------------
 // 书院连接与同步（T-M4-B4 设置页第三节）
 // ---------------------------------------------------------------------------

@@ -328,46 +328,17 @@ export function buildCheckinHistoryRows(
 }
 
 /* ------------------------------------------------------------------ */
-/* 打卡提交（T-M5-UX2 / F6 + E）                                       */
+/* 打卡提交（T-M5-UX2 / F6 + E；T-M5-UX3 起与新建抽屉共用同一份实现）   */
 /* ------------------------------------------------------------------ */
 
-/** 打卡分享选择：与 `saveCheckin` 的选项对象结构一致。 */
-export interface CheckinShareChoice {
-  readonly sharedToClub: boolean;
-}
-
-/** 打卡提交判定结果。 */
-export type CheckinSubmitRequest =
-  | {
-      readonly kind: 'empty';
-      readonly toast: { readonly message: string; readonly kind: 'poke' };
-    }
-  | {
-      readonly kind: 'save';
-      readonly note: string;
-      readonly shareChoice: CheckinShareChoice | undefined;
-    };
-
-/**
- * 打卡提交纯判定（F6 空打卡提示 + E 组可见性）：
- * - 去空白后为空：不发请求，返回「先写一句再保存」提示；
- * - 已加入书院：默认共享给书友，`onlyMe` 打开时显式 `{ sharedToClub: false }`；
- * - 未加入书院：不传分享选择，由数据层默认保存为 `false`。
- */
-export function buildCheckinSubmitRequest(input: {
-  readonly draft: string;
-  readonly joinedClub: boolean;
-  readonly onlyMe: boolean;
-}): CheckinSubmitRequest {
-  const note = typeof input.draft === 'string' ? input.draft.trim() : '';
-  if (note.length === 0) {
-    return { kind: 'empty', toast: { message: '先写一句再保存', kind: 'poke' } };
-  }
-  if (input.joinedClub) {
-    return { kind: 'save', note, shareChoice: { sharedToClub: !input.onlyMe } };
-  }
-  return { kind: 'save', note, shareChoice: undefined };
-}
+export {
+  buildCheckinSubmitRequest,
+  CHECKIN_EMPTY_TOAST,
+} from '../library/checkin-visibility';
+export type {
+  CheckinShareChoice,
+  CheckinSubmitRequest,
+} from '../library/checkin-visibility';
 
 /** 累计沉淀行：`累计已练 34 题 · 领悟 6 卡 · 完成 3 场对练 · 收藏 12 句`，全 0 返回 ''。 */
 export function buildCumulativeLine(cumulative: TodayCumulativeStats): string {

@@ -2,8 +2,8 @@
  * 个人打卡日历纯视图模型（T-M4-B5a / VAN-254）。
  *
  * 零 React / RN / DB 依赖：把本机真实 `action_checkins` 日期集合
- * 按上海自然月折算为 `CalendarWeekMonthMorph` 所需的 `monthLabel / daysInMonth /
- * today / checkedDays`。
+ * 按上海自然月折算为 `CalendarWeekMonthMorph` 所需的 `year / month /
+ * monthLabel / daysInMonth / today / firstWeekdayOffset / checkedDays`。
  */
 import { toShanghaiDate } from '@glint/core';
 
@@ -25,10 +25,24 @@ const CHINESE_MONTHS: readonly string[] = [
 
 /** 个人日历视图模型。 */
 export interface ClubCalendarModel {
+  readonly year: number;
+  readonly month: number;
   readonly monthLabel: string;
   readonly daysInMonth: number;
   readonly today: number;
+  /** 当月 1 号是周几：0=周一..6=周日（上海自然周口径）。 */
+  readonly firstWeekdayOffset: number;
   readonly checkedDays: readonly number[];
+}
+
+/**
+ * 计算某年某月 1 号是周几（0=周一..6=周日）。
+ *
+ * 纯公历 UTC 计算，不依赖宿主本地时区；星期与日期一一对应，上海自然周同样适用。
+ */
+export function computeFirstWeekdayOffset(year: number, month: number): number {
+  // getUTCDay(): 0=周日..6=周六 → 转成 0=周一..6=周日。
+  return (new Date(Date.UTC(year, month - 1, 1)).getUTCDay() + 6) % 7;
 }
 
 /** 构建个人日历视图模型（上海自然月口径）。 */
@@ -42,6 +56,7 @@ export function buildCalendarModel(
   const month = Number(monthText);
   const day = Number(dayText);
   const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  const firstWeekdayOffset = computeFirstWeekdayOffset(year, month);
   const prefix = `${yearText}-${monthText}-`;
   const checked = new Set<number>();
   for (const date of dates) {
@@ -54,9 +69,12 @@ export function buildCalendarModel(
     }
   }
   return {
+    year,
+    month,
     monthLabel: CHINESE_MONTHS[month - 1] ?? `${month} 月`,
     daysInMonth,
     today: day,
+    firstWeekdayOffset,
     checkedDays: [...checked].sort((a, b) => a - b),
   };
 }

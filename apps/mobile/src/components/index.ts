@@ -64,6 +64,12 @@ export type {
   StateRowProps,
 } from './primitives';
 
+export { CheckinVisibilityToggle, useCheckinOnlyMe } from './CheckinVisibilityToggle';
+export type {
+  CheckinOnlyMeState,
+  CheckinVisibilityToggleProps,
+} from './CheckinVisibilityToggle';
+
 export { PosterCover, InsetCover } from './PosterCover';
 export type { PosterCoverProps, InsetCoverProps } from './PosterCover';
 

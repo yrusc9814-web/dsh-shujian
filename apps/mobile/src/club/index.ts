@@ -40,6 +40,12 @@ export {
   CLUB_LOGOUT_CONFIRM_ACTION_LABEL,
   CLUB_LOGOUT_CANCEL_LABEL,
   CLUB_OFFLINE_BANNER_COPY,
+  CLUB_OFFLINE_EMPTY_COPY,
+  CLUB_MANUAL_REFRESH_SYNCED_COPY,
+  CLUB_MANUAL_REFRESH_OFFLINE_COPY,
+  CLUB_MANUAL_REFRESH_UNAUTHORIZED_COPY,
+  describeManualRefreshFeedback,
+  shouldShowClubOfflineEmptyState,
   formatDeviceShortCode,
   shouldRenderDevProbe,
   buildSprintInProgressCopy,
@@ -58,9 +64,13 @@ export type {
   ClubAdminInviteView,
   ClubAdminOverviewView,
   SprintInProgressCopy,
+  ManualRefreshFeedback,
+  ClubSyncStatusKind,
+  ClubOverviewFetchFailure,
 } from './view-model';
 
 export {
+  buildAdminInviteShareMessage,
   resolveAdminError,
   parseAdminUploadPack,
   describeAdminUploadSuccess,
@@ -68,6 +78,7 @@ export {
 export type {
   AdminErrorInput,
   AdminErrorDecision,
+  AdminInviteShareInput,
   AdminUploadPackMeta,
 } from './admin-view-model';
 
@@ -86,25 +97,37 @@ export {
 export type { ClubCalendarModel } from './calendar-view-model';
 export type {
   ClubTabController,
+  ClubRefreshOutcome,
   UseClubTabOptions,
 } from './use-club-tab';
 export { SprintQuizOverlay } from './SprintQuizOverlay';
 export type { SprintQuizOverlayHandle, SprintQuizOverlayProps } from './SprintQuizOverlay';
 export {
   buildSprintCardView,
+  buildSprintPackSelection,
   buildSprintQuestionOptions,
   computeSprintRemainingSeconds,
   countAnsweredQuestions,
   describeSprintWindow,
   formatShanghaiDateTime,
   formatSprintCountdown,
+  isSprintPackEligible,
   readMonotonicNowMs,
   isSprintOptionSelected,
   isSprintTimerExpired,
+  resolveSprintCreatePack,
   shouldShowSprintBadge,
   sprintScoreLabel,
+  SPRINT_NO_ELIGIBLE_PACK_COPY,
+  SPRINT_PACK_MIN_QUESTIONS,
   SPRINT_UI_MS,
 } from './sprint-view-model';
-export type { SprintCardView, SprintPhase, SprintQuizOptionView } from './sprint-view-model';
+export type {
+  SprintCardView,
+  SprintPackOption,
+  SprintPackSelection,
+  SprintPhase,
+  SprintQuizOptionView,
+} from './sprint-view-model';
 export { bucketPeerChapterHighlights, describePeerHighlightNote } from './peer-highlights';
 export type { PeerHighlightBucketInput, PeerHighlightBuckets } from './peer-highlights';

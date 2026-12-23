@@ -373,6 +373,41 @@ export async function updateClubMemberProfileRole(
   });
 }
 
+/** 成员角色同步结果（UX-04：院长移交 / 被移除后自动降级）。 */
+export interface ClubRoleSyncResult {
+  readonly profile: ClubMemberProfile | null;
+  readonly previousRole: string | null;
+  readonly changed: boolean;
+}
+
+/**
+ * 按服务端最新角色同步本地成员资料（UX-04：院长移交 / 被移除后自动降级）。
+ *
+ * - 无本地资料返回 `profile: null, changed: false`；
+ * - 角色为空串或与本地一致时不写 SQLite，返回 `changed: false`；
+ * - 仅在角色变化时更新 `app_meta.club_member_profile.role`，其余字段原样保留，
+ *   绝不触碰 Token 与学习数据、绝不抛错。
+ */
+export async function syncClubMemberProfileRole(
+  driver: SqliteDriver,
+  role: string,
+  nowMs: number = Date.now(),
+): Promise<ClubRoleSyncResult> {
+  const normalized = typeof role === 'string' ? role.trim() : '';
+  return driver.withTransaction(async (tx) => {
+    const profile = parseMemberProfile(await readMetaString(tx, META_MEMBER_PROFILE));
+    if (profile === null) {
+      return { profile: null, previousRole: null, changed: false };
+    }
+    if (normalized.length === 0 || profile.role === normalized) {
+      return { profile, previousRole: profile.role, changed: false };
+    }
+    const next: ClubMemberProfile = { ...profile, role: normalized };
+    await writeMetaString(tx, META_MEMBER_PROFILE, JSON.stringify(next), nowMs);
+    return { profile: next, previousRole: profile.role, changed: true };
+  });
+}
+
 /**
  * 读取同步连接状态摘要（供设置页 / 诊断消费，不含明文 Token）。
  */

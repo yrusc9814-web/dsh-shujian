@@ -411,6 +411,54 @@ export const CLUB_LOGOUT_CANCEL_LABEL = '取消';
 /** 书院页离线提示（仅在展示缓存数据时出现）。 */
 export const CLUB_OFFLINE_BANNER_COPY = '离线中，显示的是上次的数据';
 
+/** 无缓存且离线时的空态文案（新绑定断网不渲染 0 人 / 0 分与空动态墙）。 */
+export const CLUB_OFFLINE_EMPTY_COPY = '离线中，暂无缓存数据';
+
+/** 手动刷新提示文案。 */
+export const CLUB_MANUAL_REFRESH_SYNCED_COPY = '已与书院同步';
+export const CLUB_MANUAL_REFRESH_OFFLINE_COPY = '当前离线，联网后会自动同步';
+export const CLUB_MANUAL_REFRESH_UNAUTHORIZED_COPY = '登录已失效，请到设置里重新加入';
+
+/** `syncClubNow` 状态口径。 */
+export type ClubSyncStatusKind = 'synced' | 'unauthorized' | 'offline' | 'not_configured';
+
+/** 总览在线拉取失败口径（`none` 表示在线成功）。 */
+export type ClubOverviewFetchFailure = 'none' | 'unauthorized' | 'offline' | 'error';
+
+/** 手动刷新胶囊提示。 */
+export interface ManualRefreshFeedback {
+  readonly message: string;
+  readonly tone: 'checkin' | 'poke';
+  readonly ok: boolean;
+}
+
+/**
+ * 手动刷新结果 → 胶囊提示（成功 / 离线失败 / 401 三分支）。
+ *
+ * 只有同步与总览都在线成功才提示「已与书院同步」；任一 401 优先提示重新加入；
+ * 其余（网络失败 / 离线 / 服务端失败）一律不假报已同步。
+ */
+export function describeManualRefreshFeedback(input: {
+  readonly syncStatus: ClubSyncStatusKind;
+  readonly overviewFailure: ClubOverviewFetchFailure;
+}): ManualRefreshFeedback {
+  if (input.syncStatus === 'unauthorized' || input.overviewFailure === 'unauthorized') {
+    return { message: CLUB_MANUAL_REFRESH_UNAUTHORIZED_COPY, tone: 'poke', ok: false };
+  }
+  if (input.syncStatus === 'synced' && input.overviewFailure === 'none') {
+    return { message: CLUB_MANUAL_REFRESH_SYNCED_COPY, tone: 'checkin', ok: true };
+  }
+  return { message: CLUB_MANUAL_REFRESH_OFFLINE_COPY, tone: 'poke', ok: false };
+}
+
+/** 是否展示「离线中，暂无缓存数据」空态（无总览且处于离线）。 */
+export function shouldShowClubOfflineEmptyState(input: {
+  readonly hasOverview: boolean;
+  readonly offline: boolean;
+}): boolean {
+  return input.offline && !input.hasOverview;
+}
+
 /** 设备短码：安装 id 前 8 位；空值返回空串（不展示任何设备标识）。 */
 export function formatDeviceShortCode(clientInstallId: string): string {
   const trimmed = typeof clientInstallId === 'string' ? clientInstallId.trim() : '';

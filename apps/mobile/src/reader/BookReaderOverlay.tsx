@@ -1989,7 +1989,7 @@ export const BookReaderOverlay = forwardRef<BookReaderOverlayHandle, BookReaderO
               ]}
             >
               {isEvidenceTarget ? (
-                <SansText style={[styles.evidenceLabel, { color: colors.warning }]}>
+                <SansText style={[styles.evidenceLabel, { color: paperTheme.evidenceInk }]}>
                   原书依据
                 </SansText>
               ) : null}

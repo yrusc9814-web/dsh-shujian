@@ -339,7 +339,7 @@ const styles = StyleSheet.create({
     color: colors.ink2,
   },
   intro: {
-    color: colors.ink3,
+    color: colors.ink2,
   },
   cardDivider: {
     marginVertical: 10,
