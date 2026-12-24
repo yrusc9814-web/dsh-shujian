@@ -93,7 +93,7 @@ export function ImportProgressCard({
               label="取消"
               accessibilityLabel="取消这次导入"
               onPress={onCancel}
-              style={styles.cancelButton}
+              style={[styles.cancelButton, !felt ? styles.cancelButtonPaper : null]}
             />
           </View>
         </View>
@@ -166,5 +166,10 @@ const styles = StyleSheet.create({
   cancelButton: {
     // 视觉 32dp + `QuietCapsule` 内置 hitSlop 8 → 有效热区 48dp。
     minHeight: 32,
+  },
+  cancelButtonPaper: {
+    backgroundColor: colors.sheet,
+    borderWidth: 1,
+    borderColor: colors.hairline,
   },
 });

@@ -370,3 +370,70 @@ describe('P5 练习页知识卡组首屏垂直居中', () => {
     );
   });
 });
+
+describe('M5-UX4c 终审补漏：剩余暖米卡内控件白底描边与去存量箭头', () => {
+  it('ImportProgressCard：纸面暖米卡「取消」叠加白底 hairline 描边，台呢态不添灰边', () => {
+    const source = readSource('../components/ImportProgressCard.tsx');
+    const paperStyle = sliceBetween(source, 'cancelButtonPaper: {', '},');
+    expect(paperStyle).toContain('backgroundColor: colors.sheet,');
+    expect(paperStyle).toContain('borderWidth: 1,');
+    expect(paperStyle).toContain('borderColor: colors.hairline,');
+
+    expect(source).toContain('label="取消"');
+    expect(source).toContain(
+      'style={[styles.cancelButton, !felt ? styles.cancelButtonPaper : null]}',
+    );
+    const cancelStyle = sliceBetween(source, 'cancelButton: {', 'cancelButtonPaper: {');
+    expect(cancelStyle).toContain('minHeight: 32,');
+    expect(cancelStyle).not.toContain('borderWidth');
+  });
+
+  it('PracticeScreen：主观题简评失败水洼内「改用参考要点自评」叠加白底描边', () => {
+    const source = readSource('../practice/PracticeScreen.tsx');
+    expect(source).toContain(
+      'wellCapsule: {\n    backgroundColor: colors.sheet,\n    borderWidth: 1,\n    borderColor: colors.hairline,\n  },',
+    );
+
+    const wellStart = source.lastIndexOf('<WashWell style={styles.subjectiveErrorWell}>');
+    expect(wellStart).toBeGreaterThan(-1);
+    const wellEnd = source.indexOf('</WashWell>', wellStart);
+    expect(wellEnd).toBeGreaterThan(wellStart);
+    const errorWell = source.slice(wellStart, wellEnd);
+
+    const quietStart = errorWell.indexOf('<QuietCapsule');
+    expect(quietStart).toBeGreaterThan(-1);
+    const quietBlock = errorWell.slice(quietStart, errorWell.indexOf('/>', quietStart));
+    expect(quietBlock).toContain('label="改用参考要点自评"');
+    expect(quietBlock).toContain('style={styles.wellCapsule}');
+
+    // 同卡主键「再试一次」保持 KeyCapsule 原样，不套白底描边
+    const retryStart = errorWell.indexOf('<KeyCapsule');
+    expect(retryStart).toBeGreaterThan(-1);
+    const retryBlock = errorWell.slice(retryStart, errorWell.indexOf('/>', retryStart));
+    expect(retryBlock).toContain('label="再试一次"');
+    expect(retryBlock).not.toContain('wellCapsule');
+  });
+
+  it('ClubTabView：答题赛题包 Chip 仅在未选中态叠加白底描边，不覆盖选中态 ink 描边', () => {
+    const source = readSource('../club/ClubTabView.tsx');
+    expect(source).toContain(
+      'wellChip: {\n    backgroundColor: colors.sheet,\n    borderWidth: 1,\n    borderColor: colors.hairline,\n  },',
+    );
+
+    const chips = sliceBetween(source, '<View style={styles.sprintPackChips}>', '</View>');
+    expect(chips).toContain(
+      'const isSelected = sprintPackSelection.selectedPackId === option.packId;',
+    );
+    expect(chips).toContain('selected={isSelected}');
+    expect(chips).toContain('isSelected ? null : styles.wellChip,');
+    expect(chips).toContain('option.disabled ? styles.packChipDisabled : undefined,');
+    expect(chips).not.toContain('style={styles.wellChip}');
+    expect((chips.match(/styles\.wellChip/g) ?? []).length).toBe(1);
+  });
+
+  it('BookDetailContent：章节目录行末不再渲染 ChevronRight，import 同步清理', () => {
+    const source = readSource('../components/BookDetailContent.tsx');
+    expect(source).not.toContain('ChevronRight');
+    expect(source).toContain("import { ArrowLeft, Package, Quote } from 'lucide-react-native';");
+  });
+});

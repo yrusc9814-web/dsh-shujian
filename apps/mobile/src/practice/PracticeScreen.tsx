@@ -1912,6 +1912,7 @@ function SubjectiveQuizCard({
               disabled={draftEmpty || busy}
               accessibilityLabel="改用参考要点自评"
               onPress={onRevealSelfRate}
+              style={styles.wellCapsule}
             />
           </View>
         </WashWell>
@@ -2541,6 +2542,11 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     columnGap: 8,
+  },
+  wellCapsule: {
+    backgroundColor: colors.sheet,
+    borderWidth: 1,
+    borderColor: colors.hairline,
   },
   subjectiveGradingRow: {
     flexDirection: 'row',

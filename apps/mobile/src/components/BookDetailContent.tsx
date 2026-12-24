@@ -12,7 +12,7 @@
  */
 import { useCallback } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
-import { ArrowLeft, ChevronRight, Package, Quote } from 'lucide-react-native';
+import { ArrowLeft, Package, Quote } from 'lucide-react-native';
 import type { PosterHue, PosterMotif } from '@glint/core';
 
 import type { ReaderPaperKey } from '../theme';
@@ -254,7 +254,6 @@ export function BookDetailContent({
                     {`${chapter.paragraphCount} 段 · ${chapter.charCount} 字`}
                   </SansText>
                 </View>
-                <ChevronRight size={16} strokeWidth={1.8} color={colors.ink3} />
               </Pressable>
             </View>
           ))

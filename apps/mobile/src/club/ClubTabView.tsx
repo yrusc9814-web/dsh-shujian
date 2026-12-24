@@ -592,21 +592,27 @@ export function ClubTabView({
                       选择发起比赛的书包
                     </SansText>
                     <View style={styles.sprintPackChips}>
-                      {sprintPackSelection.options.map((option) => (
-                        <Chip
-                          key={option.packId}
-                          label={option.label}
-                          selected={sprintPackSelection.selectedPackId === option.packId}
-                          style={option.disabled ? styles.packChipDisabled : undefined}
-                          {...(option.disabled
-                            ? {}
-                            : {
-                                onPress: () => {
-                                  handleSelectSprintPack(option.packId);
-                                },
-                              })}
-                        />
-                      ))}
+                      {sprintPackSelection.options.map((option) => {
+                        const isSelected = sprintPackSelection.selectedPackId === option.packId;
+                        return (
+                          <Chip
+                            key={option.packId}
+                            label={option.label}
+                            selected={isSelected}
+                            style={[
+                              isSelected ? null : styles.wellChip,
+                              option.disabled ? styles.packChipDisabled : undefined,
+                            ]}
+                            {...(option.disabled
+                              ? {}
+                              : {
+                                  onPress: () => {
+                                    handleSelectSprintPack(option.packId);
+                                  },
+                                })}
+                          />
+                        );
+                      })}
                     </View>
                   </>
                 ) : (
@@ -805,6 +811,11 @@ const styles = StyleSheet.create({
     columnGap: 8,
     rowGap: 8,
     marginTop: 4,
+  },
+  wellChip: {
+    backgroundColor: colors.sheet,
+    borderWidth: 1,
+    borderColor: colors.hairline,
   },
   packChipDisabled: {
     opacity: 0.45,
