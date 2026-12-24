@@ -146,34 +146,36 @@ function CheckinComposer({
   const empty = draft.trim().length === 0;
   const [height, setHeight] = useState<number>(CHECKIN_GROW_LIMITS.min);
   return (
-    <WashWell style={{ marginTop: 10, paddingHorizontal: 12, paddingVertical: 10 }}>
-      <TextInput
-        ref={inputRef}
-        value={draft}
-        onChangeText={onChangeDraft}
-        editable={!busy}
-        multiline
-        onFocus={() => onInputFocus(inputRef)}
-        onBlur={() => onInputBlur(inputRef)}
-        placeholder="今天把书里哪句话落到了哪件小事上？"
-        placeholderTextColor={colors.ink3}
-        accessibilityLabel="读书打卡速记"
-        onContentSizeChange={(event) => {
-          setHeight(clampGrowHeight(event.nativeEvent.contentSize.height, CHECKIN_GROW_LIMITS));
-        }}
-        style={{
-          // 多行自动长高（上限 120dp 后内部滚动）：长文字也能看到自己打了什么。
-          height: height,
-          fontSize: 13.5,
-          lineHeight: 20,
-          color: colors.ink,
-        }}
-      />
+    <View style={{ marginTop: 10 }}>
+      <WashWell style={{ paddingHorizontal: 12, paddingVertical: 10 }}>
+        <TextInput
+          ref={inputRef}
+          value={draft}
+          onChangeText={onChangeDraft}
+          editable={!busy}
+          multiline
+          onFocus={() => onInputFocus(inputRef)}
+          onBlur={() => onInputBlur(inputRef)}
+          placeholder="今天把书里哪句话落到了哪件小事上？"
+          placeholderTextColor={colors.ink3}
+          accessibilityLabel="读书打卡速记"
+          onContentSizeChange={(event) => {
+            setHeight(clampGrowHeight(event.nativeEvent.contentSize.height, CHECKIN_GROW_LIMITS));
+          }}
+          style={{
+            // 多行自动长高（上限 120dp 后内部滚动）：长文字也能看到自己打了什么。
+            height: height,
+            fontSize: 13.5,
+            lineHeight: 20,
+            color: colors.ink,
+          }}
+        />
+      </WashWell>
       {showShareToggle ? (
         <CheckinVisibilityToggle onlyMe={onlyMe} onToggle={onToggleOnlyMe} disabled={busy} />
       ) : null}
       <View ref={submitRef} collapsable={false} style={{ marginTop: 10, alignSelf: 'flex-start' }}>
-        <KeyCapsule
+        <QuietCapsule
           size="small"
           label="保存打卡"
           disabled={busy}
@@ -181,7 +183,7 @@ function CheckinComposer({
           accessibilityLabel={empty ? '先写一句再保存' : '保存打卡'}
         />
       </View>
-    </WashWell>
+    </View>
   );
 }
 
@@ -514,12 +516,12 @@ export function TodayTab({
 
             <Hairline style={{ marginVertical: 20 }} />
 
-            {/* b. 继续读：续读 + 小测 + 读书打卡（输入框常驻，不再有重复开关） */}
+            {/* b. 继续读：直接铺在纯白纸面上，实心主键只留「开始读」 */}
             <SectionHead
               title="继续读"
               count={recommendation === null ? undefined : `${recommendation.progressPercent}%`}
             />
-            <WashWell style={{ marginTop: 10, paddingHorizontal: 16, paddingVertical: 16 }}>
+            <View style={{ marginTop: 10 }}>
               {recommendation === null ? (
                 <SansText variant="meta" style={{ color: colors.ink2 }}>
                   书房里还没有可续读的书。导入一本，这里就会自动接上。
@@ -552,35 +554,41 @@ export function TodayTab({
                 accessibilityLabel={secondary.label}
                 style={{ marginTop: 8 }}
               />
-              <CheckinComposer
-                draft={checkinDraft}
-                onChangeDraft={setCheckinDraft}
-                onSubmit={submitCheckin}
-                busy={busy || checkinBusy}
-                onlyMe={onlyMe}
-                showShareToggle={showShareToggle}
-                onToggleOnlyMe={toggleOnlyMe}
-                inputRef={checkinInputRef}
-                submitRef={checkinSubmitRef}
-                onInputFocus={onInputFocus}
-                onInputBlur={onInputBlur}
-              />
-              <View style={{ marginTop: 10, flexDirection: 'row', alignItems: 'center' }}>
-                <QuietCapsule
-                  size="small"
+            </View>
+
+            <Hairline style={{ marginVertical: 20 }} />
+
+            {/* 读书打卡：独立区块；输入框暖米水洼，提交键为白纸上的小号暖米次键 */}
+            <SectionHead
+              title="读书打卡"
+              action={
+                <TextLink
                   label={historyOpen ? '收起我的打卡' : '我的打卡'}
                   accessibilityLabel={historyOpen ? '收起我的打卡记录' : '查看我的打卡记录'}
                   onPress={toggleHistory}
                 />
-              </View>
-              {historyOpen ? (
-                <CheckinHistoryPanel
-                  status={checkinHistoryStatus}
-                  rows={historyRows}
-                  onRetry={() => void controller.loadCheckinHistory()}
-                />
-              ) : null}
-            </WashWell>
+              }
+            />
+            <CheckinComposer
+              draft={checkinDraft}
+              onChangeDraft={setCheckinDraft}
+              onSubmit={submitCheckin}
+              busy={busy || checkinBusy}
+              onlyMe={onlyMe}
+              showShareToggle={showShareToggle}
+              onToggleOnlyMe={toggleOnlyMe}
+              inputRef={checkinInputRef}
+              submitRef={checkinSubmitRef}
+              onInputFocus={onInputFocus}
+              onInputBlur={onInputBlur}
+            />
+            {historyOpen ? (
+              <CheckinHistoryPanel
+                status={checkinHistoryStatus}
+                rows={historyRows}
+                onRetry={() => void controller.loadCheckinHistory()}
+              />
+            ) : null}
 
             <Hairline style={{ marginVertical: 20 }} />
 

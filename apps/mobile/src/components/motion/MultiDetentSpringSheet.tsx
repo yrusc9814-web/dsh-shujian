@@ -1,13 +1,13 @@
 /**
  * 多档位弹簧抽屉（Multi-Detent Spring Sheet，T-236 动效组件）。
  *
- * 基于 @gorhom/bottom-sheet v5 的三档位（42% / 62% / 88%）新建抽屉：
+ * 基于 @gorhom/bottom-sheet v5 的三档位（45% / 62% / 88%）新建抽屉：
  * - 两种内容模式：「书见于行打卡」与「导入书目与长文」，Chip 切换；
  * - 导入模式主入口：EPUB / TXT / 粘贴长文；`.glint.json` 题包收进默认折叠的「高级导入」；
  * - 粘贴长文是抽屉内联表单（标题 + 多行正文），聚焦即抬到 88% 全幅档；
  * - 导入期间（含收起抽屉后）在抽屉内与书房顶部同步显示进度卡与「取消」；
  * - 纯题包需要选择绑定目标时，在抽屉内列出可绑定本地书；
- * - 42% / 62% / 88% 档位 Chip 收进默认折叠的「更多选项」；切换模式时若档位过低自动抬到 62%；
+ * - 45% / 62% / 88% 档位 Chip 收进默认折叠的「更多选项」；切换模式时若档位过低自动抬到 62%；
  * - 物理返回键在抽屉展开时拦截并收起；
  * - 键盘：keyboardBehavior="extend" + android_keyboardInputMode="adjustPan"，
  *   输入框获得焦点且档位低于全幅时主动抬到 88%，并用 Keyboard 事件记录
@@ -99,7 +99,7 @@ type BottomSheetRef = ComponentRef<typeof BottomSheet>;
 
 /** 抽屉句柄：open 默认吸附到 62%（index 1）。 */
 export interface MultiDetentSpringSheetHandle {
-  /** 打开并吸附到指定档位（0=42% / 1=62% / 2=88%）。 */
+  /** 打开并吸附到指定档位（0=45% / 1=62% / 2=88%）。 */
   open: (index?: number) => void;
   close: () => void;
   /** 直接打开「导入书目与长文」模式（纯题包待选书时由页面调用）。 */
@@ -171,8 +171,8 @@ export interface MultiDetentSpringSheetProps {
   readonly style?: StyleProp<ViewStyle>;
 }
 
-/** 三个档位：速记 / 标准 / 全幅（360×800dp 下 42% ≈ 336dp，足够露出输入框）。 */
-const SNAP_POINTS = ['42%', '62%', '88%'] as const;
+/** 三个档位：速记 / 标准 / 全幅（360×800dp 下 45% = 360dp，露出输入框、消除底部大白板）。 */
+const SNAP_POINTS = ['45%', '62%', '88%'] as const;
 
 /** 全幅档位下标：键盘弹起时抬到这里最稳。 */
 const DETENT_INDEX_FULL = 2;
@@ -183,7 +183,7 @@ const PASTE_BODY_GROW = { min: 168, max: 260 } as const;
 const PASTE_BODY_GROW_COMPACT = { min: 96, max: 136 } as const;
 
 /** 档位快捷 Chip 文案（与 SNAP_POINTS 下标一一对应）。 */
-const DETENT_CHIPS: readonly string[] = ['42% 速记', '62% 标准', '88% 全幅'];
+const DETENT_CHIPS: readonly string[] = ['45% 速记', '62% 标准', '88% 全幅'];
 
 /** 导入条目定义。 */
 interface ImportItemDefinition {
@@ -851,7 +851,7 @@ export const MultiDetentSpringSheet = forwardRef<
             />
           </View>
 
-          {/* 更多选项展开后才显示 42% / 62% / 88% 档位；粘贴长文 + 键盘弹起时折叠 */}
+          {/* 更多选项展开后才显示 45% / 62% / 88% 档位；粘贴长文 + 键盘弹起时折叠 */}
           {detentOptionsOpen && !pasteCompact ? (
             <View
               style={{

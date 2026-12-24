@@ -21,7 +21,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactElement } from 'react';
-import { ScrollView, StyleSheet, View } from 'react-native';
+import { Pressable, ScrollView, StyleSheet, View } from 'react-native';
 import { ArrowLeft, BookmarkX } from 'lucide-react-native';
 
 import {
@@ -34,7 +34,7 @@ import {
   WashWell,
   showPillToast,
 } from '../components';
-import { colors, SansText, SerifText } from '../theme';
+import { colors, layout, radii, SansText, SerifText } from '../theme';
 import { localDateOf } from '../db/checkin-store';
 import { getMobileDatabase, initMobileLocalDatabase } from '../db/init';
 import { listBookFavoriteHighlights, setHighlightFavorite } from '../db/highlight-store';
@@ -132,15 +132,30 @@ function FavoriteQuoteCard({
             onOpen(item);
           }}
         />
-        <QuietCapsule
-          size="small"
-          label="取消收藏"
+        <Pressable
+          onPress={
+            deleting
+              ? undefined
+              : () => {
+                  onRemove(item);
+                }
+          }
           disabled={deleting}
+          accessibilityRole="button"
           accessibilityLabel={`取消收藏：${cardTargetLabel(item)}`}
-          onPress={() => {
-            onRemove(item);
-          }}
-        />
+          accessibilityState={{ disabled: deleting }}
+          hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+          style={({ pressed }) => [
+            styles.cancelButton,
+            deleting
+              ? styles.cancelButtonDisabled
+              : pressed
+                ? styles.cancelButtonPressed
+                : null,
+          ]}
+        >
+          <SansText style={styles.cancelButtonLabel}>取消收藏</SansText>
+        </Pressable>
       </View>
       {/* 共享状态写明「仅自己可见 / 已共享给书友」：取消收藏不会收回共享，这里不让用户猜。 */}
       <SansText variant="meta" style={styles.shareTag}>
@@ -419,6 +434,29 @@ const styles = StyleSheet.create({
     marginTop: 12,
     flexDirection: 'row',
     columnGap: 10,
+  },
+  cancelButton: {
+    height: layout.smallCapsuleHeight,
+    minWidth: 48,
+    paddingHorizontal: 17,
+    borderRadius: radii.full,
+    backgroundColor: colors.sheet,
+    borderWidth: 1,
+    borderColor: colors.hairline,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  cancelButtonPressed: {
+    opacity: 0.7,
+  },
+  cancelButtonDisabled: {
+    opacity: 0.4,
+  },
+  cancelButtonLabel: {
+    fontSize: 13.5,
+    lineHeight: 18,
+    fontWeight: '600',
+    color: colors.ink2,
   },
   shareTag: {
     marginTop: 8,

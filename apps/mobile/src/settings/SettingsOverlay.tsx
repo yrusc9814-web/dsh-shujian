@@ -18,7 +18,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactElement, RefObject } from 'react';
-import { Pressable, ScrollView, StyleSheet, TextInput, View } from 'react-native';
+import { Pressable, ScrollView, StyleSheet, Switch, TextInput, View } from 'react-native';
 import type { LayoutChangeEvent } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ArrowLeft } from 'lucide-react-native';
@@ -41,7 +41,7 @@ import {
   showPillToast,
 } from '../components';
 import { useKeyboardAvoidScroll } from '../components/use-keyboard-avoid-scroll';
-import { colors, layout, radii, SansText, SerifText } from '../theme';
+import { colors, layout, radii, SansText, SerifText, spacing } from '../theme';
 import { DEFAULT_AI_PROVIDER, expoSecureSecretStore, readPublicAiSettings, saveAiSettings } from '../ai';
 import type { SqliteDriver } from '../db/driver';
 import { getMobileDatabase, initMobileLocalDatabase } from '../db/init';
@@ -261,6 +261,8 @@ export function SettingsOverlay({
   const [apiKeyDraft, setApiKeyDraft] = useState('');
   const [savingAi, setSavingAi] = useState(false);
   const [clearingKey, setClearingKey] = useState(false);
+  /** U-2：「高级选项（自定义地址与模型）」折叠状态；有自定义配置回填时自动展开。 */
+  const [aiAdvancedOpen, setAiAdvancedOpen] = useState(false);
 
   const [reminderEnabled, setReminderEnabled] = useState(false);
   const [reminderHour, setReminderHour] = useState(20);
@@ -282,6 +284,8 @@ export function SettingsOverlay({
     baseUrl: false,
     model: false,
   });
+  /** U-2：用户点过「高级选项」折叠开关后，首屏回填不再自动改变展开状态。 */
+  const aiAdvancedTouchedRef = useRef(false);
   /** 同上：用户动过提醒开关 / 时间控件后，回填不再覆盖时间草稿。 */
   const reminderEditedRef = useRef(false);
   /** 提醒开关的最新镜像：AppState 复查权限回调需要读实时值（不随订阅重建）。 */
@@ -390,6 +394,13 @@ export function SettingsOverlay({
           return;
         }
         setHasApiKey(settings.hasApiKey);
+        // U-2：回填完成后若已有自定义地址 / 模型，且用户没动过折叠开关，自动展开便于回看。
+        if (
+          !aiAdvancedTouchedRef.current &&
+          (settings.baseUrl.trim().length > 0 || settings.model.trim().length > 0)
+        ) {
+          setAiAdvancedOpen(true);
+        }
         // N-06c / R-N01：首屏回填逐字段判断 —— 只跳过用户确实动过的那个字段，
         // 未动过的字段照常补上真实配置（不再一个字段被碰就放弃整组回填）。
         if (!editedFieldsRef.current.provider) {
@@ -1593,7 +1604,10 @@ export function SettingsOverlay({
         {/* 1. AI 伴读与简评 */}
         <SectionHead title="AI 伴读与简评" subtitle="密钥只存进系统安全存储。" />
         <View style={styles.sectionBody}>
-          <SansText variant="meta" style={styles.statusLine}>
+          <SansText
+            variant="meta"
+            style={[styles.statusLine, hasApiKey ? null : styles.statusLineIdle]}
+          >
             {maskStoredApiKey(hasApiKey)}
           </SansText>
           <View style={styles.chipRow}>
@@ -1612,30 +1626,6 @@ export function SettingsOverlay({
           {aiReady ? (
             <>
               <SettingsField
-                label="Base URL"
-                hint="留空则使用该厂商默认地址。"
-                value={baseUrlDraft}
-                onChangeText={(text) => {
-                  markAiFieldEdited('baseUrl');
-                  setBaseUrlDraft(text);
-                }}
-                placeholder={placeholderBaseUrl(provider)}
-                accessibilityLabel="AI Base URL"
-                editable={!savingAi && !clearingKey}
-              />
-              <SettingsField
-                label="模型"
-                hint="留空则使用该厂商默认模型。"
-                value={modelDraft}
-                onChangeText={(text) => {
-                  markAiFieldEdited('model');
-                  setModelDraft(text);
-                }}
-                placeholder={placeholderModel(provider)}
-                accessibilityLabel="AI 模型名"
-                editable={!savingAi && !clearingKey}
-              />
-              <SettingsField
                 label="API Key"
                 hint="保存后只写入系统安全存储，可随时清除。"
                 value={apiKeyDraft}
@@ -1648,6 +1638,50 @@ export function SettingsOverlay({
                 secureTextEntry
                 editable={!savingAi && !clearingKey}
               />
+              <Pressable
+                accessibilityRole="button"
+                accessibilityState={{ expanded: aiAdvancedOpen }}
+                onPress={() => {
+                  aiAdvancedTouchedRef.current = true;
+                  setAiAdvancedOpen((previous) => !previous);
+                }}
+                style={styles.advancedToggle}
+              >
+                <SansText variant="meta" style={styles.advancedToggleLabel}>
+                  高级选项（自定义地址与模型）
+                </SansText>
+                <SansText variant="caption" style={styles.advancedToggleState}>
+                  {aiAdvancedOpen ? '收起' : '展开'}
+                </SansText>
+              </Pressable>
+              {aiAdvancedOpen ? (
+                <>
+                  <SettingsField
+                    label="Base URL"
+                    hint="留空则使用该厂商默认地址。"
+                    value={baseUrlDraft}
+                    onChangeText={(text) => {
+                      markAiFieldEdited('baseUrl');
+                      setBaseUrlDraft(text);
+                    }}
+                    placeholder={placeholderBaseUrl(provider)}
+                    accessibilityLabel="AI Base URL"
+                    editable={!savingAi && !clearingKey}
+                  />
+                  <SettingsField
+                    label="模型"
+                    hint="留空则使用该厂商默认模型。"
+                    value={modelDraft}
+                    onChangeText={(text) => {
+                      markAiFieldEdited('model');
+                      setModelDraft(text);
+                    }}
+                    placeholder={placeholderModel(provider)}
+                    accessibilityLabel="AI 模型名"
+                    editable={!savingAi && !clearingKey}
+                  />
+                </>
+              ) : null}
               <KeyCapsule
                 label={savingAi ? '保存中…' : '保存配置'}
                 onPress={() => {
@@ -1655,15 +1689,17 @@ export function SettingsOverlay({
                 }}
                 disabled={savingAi || clearingKey}
               />
-              <QuietCapsule
-                label="清除密钥"
-                size="small"
-                style={styles.clearKey}
-                onPress={() => {
-                  void handleClearKey();
-                }}
-                disabled={savingAi || clearingKey}
-              />
+              {hasApiKey ? (
+                <QuietCapsule
+                  label="清除密钥"
+                  size="small"
+                  style={styles.clearKey}
+                  onPress={() => {
+                    void handleClearKey();
+                  }}
+                  disabled={savingAi || clearingKey}
+                />
+              ) : null}
             </>
           ) : (
             <>
@@ -1671,7 +1707,6 @@ export function SettingsOverlay({
                 {driverReady ? '数据正在准备，请稍后再试' : '正在准备…'}
               </SansText>
               <KeyCapsule label="保存配置" onPress={() => {}} disabled />
-              <QuietCapsule label="清除密钥" size="small" style={styles.clearKey} onPress={() => {}} disabled />
             </>
           )}
         </View>
@@ -1685,51 +1720,60 @@ export function SettingsOverlay({
             <SerifText style={styles.reminderTime}>
               {formatReminderTime(reminderHour, reminderMinute)}
             </SerifText>
-            <Chip
-              label={reminderEnabled ? '已开启' : '已关闭'}
-              selected={reminderEnabled}
-              onPress={() => {
-                void handleToggleReminder();
-              }}
-            />
+            <View style={styles.reminderSwitchWrap}>
+              <Switch
+                value={reminderEnabled}
+                onValueChange={() => {
+                  void handleToggleReminder();
+                }}
+                disabled={reminderBusy || !reminderReady}
+                trackColor={{ false: colors.hairline, true: colors.baize }}
+                thumbColor={colors.sheet}
+                accessibilityLabel="每日学习提醒开关"
+              />
+            </View>
           </View>
           <SansText variant="meta" style={styles.statusLine}>
             {reminderEnabled
               ? '到点会收到一条温和的轻读提醒。'
               : '开启后每天到点提醒你读一段句子。'}
           </SansText>
-          <View style={styles.chipRow}>
-            {REMINDER_TIME_PRESETS.map((preset) => (
-              <Chip
-                key={preset.label}
-                label={preset.label}
-                selected={isReminderPresetSelected(reminderHour, reminderMinute, preset)}
-                onPress={() => {
-                  void applyReminderTime({ hour: preset.hour, minute: preset.minute });
-                }}
-              />
-            ))}
-          </View>
-          <View style={styles.shiftRow}>
-            <QuietCapsule
-              label="-15 分钟"
-              size="small"
-              accessibilityLabel="提醒时间提前 15 分钟"
-              onPress={() => {
-                void applyReminderTime(shiftReminderTime(reminderHour, reminderMinute, -15));
-              }}
-              disabled={!reminderReady}
-            />
-            <QuietCapsule
-              label="+15 分钟"
-              size="small"
-              accessibilityLabel="提醒时间推后 15 分钟"
-              onPress={() => {
-                void applyReminderTime(shiftReminderTime(reminderHour, reminderMinute, 15));
-              }}
-              disabled={!reminderReady}
-            />
-          </View>
+          {reminderEnabled ? (
+            <>
+              <View style={styles.chipRow}>
+                {REMINDER_TIME_PRESETS.map((preset) => (
+                  <Chip
+                    key={preset.label}
+                    label={preset.label}
+                    selected={isReminderPresetSelected(reminderHour, reminderMinute, preset)}
+                    onPress={() => {
+                      void applyReminderTime({ hour: preset.hour, minute: preset.minute });
+                    }}
+                  />
+                ))}
+              </View>
+              <View style={styles.shiftRow}>
+                <QuietCapsule
+                  label="-15 分钟"
+                  size="small"
+                  accessibilityLabel="提醒时间提前 15 分钟"
+                  onPress={() => {
+                    void applyReminderTime(shiftReminderTime(reminderHour, reminderMinute, -15));
+                  }}
+                  disabled={!reminderReady}
+                />
+                <QuietCapsule
+                  label="+15 分钟"
+                  size="small"
+                  accessibilityLabel="提醒时间推后 15 分钟"
+                  onPress={() => {
+                    void applyReminderTime(shiftReminderTime(reminderHour, reminderMinute, 15));
+                  }}
+                  disabled={!reminderReady}
+                />
+              </View>
+            </>
+          ) : null}
           {permissionDenied ? (
             <WashWell style={styles.permissionWell}>
               <SansText variant="meta" style={styles.permissionCopy}>
@@ -1885,6 +1929,24 @@ const styles = StyleSheet.create({
   statusLine: {
     color: colors.ink2,
   },
+  statusLineIdle: {
+    color: colors.ink3,
+  },
+  advancedToggle: {
+    minHeight: 48,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    columnGap: 12,
+    marginTop: 14,
+  },
+  advancedToggleLabel: {
+    flex: 1,
+    color: colors.ink2,
+  },
+  advancedToggleState: {
+    color: colors.ink3,
+  },
   chipRow: {
     flexDirection: 'row',
     flexWrap: 'wrap',
@@ -1954,7 +2016,7 @@ const styles = StyleSheet.create({
     color: colors.ink3,
   },
   clearKey: {
-    marginTop: 10,
+    marginTop: spacing.s16,
     alignSelf: 'flex-start',
   },
   placeholderCopy: {
@@ -1971,6 +2033,12 @@ const styles = StyleSheet.create({
     fontSize: 34,
     lineHeight: 40,
     color: colors.ink,
+  },
+  reminderSwitchWrap: {
+    minWidth: 48,
+    minHeight: 48,
+    alignItems: 'flex-end',
+    justifyContent: 'center',
   },
   permissionWell: {
     marginTop: 14,

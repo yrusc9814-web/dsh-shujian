@@ -3,7 +3,8 @@
  *
  * 交互结构（360×800 dp）：
  * - 顶部：章节段位眉题 + 选中段落引文（2 行省略）；
- * - 未配置 Key：单张紧凑引导卡（标题 / 说明 / 「去设置」），**零网络请求、零报错红框**；
+ * - 未配置 Key：单张暖米底温和引导卡（标题 / 说明 / 左对齐紧凑次级胶囊「去设置」，
+ *   不用实心黑条），**零网络请求、零报错红框**；
  * - 已配置 Key：2~3 个快捷提问胶囊 + 自定义问题输入 + 「发送提问」；
  * - 请求中：安静加载态 + 「收起」取消（AbortController 断开在飞请求）；
  * - 成功后：`answer` + 可选 `keyTakeaway` + 「收藏为本章想法」（`minHeight: 48`）；
@@ -224,8 +225,8 @@ export function AiCompanionSheet({
 
         {/* 未配置 Key：安静引导卡（不是报错） */}
         {phase.kind === 'key_missing' ? (
-          <View style={[styles.guideCard, { borderColor: theme.hairline }]}>
-            <SansText style={[styles.guideTitle, { color: theme.ink }]}>
+          <View style={[styles.keyMissingCard, { backgroundColor: wellBackground }]}>
+            <SansText style={[styles.guideTitle, styles.keyMissingTitle, { color: theme.ink }]}>
               {getErrorCopy('ai.key_missing').title}
             </SansText>
             <SansText style={[styles.guideBody, { color: theme.ink2 }]}>
@@ -236,12 +237,12 @@ export function AiCompanionSheet({
               accessibilityRole="button"
               accessibilityLabel={getErrorCopy('ai.key_missing').actionLabel}
               style={({ pressed }) => [
-                styles.primaryKey,
-                { backgroundColor: theme.ink },
+                styles.keyMissingAction,
+                { backgroundColor: theme.paper, borderColor: theme.hairline },
                 pressed ? styles.pressed : null,
               ]}
             >
-              <SansText style={[styles.primaryLabel, { color: primaryText }]}>
+              <SansText style={[styles.primaryLabel, { color: theme.ink }]}>
                 {getErrorCopy('ai.key_missing').actionLabel}
               </SansText>
             </Pressable>
@@ -488,10 +489,30 @@ const styles = StyleSheet.create({
     paddingVertical: 14,
     rowGap: 8,
   },
+  /** 未配置 Key 的温和引导卡：暖米底替代描边，无 borderWidth / borderColor。 */
+  keyMissingCard: {
+    borderRadius: radii.well,
+    paddingHorizontal: 16,
+    paddingVertical: 14,
+    rowGap: 8,
+  },
   guideTitle: {
     fontSize: 15,
     lineHeight: 21,
     fontWeight: '600',
+  },
+  keyMissingTitle: {
+    fontWeight: '500',
+  },
+  /** 左对齐紧凑次级胶囊：描边而非实心黑条，热区 ≥ 48dp。 */
+  keyMissingAction: {
+    alignSelf: 'flex-start',
+    minHeight: TOUCH,
+    paddingHorizontal: 18,
+    borderRadius: radii.full,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   guideBody: {
     fontSize: 13,

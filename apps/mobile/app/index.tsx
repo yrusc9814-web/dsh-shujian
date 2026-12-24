@@ -1006,8 +1006,8 @@ export default function ShowcaseScreen(): React.JSX.Element {
     if (ignore) {
       return;
     }
-    // 底栏居中 + 直接呼出多档抽屉，并吸附到 58% 标准档。
-    sheetRef.current?.open(1);
+    // 底栏居中 + 直接呼出多档抽屉，并吸附到 45% 速记档（露出输入框、消除底部大白板）。
+    sheetRef.current?.open(0);
   }, []);
 
   const handleSelectTab = useCallback((tab: BaizeTabSlotKey) => {

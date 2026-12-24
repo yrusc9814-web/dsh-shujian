@@ -2062,17 +2062,27 @@ function QuizCard({
             </SansText>
           ) : null}
           <WashWell style={styles.explainWell}>
-            <SansText variant="meta" style={styles.explainLabel}>
-              解析
-            </SansText>
-            <SansText variant="body" style={styles.explainBody}>
-              {question.explanation}
-            </SansText>
-            {question.evidenceQuote.trim().length > 0 ? (
-              <SansText variant="caption" style={styles.quoteText}>
-                {`原书引文：${question.evidenceQuote}`}
-              </SansText>
-            ) : null}
+            <View style={styles.explainLayout}>
+              <View
+                style={[
+                  styles.explainBar,
+                  { backgroundColor: answer.isCorrect ? colors.done : colors.warning },
+                ]}
+              />
+              <View style={styles.explainContent}>
+                <SansText variant="meta" style={styles.explainLabel}>
+                  解析
+                </SansText>
+                <SansText variant="body" style={styles.explainBody}>
+                  {question.explanation}
+                </SansText>
+                {question.evidenceQuote.trim().length > 0 ? (
+                  <SansText variant="caption" style={styles.quoteText}>
+                    {`原书引文：${question.evidenceQuote}`}
+                  </SansText>
+                ) : null}
+              </View>
+            </View>
           </WashWell>
         </View>
       ) : null}
@@ -2236,7 +2246,7 @@ function ReviewPanel({
   );
 }
 
-/** 「查看原书依据」紧凑胶囊：实心墨色 + 白字，48dp 热区。 */
+/** 「查看原书依据」紧凑胶囊：暖米底墨字，48dp 热区。 */
 function EvidenceCapsule({
   onPress,
   hint,
@@ -2252,7 +2262,7 @@ function EvidenceCapsule({
         accessibilityLabel="查看原书依据"
         style={({ pressed }) => [styles.evidenceKey, pressed ? styles.evidenceKeyPressed : null]}
       >
-        <BookOpen size={15} strokeWidth={1.9} color={colors.onBaize} />
+        <BookOpen size={15} strokeWidth={1.9} color={colors.ink} />
         <SansText style={styles.evidenceKeyLabel}>查看原书依据</SansText>
       </Pressable>
       <SansText variant="meta" numberOfLines={1} style={styles.evidenceHint}>
@@ -2379,12 +2389,24 @@ const styles = StyleSheet.create({
   },
   feedbackMistakeNote: {
     marginTop: 4,
-    color: colors.ink3,
+    color: colors.ink2,
   },
   explainWell: {
     marginTop: 12,
     paddingHorizontal: 14,
     paddingVertical: 12,
+  },
+  explainLayout: {
+    flexDirection: 'row',
+    columnGap: 10,
+  },
+  explainBar: {
+    width: 2,
+    borderRadius: 1,
+    alignSelf: 'stretch',
+  },
+  explainContent: {
+    flex: 1,
     rowGap: 6,
   },
   explainLabel: {
@@ -2803,7 +2825,7 @@ const styles = StyleSheet.create({
     columnGap: 6,
     paddingHorizontal: 16,
     borderRadius: radii.full,
-    backgroundColor: colors.ink,
+    backgroundColor: colors.wash,
   },
   evidenceKeyPressed: {
     opacity: 0.76,
@@ -2812,7 +2834,7 @@ const styles = StyleSheet.create({
     fontSize: 13,
     lineHeight: 18,
     fontWeight: '600',
-    color: colors.onBaize,
+    color: colors.ink,
   },
   evidenceHint: {
     flex: 1,

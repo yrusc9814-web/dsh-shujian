@@ -674,6 +674,6 @@ const styles = StyleSheet.create({
   controlsMeta: {
     flexDirection: 'row',
     alignItems: 'center',
-    columnGap: spacing.s8,
+    columnGap: spacing.s16,
   },
 });

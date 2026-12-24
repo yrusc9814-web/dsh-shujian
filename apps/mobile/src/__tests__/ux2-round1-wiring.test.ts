@@ -30,8 +30,8 @@ describe('C1 抽屉档位收进「更多选项」', () => {
   const source = readSource('../components/motion/MultiDetentSpringSheet.tsx');
 
   it('保留三档位定义与默认值，默认折叠在「更多选项」里', () => {
-    expect(source).toContain("const SNAP_POINTS = ['42%', '62%', '88%'] as const;");
-    expect(source).toContain("const DETENT_CHIPS: readonly string[] = ['42% 速记', '62% 标准', '88% 全幅'];");
+    expect(source).toContain("const SNAP_POINTS = ['45%', '62%', '88%'] as const;");
+    expect(source).toContain("const DETENT_CHIPS: readonly string[] = ['45% 速记', '62% 标准', '88% 全幅'];");
     expect(source).toContain('const [detentOptionsOpen, setDetentOptionsOpen] = useState(false);');
     expect(source).toContain('label="更多选项"');
     expect(source).toContain('detentOptionsOpen && !pasteCompact');

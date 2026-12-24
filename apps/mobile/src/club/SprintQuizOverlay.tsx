@@ -512,6 +512,7 @@ export function SprintQuizOverlayInner({
       <View style={styles.topBar}>
         <RoundKey
           icon={ArrowLeft}
+          surface="felt"
           accessibilityLabel={phase === 'quiz' ? '收起答题赛（会先确认）' : '收起答题赛'}
           onPress={handleTopBarBack}
         />
@@ -543,7 +544,7 @@ export function SprintQuizOverlayInner({
         <View style={styles.centerBox}>
           <SansText style={styles.errorText}>{errorText}</SansText>
           <View style={styles.centerActions}>
-            <KeyCapsule label="重试" onPress={() => { void beginStart(); }} />
+            <KeyCapsule label="重试" surface="felt" onPress={() => { void beginStart(); }} />
             <QuietCapsule label="返回书院" surface="felt" onPress={onClose} />
           </View>
         </View>
@@ -617,6 +618,7 @@ export function SprintQuizOverlayInner({
             />
             <KeyCapsule
               label={isLast ? '交卷看成绩' : '下一题'}
+              surface="felt"
               onPress={handleNext}
               style={styles.actionButton}
             />
@@ -639,7 +641,7 @@ export function SprintQuizOverlayInner({
             <View style={styles.badgeBlock}>
               <ObsidianMilestoneBadge3D
                 size={120}
-                surface="paper"
+                surface="felt"
                 active
                 title={
                   submission.rank === 1
@@ -651,8 +653,6 @@ export function SprintQuizOverlayInner({
                         : '周末答题赛 · 入榜纪念'
                 }
                 subtitle={`答对 ${submission.correctCount} 题 · 用时 ${submission.effectiveElapsedSec} 秒`}
-                titleColor={colors.onBaize}
-                subtitleColor={colors.onBaize2}
               />
             </View>
           ) : null}
@@ -691,14 +691,14 @@ export function SprintQuizOverlayInner({
               {myEntry !== null ? null : null}
             </View>
           ) : null}
-          <KeyCapsule label="返回书院" onPress={onClose} />
+          <KeyCapsule label="返回书院" surface="felt" onPress={onClose} />
         </ScrollView>
       ) : null}
 
       {phase === 'result' && submission === null ? (
         <View style={styles.centerBox}>
           <SansText style={styles.centerText}>本期已交卷，成绩已记录。</SansText>
-          <KeyCapsule label="返回书院" onPress={onClose} />
+          <KeyCapsule label="返回书院" surface="felt" onPress={onClose} />
         </View>
       ) : null}
 
@@ -734,7 +734,6 @@ export function SprintQuizOverlayInner({
               />
               <QuietCapsule
                 label="先离开"
-                surface="felt"
                 accessibilityLabel="先离开"
                 onPress={onClose}
                 style={styles.confirmButton}

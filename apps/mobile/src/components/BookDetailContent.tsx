@@ -185,7 +185,7 @@ export function BookDetailContent({
             <SansText variant="meta" numberOfLines={1} style={styles.meta}>
               {`${book.author} · ${book.caption}`}
             </SansText>
-            <SansText variant="meta" numberOfLines={3} style={styles.intro}>
+            <SansText variant="body" numberOfLines={2} style={styles.intro}>
               {book.intro}
             </SansText>
           </View>
@@ -330,7 +330,7 @@ const styles = StyleSheet.create({
   },
   topBody: {
     flex: 1,
-    rowGap: 6,
+    rowGap: 4,
   },
   title: {
     color: colors.ink,

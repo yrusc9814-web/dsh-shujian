@@ -1050,7 +1050,7 @@ const styles = StyleSheet.create({
   },
   wellHint: {
     marginTop: 6,
-    color: colors.ink3,
+    color: colors.warning,
   },
   overviewLine: {
     color: colors.ink,
