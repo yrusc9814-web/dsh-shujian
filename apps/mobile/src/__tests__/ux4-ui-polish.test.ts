@@ -110,7 +110,7 @@ describe('U-2 设置页：瘦身与呼吸感升级', () => {
     expect(switchBlock).toContain('onValueChange={() => {');
     expect(switchBlock).toContain('void handleToggleReminder();');
     expect(switchBlock).toContain('disabled={reminderBusy || !reminderReady}');
-    expect(switchBlock).toContain('trackColor={{ false: colors.hairline, true: colors.baize }}');
+    expect(switchBlock).toContain('trackColor={{ false: colors.ink3, true: colors.baize }}');
     expect(switchBlock).toContain('thumbColor={colors.sheet}');
     expect(switchBlock).toContain('accessibilityLabel="每日学习提醒开关"');
     expect(source).toContain(
@@ -281,5 +281,92 @@ describe('U-9 黑胶展台：控制条间距呼吸感', () => {
     const controlsMeta = sliceBetween(shelf, 'controlsMeta: {', '},');
     expect(controlsMeta).toContain('columnGap: spacing.s16,');
     expect(controlsMeta).not.toContain('spacing.s8');
+  });
+});
+
+describe('P1 设置页 Switch：关闭态轨道改用 ink3 提升辨识度', () => {
+  const source = readSource('../settings/SettingsOverlay.tsx');
+
+  it('关闭态轨道从 hairline 提升到 ink3，拇指仍为 sheet', () => {
+    expect(source).toContain('trackColor={{ false: colors.ink3, true: colors.baize }}');
+    expect(source).not.toContain('trackColor={{ false: colors.hairline, true: colors.baize }}');
+    const switchBlock = sliceBetween(source, '<Switch', '/>');
+    expect(switchBlock).toContain('thumbColor={colors.sheet}');
+  });
+});
+
+describe('P2 暖米卡内次级按钮白底描边 + 管理页首卡呼吸距', () => {
+  const admin = readSource('../club/ClubAdminOverlay.tsx');
+  const settings = readSource('../settings/SettingsOverlay.tsx');
+
+  it('ClubAdminOverlay 定义白底 hairline 描边并套用到 4 处 QuietCapsule', () => {
+    expect(admin).toContain(
+      'wellCapsule: {\n    backgroundColor: colors.sheet,\n    borderWidth: 1,\n    borderColor: colors.hairline,\n  },',
+    );
+    // 2 处「隐藏」直接引用 + 2 处与既有间距样式合并 = 4 处
+    expect((admin.match(/styles\.wellCapsule/g) ?? []).length).toBe(4);
+  });
+
+  it('codeWell 与下方「书院概览」拉开到 20dp', () => {
+    expect(admin).toContain('codeWell: {\n    padding: 16,\n    marginBottom: 20,\n  },');
+  });
+
+  it('SettingsOverlay permissionWell 内按钮同样叠加白底描边', () => {
+    expect(settings).toContain(
+      'wellCapsule: {\n    backgroundColor: colors.sheet,\n    borderWidth: 1,\n    borderColor: colors.hairline,\n  },',
+    );
+    expect(settings).toContain('style={[styles.permissionKey, styles.wellCapsule]}');
+  });
+});
+
+describe('P3 设置页主键顶距 + 高级选项左细线缩进分组', () => {
+  const source = readSource('../settings/SettingsOverlay.tsx');
+
+  it('新增 primaryAction / advancedFields 样式并包裹展开字段', () => {
+    expect(source).toContain('primaryAction: {\n    marginTop: spacing.s16,\n  },');
+    expect(source).toContain(
+      'advancedFields: {\n    paddingLeft: 12,\n    borderLeftWidth: 2,\n    borderLeftColor: colors.hairline,\n    marginTop: 4,\n  },',
+    );
+    expect(source).toContain('<View style={styles.advancedFields}>');
+  });
+
+  it('保存配置（含占位态）与书院各主键统一补顶部间距', () => {
+    // 保存配置双分支 + renderUnboundClub（加入 / 恢复 / 换新恢复 / 换新创建 / 创建 / 仍要加入）+ renderBoundClub（立即同步）
+    const count = (source.match(/style=\{styles\.primaryAction\}/g) ?? []).length;
+    expect(count).toBeGreaterThanOrEqual(8);
+    expect(source).toContain('disabled={savingAi || clearingKey}\n                style={styles.primaryAction}');
+    expect(source).toContain('label="保存配置" onPress={() => {}} disabled style={styles.primaryAction}');
+  });
+});
+
+describe('P4 书房四列海报架未读文案去截断', () => {
+  const morph = readSource('../components/motion/GridToListLayoutMorph.tsx');
+  const viewModel = readSource('../library/view-model.ts');
+
+  it('ShelfMorphBook 新增 compactCaption，isGrid 分支优先取之', () => {
+    expect(morph).toContain('readonly compactCaption?: string;');
+    expect(morph).toContain('caption={book.compactCaption ?? book.caption}');
+  });
+
+  it('toShelfMorphBook 未读且有正文时给「N 章 · 未读」，不改 captionFor 原值', () => {
+    expect(viewModel).toContain('percent <= 0 && book.chapterCount > 0');
+    expect(viewModel).toContain('`${book.chapterCount} 章 · 未读`');
+    expect(viewModel).toContain('compactCaption');
+    // 单书详情 / 通栏详单的完整文案保持不变
+    expect(viewModel).toContain('`共 ${book.chapterCount} 章 · 尚未开读`');
+  });
+});
+
+describe('P5 练习页知识卡组首屏垂直居中', () => {
+  const source = readSource('../practice/PracticeScreen.tsx');
+
+  it('isDeck 态内容容器 flexGrow + deckWrap 垂直居中且保留最小内边距', () => {
+    expect(source).toContain(
+      'contentContainerStyle={isDeck ? styles.deckContentContainer : undefined}',
+    );
+    expect(source).toContain('deckContentContainer: {\n    flexGrow: 1,\n  },');
+    expect(source).toContain(
+      "deckWrap: {\n    flex: 1,\n    justifyContent: 'center',\n    paddingVertical: 12,\n  },",
+    );
   });
 });

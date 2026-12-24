@@ -1334,6 +1334,7 @@ export function SettingsOverlay({
                   void handleJoinClub();
                 }}
                 disabled={clubBusy || driver === null}
+                style={styles.primaryAction}
               />
             </View>
           </>
@@ -1373,6 +1374,7 @@ export function SettingsOverlay({
                       void handleRecoverClub();
                     }}
                     disabled={clubBusy}
+                    style={styles.primaryAction}
                   />
                 </View>
               </>
@@ -1384,6 +1386,7 @@ export function SettingsOverlay({
                     void handleRecoverClub();
                   }}
                   disabled={clubBusy}
+                  style={styles.primaryAction}
                 />
               </View>
             )}
@@ -1452,6 +1455,7 @@ export function SettingsOverlay({
                       void handleBootstrapClub();
                     }}
                     disabled={clubBusy}
+                    style={styles.primaryAction}
                   />
                 </View>
               </>
@@ -1463,6 +1467,7 @@ export function SettingsOverlay({
                     void handleBootstrapClub();
                   }}
                   disabled={clubBusy}
+                  style={styles.primaryAction}
                 />
               </View>
             )}
@@ -1479,6 +1484,7 @@ export function SettingsOverlay({
                 void handleJoinClub();
               }}
               disabled={clubBusy}
+              style={styles.primaryAction}
             />
           </>
         ) : null}
@@ -1519,6 +1525,7 @@ export function SettingsOverlay({
             void handleSyncNow();
           }}
           disabled={clubBusy}
+          style={styles.primaryAction}
         />
         <QuietCapsule
           label={myTransferCode === null ? '生成我的换机码' : '关闭换机码'}
@@ -1655,7 +1662,7 @@ export function SettingsOverlay({
                 </SansText>
               </Pressable>
               {aiAdvancedOpen ? (
-                <>
+                <View style={styles.advancedFields}>
                   <SettingsField
                     label="Base URL"
                     hint="留空则使用该厂商默认地址。"
@@ -1680,7 +1687,7 @@ export function SettingsOverlay({
                     accessibilityLabel="AI 模型名"
                     editable={!savingAi && !clearingKey}
                   />
-                </>
+                </View>
               ) : null}
               <KeyCapsule
                 label={savingAi ? '保存中…' : '保存配置'}
@@ -1688,6 +1695,7 @@ export function SettingsOverlay({
                   void handleSaveAi();
                 }}
                 disabled={savingAi || clearingKey}
+                style={styles.primaryAction}
               />
               {hasApiKey ? (
                 <QuietCapsule
@@ -1706,7 +1714,7 @@ export function SettingsOverlay({
               <SansText variant="meta" style={styles.placeholderCopy}>
                 {driverReady ? '数据正在准备，请稍后再试' : '正在准备…'}
               </SansText>
-              <KeyCapsule label="保存配置" onPress={() => {}} disabled />
+              <KeyCapsule label="保存配置" onPress={() => {}} disabled style={styles.primaryAction} />
             </>
           )}
         </View>
@@ -1727,7 +1735,7 @@ export function SettingsOverlay({
                   void handleToggleReminder();
                 }}
                 disabled={reminderBusy || !reminderReady}
-                trackColor={{ false: colors.hairline, true: colors.baize }}
+                trackColor={{ false: colors.ink3, true: colors.baize }}
                 thumbColor={colors.sheet}
                 accessibilityLabel="每日学习提醒开关"
               />
@@ -1782,7 +1790,7 @@ export function SettingsOverlay({
               <QuietCapsule
                 label="打开系统通知设置"
                 size="small"
-                style={styles.permissionKey}
+                style={[styles.permissionKey, styles.wellCapsule]}
                 onPress={() => {
                   void handleOpenSystemSettings();
                 }}
@@ -2018,6 +2026,20 @@ const styles = StyleSheet.create({
   clearKey: {
     marginTop: spacing.s16,
     alignSelf: 'flex-start',
+  },
+  primaryAction: {
+    marginTop: spacing.s16,
+  },
+  advancedFields: {
+    paddingLeft: 12,
+    borderLeftWidth: 2,
+    borderLeftColor: colors.hairline,
+    marginTop: 4,
+  },
+  wellCapsule: {
+    backgroundColor: colors.sheet,
+    borderWidth: 1,
+    borderColor: colors.hairline,
   },
   placeholderCopy: {
     marginTop: 12,

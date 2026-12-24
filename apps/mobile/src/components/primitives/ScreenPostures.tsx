@@ -7,7 +7,7 @@
  * 唯一底部留白（外部已挂固定底栏时传 0），未提供时默认取 `insets.bottom`。
  */
 import type { ReactElement, ReactNode } from 'react';
-import { ScrollView, View } from 'react-native';
+import { ScrollView, View, type StyleProp, type ViewStyle } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
 
@@ -153,6 +153,11 @@ export interface TableScreenProps {
    * 否则键盘弹起时第一次点按钮只会收起键盘，按钮收不到那一次点击。
    */
   readonly keyboardShouldPersistTaps?: 'always' | 'never' | 'handled';
+  /**
+   * 滚动区内容容器附加样式：调用方可在需要"内容撑满视口"时（如练习页知识卡组
+   * 首屏垂直居中）传入 `{ flexGrow: 1 }`。缺省时不改变既有页面布局。
+   */
+  readonly contentContainerStyle?: StyleProp<ViewStyle>;
 }
 
 /** 桌面姿态：顶 bar + 中部 ScrollView + 可选固定底部白面板。 */
@@ -163,6 +168,7 @@ export function TableScreen({
   bottomGap,
   statusBarStyle = 'light',
   keyboardShouldPersistTaps = 'never',
+  contentContainerStyle,
 }: TableScreenProps): ReactElement {
   const insets = useSafeAreaInsets();
   const hasBottomPanel = bottomPanel !== undefined && bottomPanel !== null;
@@ -173,10 +179,13 @@ export function TableScreen({
         {bar === undefined ? null : bar}
         <ScrollView
           style={{ flex: 1 }}
-          contentContainerStyle={{
-            paddingTop: 12,
-            paddingBottom: hasBottomPanel ? 12 : 16 + (bottomGap ?? insets.bottom),
-          }}
+          contentContainerStyle={[
+            {
+              paddingTop: 12,
+              paddingBottom: hasBottomPanel ? 12 : 16 + (bottomGap ?? insets.bottom),
+            },
+            contentContainerStyle,
+          ]}
           keyboardShouldPersistTaps={keyboardShouldPersistTaps}
           showsVerticalScrollIndicator={false}
         >

@@ -725,6 +725,7 @@ export function ClubAdminOverlay({
               <QuietCapsule
                 label="隐藏"
                 size="small"
+                style={styles.wellCapsule}
                 onPress={() => {
                   setIssuedCode(null);
                 }}
@@ -744,7 +745,7 @@ export function ClubAdminOverlay({
             <QuietCapsule
               label="分享邀请信息"
               size="small"
-              style={styles.inviteShareAction}
+              style={[styles.inviteShareAction, styles.wellCapsule]}
               onPress={() => {
                 void handleShareInvite();
               }}
@@ -761,6 +762,7 @@ export function ClubAdminOverlay({
               <QuietCapsule
                 label="隐藏"
                 size="small"
+                style={styles.wellCapsule}
                 onPress={() => {
                   setIssuedTransferCode(null);
                 }}
@@ -806,7 +808,7 @@ export function ClubAdminOverlay({
                   <QuietCapsule
                     label={resettingLock ? '正在解除…' : '解除兑换熔断锁'}
                     size="small"
-                    style={styles.lockAction}
+                    style={[styles.lockAction, styles.wellCapsule]}
                     onPress={() => {
                       void handleResetRateLimit();
                     }}
@@ -1017,7 +1019,12 @@ const styles = StyleSheet.create({
   },
   codeWell: {
     padding: 16,
-    marginBottom: 6,
+    marginBottom: 20,
+  },
+  wellCapsule: {
+    backgroundColor: colors.sheet,
+    borderWidth: 1,
+    borderColor: colors.hairline,
   },
   codeHead: {
     flexDirection: 'row',

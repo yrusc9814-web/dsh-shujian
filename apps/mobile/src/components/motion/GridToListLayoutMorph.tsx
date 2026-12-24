@@ -47,6 +47,8 @@ export interface ShelfMorphBook {
   readonly progress: number;
   /** 说明文案（作者 / 最近阅读等）；详单缺省时按进度自动生成。 */
   readonly caption?: string;
+  /** 四列海报架窄列专用的缩短文案；缺省时回落 `caption`（详单始终用完整 `caption`）。 */
+  readonly compactCaption?: string;
   readonly hue?: PosterHue;
   readonly motif?: PosterMotif;
 }
@@ -214,7 +216,7 @@ export function GridToListLayoutMorph({
                       title={book.title}
                       coverWidth={shelf.coverWidth}
                       progress={book.progress}
-                      caption={book.caption}
+                      caption={book.compactCaption ?? book.caption}
                       hue={book.hue}
                       motif={book.motif}
                       onPress={

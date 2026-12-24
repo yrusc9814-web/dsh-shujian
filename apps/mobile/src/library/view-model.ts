@@ -115,11 +115,17 @@ export function toVinylShelfBook(book: LibraryBookSummary): VinylShelfBook {
 
 /** 汇总 → 海报架 / 详单条目。 */
 export function toShelfMorphBook(book: LibraryBookSummary): ShelfMorphBook {
+  const percent = Math.round(book.progress * 100);
+  // 四列海报架窄列专用文案：未读且有正文时给更短的一句，避免「共 N 章 · 尚未开读」被截断；
+  // 其余状态（纯题包 / 已读 / 阅读中）回落完整 `caption`，详单与单书详情不受影响。
+  const compactCaption =
+    percent <= 0 && book.chapterCount > 0 ? `${book.chapterCount} 章 · 未读` : undefined;
   return {
     bookId: book.id,
     title: book.title,
     progress: book.progress,
     caption: captionFor(book),
+    ...(compactCaption === undefined ? {} : { compactCaption }),
     hue: book.hue,
     motif: book.motif,
   };

@@ -942,6 +942,8 @@ export function PracticeScreen({
       // 对练 / 主观题都有内联输入框：键盘弹起时第一次点按钮必须直接命中按钮，
       // 而不是只把键盘收起来（默认 'never' 会吞掉那一次点击）。
       keyboardShouldPersistTaps="handled"
+      // 知识卡组首屏：让滚动内容容器撑满视口，配合 `deckWrap` 垂直居中，消除下方纯绿空洞。
+      contentContainerStyle={isDeck ? styles.deckContentContainer : undefined}
       bar={
         <FeltBar
           left={
@@ -2315,7 +2317,12 @@ const styles = StyleSheet.create({
     columnGap: 10,
   },
   deckWrap: {
-    paddingTop: 2,
+    flex: 1,
+    justifyContent: 'center',
+    paddingVertical: 12,
+  },
+  deckContentContainer: {
+    flexGrow: 1,
   },
   deckMeta: {
     marginTop: 4,
