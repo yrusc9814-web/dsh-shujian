@@ -39,6 +39,19 @@ export interface ImportFilePayload {
 /** 书房页「书院云端书包」区块的状态。 */
 export type CloudPacksStatus = 'unbound' | 'loading' | 'ready' | 'error';
 
+/** 详情页移除 / 删除预览：类型真源在 DB 服务（`../db/book-delete`）。 */
+export type { BookRemovalPreview } from '../db/book-delete';
+
+/** 详情页确认移除时的可选项：是否同时取消该书划线在书院的共享。 */
+export interface DeleteBookOptions {
+  readonly unshareClubHighlights?: boolean;
+}
+
+/** 详情页「移除 / 删除」二次确认后的结果。 */
+export interface DeleteBookResult {
+  readonly deleted: boolean;
+}
+
 /**
  * 云端书包单条目视图（渲染层直接消费，无需再算 diff）。
  *

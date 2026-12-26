@@ -32,6 +32,7 @@ import {
   recordPulledSyncEvents,
   type PendingSyncOutboxEvent,
 } from '../db/outbox';
+import { normalizeBookEventPayload } from '../db/pending-book-events';
 import {
   clearClubSessionToken,
   readClubBootstrapState,
@@ -178,10 +179,7 @@ async function normalizePendingPayloads(
           }
           // action_checkin：不再强制 false，保留用户选择（打卡默认值由写入端决定）。
         } else if (resolvedPackId !== null && rawBookId !== resolvedPackId) {
-          record.bookId = resolvedPackId;
-          if (item.eventType === 'highlight_upsert') {
-            record.packId = resolvedPackId;
-          }
+          normalizeBookEventPayload(record, item.eventType, resolvedPackId);
           changed = true;
         }
       }

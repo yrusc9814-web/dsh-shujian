@@ -46,6 +46,7 @@ import { executeAtomicSyncWrite, generateUuidV4 } from './outbox';
 import {
   isDrillAnswerKey,
   isDrillSnapshot,
+  parsePracticeAnswerKey,
   practiceAnswerKey,
   type PracticeCardItem,
   type PracticeEvidenceAnchor,
@@ -1365,6 +1366,18 @@ export async function loadPracticeSessionSnapshot(
  */
 const drillSessionSnapshots = new WeakMap<SqliteDriver, PracticeSessionSnapshot>();
 
+function sessionIncludesBook(snapshot: PracticeSessionSnapshot, bookId: string): boolean {
+  return snapshot.scopeBookId === bookId || snapshot.items.some((item) => item.bookId === bookId);
+}
+
+/** 删书事务提交后清理受影响的内存练习。 */
+export function clearDrillSessionForBook(driver: SqliteDriver, bookId: string): void {
+  const snapshot = drillSessionSnapshots.get(driver);
+  if (snapshot !== undefined && sessionIncludesBook(snapshot, bookId)) {
+    drillSessionSnapshots.delete(driver);
+  }
+}
+
 /** 读取与指定 sessionId 匹配的内存 drill 快照；不是当前 drill 返回 null。 */
 function readDrillSessionSnapshot(
   driver: SqliteDriver,
@@ -1474,6 +1487,37 @@ async function writePersistedQuestionDrafts(
     JSON.stringify(drafts),
     nowMs,
   );
+}
+
+/** 在删书事务内清理命中该书的断点及草稿。 */
+export async function clearPracticeStateForBookInTransaction(
+  tx: SqliteTransactionExecutor,
+  bookId: string,
+  nowMs: number,
+): Promise<void> {
+  const snapshot = parseSessionSnapshot(await readAppMeta(tx, APP_META_KEYS.practiceActiveSession));
+  if (snapshot !== null && sessionIncludesBook(snapshot, bookId)) {
+    await tx.run('DELETE FROM app_meta WHERE key = ?', [APP_META_KEYS.practiceActiveSession]);
+  }
+
+  const raw = await readAppMeta(tx, APP_META_KEYS.practiceQuestionDrafts);
+  if (raw === null) {
+    return;
+  }
+  let drafts: unknown;
+  try {
+    drafts = JSON.parse(raw);
+  } catch {
+    return;
+  }
+  if (!isRecord(drafts)) {
+    return;
+  }
+  const entries = Object.entries(drafts);
+  const remaining = entries.filter(([key]) => parsePracticeAnswerKey(key)?.bookId !== bookId);
+  if (remaining.length !== entries.length) {
+    await writeAppMeta(tx, APP_META_KEYS.practiceQuestionDrafts, JSON.stringify(Object.fromEntries(remaining)), nowMs);
+  }
 }
 
 /** 事务内删除某题的持久草稿（若存在）。 */

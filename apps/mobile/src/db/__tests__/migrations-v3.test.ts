@@ -98,9 +98,9 @@ describe('Schema V3 迁移', () => {
     const driver = await openNodeSqliteTestDriver();
     try {
       const result = await runLocalMigrations(driver);
-      expect(result).toEqual({ fromVersion: 0, toVersion: 3, appliedVersions: [1, 2, 3] });
-      await expectSchemaVersion(driver, 3);
-      expect(LOCAL_SQLITE_SCHEMA_VERSION).toBe(3);
+      expect(result).toEqual({ fromVersion: 0, toVersion: 4, appliedVersions: [1, 2, 3, 4] });
+      await expectSchemaVersion(driver, 4);
+      expect(LOCAL_SQLITE_SCHEMA_VERSION).toBe(4);
 
       const names = await sqliteMasterNames(driver);
       for (const table of LOCAL_V3_TABLES) {
@@ -146,8 +146,8 @@ describe('Schema V3 迁移', () => {
       );
 
       const upgraded = await runLocalMigrations(driver);
-      expect(upgraded).toEqual({ fromVersion: 2, toVersion: 3, appliedVersions: [3] });
-      await expectSchemaVersion(driver, 3);
+      expect(upgraded).toEqual({ fromVersion: 2, toVersion: 4, appliedVersions: [3, 4] });
+      await expectSchemaVersion(driver, 4);
 
       const kept = await driver.getFirst<{ client_event_id: string }>(
         "SELECT client_event_id FROM sync_outbox WHERE client_event_id = 'keep-me'",
@@ -159,7 +159,7 @@ describe('Schema V3 迁移', () => {
       expect(names).toContain('club_peer_highlights_cache');
 
       const again = await runLocalMigrations(driver);
-      expect(again).toEqual({ fromVersion: 3, toVersion: 3, appliedVersions: [] });
+      expect(again).toEqual({ fromVersion: 4, toVersion: 4, appliedVersions: [] });
     } finally {
       await driver.close();
     }

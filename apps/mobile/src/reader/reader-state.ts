@@ -8,7 +8,10 @@
  * - `resolveReaderEntry`：继续阅读用 `resume` 落点并恢复本机像素偏移，目录点击直接章首，
  *   原书依据查阅落到指定章节 / 段落且永不恢复偏移；返回值同时给出数组槽位与真实章号；
  * - `resolveReaderMode`：打开请求决定只读查阅模式还是正常阅读模式；
- * - `resolvePersistParagraphIndex`：读到全书末尾时给出 100% 完读的落库口径。
+ * - `resolveReaderProgressAnchors`：双锚点（resume / furthest）统一落库口径，
+ *   含「未真正到达全书底部时严禁把 furthest 推进到末段」的完读保护（VAN-320）；
+ * - `resolvePersistParagraphIndex`：读到全书末尾时给出 100% 完读的落库口径
+ *   （兼容导出，内部共享 `resolveReaderProgressAnchors` 内核）。
  */
 import {
   READER_FONT_SIZE_DEFAULT,
@@ -245,16 +248,164 @@ export function resolvePersistParagraphIndex(input: {
   readonly reachedBookEnd?: boolean;
 }): number {
   const { chapterIndex, chapterCount, paragraphIndex, paragraphCount } = input;
-  if (paragraphCount <= 0) {
-    return 0;
+  // 构造最小 chapters 数组，复用双锚点内核（段落 0 即该唯一「当前段」）。
+  const chapters: readonly ReaderChapterLike[] = Array.from(
+    { length: Math.max(0, Math.floor(chapterCount)) },
+    () => ({ chapterIndex: 0, paragraphCount }),
+  );
+  const anchors = resolveReaderProgressAnchors({
+    chapterSlot: chapterIndex,
+    chapters,
+    resumeParagraphIndex: paragraphIndex,
+    reachedBookEnd: input.reachedBookEnd,
+  });
+  return anchors.resumeAnchor.paragraphIndex;
+}
+
+/* ------------------------------------------------------------------ */
+/* 双进度锚点与完读保护（VAN-320）                                     */
+/* ------------------------------------------------------------------ */
+
+/** `resolveReaderProgressAnchors` 的入参。 */
+export interface ReaderProgressAnchorInput {
+  /** 当前章数组槽位（`0..chapters.length - 1`；越界 / 非有限值会被钳制）。 */
+  readonly chapterSlot: number;
+  readonly chapters: readonly ReaderChapterLike[];
+  readonly resumeParagraphIndex: number;
+  /**
+   * 是否真正到达全书内容底部（滚动模式）或最后一页（分页模式）。
+   * 只有它为 `true` 时才允许把锚点推进到末段（完读口径）。
+   */
+  readonly reachedBookEnd?: boolean;
+  /**
+   * 可选：末段是否跨屏 / 跨页（保留给调用方与未来细分；
+   * 核心保护在 `reachedBookEnd !== true` 时始终生效）。
+   */
+  readonly isMultiSpanParagraph?: boolean;
+}
+
+/** 单个进度锚点位置（真实章号 + 段落索引）。 */
+export interface ReaderProgressAnchorPosition {
+  readonly chapterIndex: number;
+  readonly paragraphIndex: number;
+}
+
+/** 双进度锚点：resume（可回退）与 furthest（只进不退的防提前完读口径）。 */
+export interface ReaderProgressAnchors {
+  readonly resumeAnchor: ReaderProgressAnchorPosition;
+  readonly furthestAnchor: ReaderProgressAnchorPosition;
+}
+
+/**
+ * 完读保护内核：末章末段在 `reachedBookEnd !== true` 时 furthest 不得推进。
+ *
+ * 完读保护内核：末章末段在 `reachedBookEnd !== true` 时 furthest 不得推进。
+ *
+ * 返回受保护后允许记录的段落索引（槽位内索引）：
+ * - 未进末段：返回当前段；
+ * - 已进末段（多段末章）：停在倒数第二段；
+ * - 末章仅 1 段且有上一章：调用方需要回退到上一章末段；
+ * - 全书仅 1 章 1 段：停在段首。
+ * 返回 `isPrevChapter: true` 表示应回退到上一章末段。
+ */
+function resolveProtectedLastChapterParagraphIndex(
+  chapters: readonly ReaderChapterLike[],
+  slot: number,
+  clampedResume: number,
+  lastParagraphIndex: number,
+): { readonly isPrevChapter: boolean; readonly paragraphIndex: number } {
+  const chapter = chapters[slot];
+  const paragraphCount = chapter?.paragraphCount ?? 0;
+  if (clampedResume < lastParagraphIndex) {
+    // 尚未读到末段，正常记录当前段。
+    return { isPrevChapter: false, paragraphIndex: clampedResume };
   }
-  const clamped = clampParagraphIndex(paragraphIndex, paragraphCount);
-  const isLastChapter = chapterIndex >= chapterCount - 1;
-  if (!isLastChapter || input.reachedBookEnd !== true) {
-    return clamped;
+  if (paragraphCount > 1) {
+    // 已进末段但未到底：严禁推进至末段，停在倒数第二段。
+    return { isPrevChapter: false, paragraphIndex: lastParagraphIndex - 1 };
   }
-  if (chapterCount === 1 && paragraphCount === 1) {
-    return 1;
+  if (chapters.length > 1 && slot > 0) {
+    // 末章仅 1 段且存在上一章：停在上一章末段。
+    return { isPrevChapter: true, paragraphIndex: 0 };
   }
-  return paragraphCount - 1;
+  // 全书仅 1 章 1 段（或空上一章）：停在段首，绝不表达完读。
+  return { isPrevChapter: false, paragraphIndex: 0 };
+}
+
+/**
+ * 计算续读 / 最远双进度锚点（滚动与分页两种模式共用，VAN-320）。
+ *
+ * 语义：
+ * - 空书返回全 0；`chapterSlot` 钳到 `0..chapters.length - 1`；
+ *   `chapterIndex` 一律取该槽位章的真实 `chapter.chapterIndex`（支持稀疏章号）；
+ * - `resumeAnchor`：普通情况记录钳制后的当前段；末章且真正到达全书底部
+ *   （`reachedBookEnd === true`）时推进到末段，「全书仅 1 章 1 段」的极短书
+ *   保存 `paragraphIndex: 1`（把已读完与尚未开卷区分开，保持 100% 完读口径）；
+ * - `furthestAnchor`（核心防提前完读）：
+ *   - 非末章正常记录当前段；
+ *   - 末章且 `reachedBookEnd === true`：同 resume 的完读口径；
+ *   - 末章且未真正到底：若 `clampedResume === lastParagraphIndex`（例如末段
+ *     跨 5 屏、刚进第 1 屏），**严禁推进至末段**——末章多段时停在倒数第二段；
+ *     末章仅 1 段且存在上一章时停在上一章末段；全书仅 1 章 1 段时停在段首。
+ */
+export function resolveReaderProgressAnchors(
+  input: ReaderProgressAnchorInput,
+): ReaderProgressAnchors {
+  const chapters = input.chapters;
+  if (chapters.length === 0) {
+    const origin: ReaderProgressAnchorPosition = { chapterIndex: 0, paragraphIndex: 0 };
+    return { resumeAnchor: origin, furthestAnchor: origin };
+  }
+  const slot = clampChapterIndex(input.chapterSlot, chapters.length);
+  const chapter = chapters[slot];
+  const currentChapterIndex = chapterIndexAt(chapters, slot);
+  const paragraphCount = chapter?.paragraphCount ?? 0;
+  const lastParagraphIndex = Math.max(0, paragraphCount - 1);
+  const clampedResume = clampParagraphIndex(input.resumeParagraphIndex, paragraphCount);
+
+  const isLastChapter = slot === chapters.length - 1;
+  const reachedBookEnd = input.reachedBookEnd === true;
+  const readEndParagraphIndex =
+    chapters.length === 1 && paragraphCount === 1 ? 1 : lastParagraphIndex;
+
+  // resume：末章真正到底时表达完读（1 章 1 段书保存 1），否则记录当前段。
+  const resumeParagraphIndex =
+    isLastChapter && reachedBookEnd ? readEndParagraphIndex : clampedResume;
+  const resumeAnchor: ReaderProgressAnchorPosition = {
+    chapterIndex: currentChapterIndex,
+    paragraphIndex: resumeParagraphIndex,
+  };
+
+  // furthest：核心保护——末章未真正到底且已进末段时严禁推进（见内核函数）。
+  let furthest: ReaderProgressAnchorPosition;
+  if (isLastChapter && !reachedBookEnd) {
+    const protectedPosition = resolveProtectedLastChapterParagraphIndex(
+      chapters,
+      slot,
+      clampedResume,
+      lastParagraphIndex,
+    );
+    if (protectedPosition.isPrevChapter) {
+      // 末章仅 1 段且有上一章：停在上一章末段（真实章号取上一章槽位）。
+      const prevChapter = chapters[slot - 1];
+      furthest = {
+        chapterIndex: prevChapter?.chapterIndex ?? 0,
+        paragraphIndex: Math.max(0, (prevChapter?.paragraphCount ?? 0) - 1),
+      };
+    } else {
+      furthest = {
+        chapterIndex: currentChapterIndex,
+        paragraphIndex: protectedPosition.paragraphIndex,
+      };
+    }
+  } else {
+    const furthestParagraphIndex =
+      isLastChapter && reachedBookEnd ? readEndParagraphIndex : clampedResume;
+    furthest = {
+      chapterIndex: currentChapterIndex,
+      paragraphIndex: furthestParagraphIndex,
+    };
+  }
+
+  return { resumeAnchor, furthestAnchor: furthest };
 }

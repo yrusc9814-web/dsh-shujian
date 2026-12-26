@@ -144,7 +144,12 @@ describe('loadReaderSession', () => {
       expect(session?.progress.furthest).toEqual({ resetEpoch: 0, chapterIndex: 0, paragraphIndex: 0 });
       expect(session?.progress.resume).toEqual({ resetEpoch: 0, chapterIndex: 0, paragraphIndex: 0 });
       expect(session?.progress.localScrollOffset).toBe(0);
-      expect(session?.preferences).toEqual({ paperTheme: 'white', fontSize: 17 });
+      expect(session?.preferences).toEqual({
+        paperTheme: 'white',
+        fontSize: 17,
+        fontFamily: 'system',
+        turnMode: 'scroll',
+      });
     } finally {
       await driver.close();
     }
@@ -950,7 +955,12 @@ describe('阅读器偏好持久化（字号 14~28 与三档纸色）', () => {
       const { setReaderPreferences } = await import('../app-meta');
       await setReaderPreferences(driver, { fontSize: 22, paperTheme: 'warm' });
       const session = await loadReaderSession(driver, BOOK_ID);
-      expect(session?.preferences).toEqual({ paperTheme: 'warm', fontSize: 22 });
+      expect(session?.preferences).toEqual({
+        paperTheme: 'warm',
+        fontSize: 22,
+        fontFamily: 'system',
+        turnMode: 'scroll',
+      });
 
       await setReaderPreferences(driver, { fontSize: 13 });
       expect((await loadReaderSession(driver, BOOK_ID))?.preferences.fontSize).toBe(14);
@@ -960,11 +970,15 @@ describe('阅读器偏好持久化（字号 14~28 与三档纸色）', () => {
       expect((await loadReaderSession(driver, BOOK_ID))?.preferences).toEqual({
         paperTheme: 'night',
         fontSize: 28,
+        fontFamily: 'system',
+        turnMode: 'scroll',
       });
       await setReaderPreferences(driver, { fontSize: 17, paperTheme: 'white' });
       expect((await loadReaderSession(driver, BOOK_ID))?.preferences).toEqual({
         paperTheme: 'white',
         fontSize: 17,
+        fontFamily: 'system',
+        turnMode: 'scroll',
       });
     } finally {
       await driver.close();

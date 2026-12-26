@@ -45,6 +45,8 @@ function progress(patch: Partial<ReaderProgressState> = {}): ReaderProgressState
     furthest: { resetEpoch: 0, chapterIndex: 0, paragraphIndex: 0 },
     resume: { resetEpoch: 0, chapterIndex: 0, paragraphIndex: 0 },
     localScrollOffset: 0,
+    localCharOffset: 0,
+    localAnchorContentHash: null,
     updatedAtMs: 0,
     ...patch,
   };

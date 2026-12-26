@@ -5,14 +5,21 @@
  * 1. `runLocalMigrations`：WAL 库建表到最新 schema（幂等）；
  * 2. `ensureClientInstallId` + `ensureSyncCursorInitialized`：本机身份与游标；
  * 3. 检查 `app_meta.demo_books_seed_version`：不等于当前种子版本才导入
- *    3 本示范书包，最后写种子版本。清掉种子标记重跑也不会重复行，
+ *    未被本机移除的示范书包，最后写种子版本。清掉种子标记重跑也不会重复行，
  *    因为 `upsertBookPack` 本身幂等（同版本同哈希走快速跳过）。
  *
  * 整个流程不读系统时钟以外的外部资源，也不阻塞 UI：调用方在
  * `useEffect` 里 fire-and-forget，错误捕获后只记录诊断快照。
  */
 import type { SqliteDriver } from './driver';
-import { APP_META_KEYS, ensureClientInstallId, ensureSyncCursorInitialized, readAppMeta, writeAppMeta } from './app-meta';
+import {
+  APP_META_KEYS,
+  ensureClientInstallId,
+  ensureSyncCursorInitialized,
+  readAppMeta,
+  readDismissedDemoPackIds,
+  writeAppMeta,
+} from './app-meta';
 import { upsertBookPack } from './book-pack-store';
 import { runLocalMigrations } from './migrations';
 import { DEMO_BOOK_PACKS, DEMO_BOOK_SEED_VERSION } from './demo-packs';
@@ -52,7 +59,14 @@ export async function bootstrapLocalDatabase(driver: SqliteDriver): Promise<Boot
   const seedVersion = await readAppMeta(driver, APP_META_KEYS.demoBooksSeedVersion);
   if (seedVersion !== DEMO_BOOK_SEED_VERSION) {
     seedRan = true;
+    const dismissedPackIds = await readDismissedDemoPackIds(driver);
     for (const pack of DEMO_BOOK_PACKS) {
+      if (
+        typeof pack === 'object' && pack !== null && 'packId' in pack &&
+        typeof pack.packId === 'string' && dismissedPackIds.has(pack.packId)
+      ) {
+        continue;
+      }
       const result = await upsertBookPack(driver, pack, {
         sourceType: 'demo_pack',
         nowMs: Date.now(),

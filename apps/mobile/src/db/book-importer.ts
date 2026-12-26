@@ -29,6 +29,7 @@ import {
   computeChapterHash,
   decodeUtf8Bytes,
   getErrorCopy,
+  mergeCardProgress,
   parseAndNormalizeBookPack,
   parseEpub,
   parseTxt,
@@ -37,11 +38,14 @@ import {
   type BookPack,
   type BookPackKnowledgeCard,
   type BookPackQuestion,
+  type CardProgressStatus,
   type ErrorCode,
   type ParsedBook,
 } from '@glint/core';
 
-import { upsertBookPack } from './book-pack-store';
+import { upsertBookPack, type BookPackUpsertSummary } from './book-pack-store';
+import { clearDismissedDemoPackId } from './app-meta';
+import { normalizePendingOutboxEventsForBook } from './pending-book-events';
 import { replayDeferredBookStates } from '../sync/pull-projector';
 import type { SqliteDriver, SqliteTransactionExecutor } from './driver';
 import {
@@ -228,7 +232,9 @@ async function insertParsedBook(
     );
   }
   await tx.run(
-    `INSERT INTO reading_progress (book_id, updated_at_ms) VALUES (?, ?)`,
+    `INSERT INTO reading_progress (
+       book_id, local_scroll_offset, local_char_offset, local_anchor_content_hash, updated_at_ms
+     ) VALUES (?, 0, 0, NULL, ?)`,
     [bookId, nowMs],
   );
 }
@@ -304,12 +310,18 @@ function questionColumns(
   ];
 }
 
-/** 插入新题（同 id 复活：清空旧状态，历史作答按 client_event_id 保留）。 */
+/**
+ * 插入新题（同 id 复活：按传入 stale 写回旧状态，历史作答按 client_event_id 保留）。
+ *
+ * T-VAN-318：归档旧壳迁移时由调用方按旧 questions 快照传入 `stale`
+ * （同 hash 保留旧 stale，不同置 1）；常规首绑 / 新增题传 0。
+ */
 async function insertAlignedQuestion(
   tx: SqliteTransactionExecutor,
   bookId: string,
   record: AlignedQuestionRecord,
   contentHash: string,
+  stale: number = 0,
 ): Promise<void> {
   await tx.run(
     `INSERT INTO questions (
@@ -318,7 +330,7 @@ async function insertAlignedQuestion(
        chapter_index, evidence_chapter_index, evidence_paragraph_index,
        aligned_chapter_index, aligned_paragraph_index, alignment_status,
        content_hash, stale, archived
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0)
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
      ON CONFLICT(book_id, id) DO UPDATE SET
        sort_order = excluded.sort_order,
        type = excluded.type,
@@ -337,9 +349,9 @@ async function insertAlignedQuestion(
        aligned_paragraph_index = excluded.aligned_paragraph_index,
        alignment_status = excluded.alignment_status,
        content_hash = excluded.content_hash,
-       stale = 0,
+       stale = excluded.stale,
        archived = 0`,
-    [bookId, record.question.id, ...questionColumns(record, contentHash)],
+    [bookId, record.question.id, ...questionColumns(record, contentHash), stale === 1 ? 1 : 0],
   );
 }
 
@@ -540,6 +552,368 @@ async function syncSideCollections(
   }
 }
 
+/* ------------------------------------------------------------------ */
+/* T-VAN-318：归档旧壳迁移到活跃本地正文目标                             */
+/* ------------------------------------------------------------------ */
+
+/** 占位书行（同一 `pack_id` 的另一本旧书）快照。 */
+interface PlaceholderBookRow {
+  readonly id: string;
+  readonly archived: number;
+  readonly source_type: string;
+  readonly pack_version: number | null;
+}
+
+/** questions 旧快照行（旧壳迁移 stale 判定 / 对齐期间变化校验用）。 */
+interface QuestionSnapshotRow {
+  readonly id: string;
+  readonly content_hash: string;
+  readonly archived: number;
+  readonly stale: number;
+}
+
+/** 目标书是否仍有活跃正文（至少一章至少一段非空正文）。 */
+async function hasActiveChapterBody(
+  executor: SqliteTransactionExecutor,
+  bookId: string,
+): Promise<boolean> {
+  const chapters = await executor.getAll<{ readonly paragraphs_json: string }>(
+    'SELECT paragraphs_json FROM chapters WHERE book_id = ? AND archived = 0',
+    [bookId],
+  );
+  for (const chapter of chapters) {
+    try {
+      const parsed: unknown = JSON.parse(chapter.paragraphs_json);
+      if (
+        Array.isArray(parsed) &&
+        parsed.some((paragraph) => typeof paragraph === 'string' && paragraph.trim().length > 0)
+      ) {
+        return true;
+      }
+    } catch {
+      // 损坏 JSON 视为无正文。
+    }
+  }
+  return false;
+}
+
+function samePlaceholderRow(
+  left: PlaceholderBookRow | null,
+  right: PlaceholderBookRow | null,
+): boolean {
+  if (left === null || right === null) {
+    return left === right;
+  }
+  return (
+    left.id === right.id &&
+    left.archived === right.archived &&
+    left.source_type === right.source_type &&
+    left.pack_version === right.pack_version
+  );
+}
+
+function sameQuestionSnapshot(
+  left: readonly QuestionSnapshotRow[],
+  right: readonly QuestionSnapshotRow[],
+): boolean {
+  if (left.length !== right.length) {
+    return false;
+  }
+  const leftById = new Map(left.map((row) => [row.id, row]));
+  return right.every((row) => {
+    const other = leftById.get(row.id);
+    return (
+      other !== undefined &&
+      other.content_hash === row.content_hash &&
+      other.archived === row.archived &&
+      other.stale === row.stale
+    );
+  });
+}
+
+interface ReadingProgressSnapshotRow {
+  readonly reset_epoch: number;
+  readonly furthest_chapter_index: number;
+  readonly furthest_paragraph_index: number;
+  readonly resume_chapter_index: number;
+  readonly resume_paragraph_index: number;
+  readonly local_scroll_offset: number;
+  readonly local_char_offset: number;
+  readonly local_anchor_content_hash: string | null;
+  readonly updated_at_ms: number;
+}
+
+const READING_PROGRESS_SNAPSHOT_COLUMNS = `reset_epoch, furthest_chapter_index,
+  furthest_paragraph_index, resume_chapter_index, resume_paragraph_index,
+  local_scroll_offset, local_char_offset, local_anchor_content_hash, updated_at_ms`;
+
+interface MergedReadingProgress {
+  readonly resetEpoch: number;
+  readonly furthestChapterIndex: number;
+  readonly furthestParagraphIndex: number;
+  readonly resumeChapterIndex: number;
+  readonly resumeParagraphIndex: number;
+  readonly localScrollOffset: number;
+  readonly localCharOffset: number;
+  readonly localAnchorContentHash: string | null;
+  readonly updatedAtMs: number;
+}
+
+/** 目标进度行是否仍是刚导入时的全空初始行（无任何阅读与本机锚点）。 */
+function isEmptyInitialReadingProgress(row: ReadingProgressSnapshotRow): boolean {
+  return (
+    row.reset_epoch === 0 &&
+    row.furthest_chapter_index === 0 &&
+    row.furthest_paragraph_index === 0 &&
+    row.resume_chapter_index === 0 &&
+    row.resume_paragraph_index === 0 &&
+    row.local_scroll_offset === 0 &&
+    row.local_char_offset === 0 &&
+    (row.local_anchor_content_hash === null || row.local_anchor_content_hash === '')
+  );
+}
+
+/**
+ * 合并「归档旧壳」与「活跃本地正文目标」的阅读进度。
+ *
+ * - 取两书 epoch 最大值，并把 reset / furthest / resume 三个 epoch 字段统一对齐；
+ * - 目标书有效的续读位置 / 最远位置原样保留，不因迁移旧壳被覆盖；
+ * - 目标未读（无进度行或仍为空初始行）时保持章首和零本机锚点，旧书坐标与
+ *   本机锚点（滚动 / 字符 / 正文哈希）不适用于新正文，统一清零；
+ * - 目标书原有有效进度时，本机精确锚点三列照常保留。
+ */
+function mergeMigratedReadingProgress(
+  target: ReadingProgressSnapshotRow | null,
+  shell: ReadingProgressSnapshotRow,
+  nowMs: number,
+): MergedReadingProgress {
+  const targetHasOwnProgress = target !== null && !isEmptyInitialReadingProgress(target);
+  return {
+    resetEpoch: Math.max(shell.reset_epoch, target?.reset_epoch ?? 0),
+    furthestChapterIndex: target?.furthest_chapter_index ?? 0,
+    furthestParagraphIndex: target?.furthest_paragraph_index ?? 0,
+    resumeChapterIndex: target?.resume_chapter_index ?? 0,
+    resumeParagraphIndex: target?.resume_paragraph_index ?? 0,
+    localScrollOffset: targetHasOwnProgress ? (target?.local_scroll_offset ?? 0) : 0,
+    localCharOffset: targetHasOwnProgress ? (target?.local_char_offset ?? 0) : 0,
+    localAnchorContentHash: targetHasOwnProgress ? (target?.local_anchor_content_hash ?? null) : null,
+    updatedAtMs: Math.max(target?.updated_at_ms ?? 0, shell.updated_at_ms, nowMs),
+  };
+}
+
+/**
+ * 目标书自己待推送的 `reading_progress_*` 事件若 resetEpoch 低于合并后的
+ * max epoch，把 resetEpoch 抬到合并值（否则推送 / 投影侧会按旧轮次丢弃）。
+ * 只改目标本地书（`payload.bookId === targetBookId`）的事件。
+ */
+async function raiseTargetPendingReadingProgressResetEpoch(
+  tx: SqliteTransactionExecutor,
+  targetBookId: string,
+  epoch: number,
+): Promise<void> {
+  if (epoch <= 0) {
+    return;
+  }
+  const rows = await tx.getAll<{ readonly local_seq: number; readonly payload_json: string }>(
+    `SELECT local_seq, payload_json FROM sync_outbox
+      WHERE origin = 'local' AND delivery_state = 'pending'
+        AND event_type IN (
+          'reading_progress_furthest',
+          'reading_progress_resume',
+          'reading_progress_reset'
+        )`,
+  );
+  for (const row of rows) {
+    let payload: Record<string, unknown>;
+    try {
+      const parsed: unknown = JSON.parse(row.payload_json);
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+        continue;
+      }
+      payload = parsed as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    if (payload.bookId !== targetBookId) {
+      continue;
+    }
+    const resetEpoch = payload.resetEpoch;
+    if (
+      typeof resetEpoch !== 'number' ||
+      !Number.isFinite(resetEpoch) ||
+      resetEpoch >= epoch
+    ) {
+      continue;
+    }
+    payload.resetEpoch = epoch;
+    await tx.run('UPDATE sync_outbox SET payload_json = ? WHERE local_seq = ?', [
+      JSON.stringify(payload),
+      row.local_seq,
+    ]);
+  }
+}
+
+function toCardProgressStatus(value: string): CardProgressStatus {
+  return value === 'viewed' || value === 'understood' ? value : 'unseen';
+}
+
+/**
+ * 把归档旧壳的全部历史迁到活跃本地正文目标，并在释放 `books.pack_id`
+ * 唯一约束前清理旧 `books` 行。
+ */
+async function migrateArchivedShellIntoLocalBook(
+  tx: SqliteTransactionExecutor,
+  targetBookId: string,
+  shellBookId: string,
+  packId: string,
+  nowMs: number,
+): Promise<void> {
+  // 1. 删除旧 books 行前先把旧壳待推事件的 bookId 归一为 packId（删后无法再解析）。
+  await normalizePendingOutboxEventsForBook(tx, { bookId: shellBookId, packId });
+
+  // 2. 四张历史表直接改挂目标书。
+  await tx.run('UPDATE quiz_attempts SET book_id = ? WHERE book_id = ?', [
+    targetBookId,
+    shellBookId,
+  ]);
+  await tx.run('UPDATE review_controls SET book_id = ? WHERE book_id = ?', [
+    targetBookId,
+    shellBookId,
+  ]);
+  await tx.run('UPDATE action_checkins SET book_id = ? WHERE book_id = ?', [
+    targetBookId,
+    shellBookId,
+  ]);
+  await tx.run('UPDATE roleplay_summaries SET book_id = ? WHERE book_id = ?', [
+    targetBookId,
+    shellBookId,
+  ]);
+
+  // 3. card_progress 复合主键 (book_id, card_id)：先合并再删旧，绝不直接 UPDATE 撞主键。
+  const shellCards = await tx.getAll<{
+    readonly card_id: string;
+    readonly status: string;
+    readonly updated_at_ms: number;
+  }>(
+    'SELECT card_id, status, updated_at_ms FROM card_progress WHERE book_id = ?',
+    [shellBookId],
+  );
+  for (const shellCard of shellCards) {
+    const existing = await tx.getFirst<{
+      readonly status: string;
+      readonly updated_at_ms: number;
+    }>(
+      'SELECT status, updated_at_ms FROM card_progress WHERE book_id = ? AND card_id = ?',
+      [targetBookId, shellCard.card_id],
+    );
+    const shellStatus = toCardProgressStatus(shellCard.status);
+    if (existing === null) {
+      await tx.run(
+        'INSERT INTO card_progress (book_id, card_id, status, updated_at_ms) VALUES (?, ?, ?, ?)',
+        [targetBookId, shellCard.card_id, shellStatus, shellCard.updated_at_ms],
+      );
+      continue;
+    }
+    const existingStatus = toCardProgressStatus(existing.status);
+    const merged = mergeCardProgress(
+      { cardId: shellCard.card_id, status: existingStatus },
+      { cardId: shellCard.card_id, status: shellStatus },
+    );
+    const updatedAtMs =
+      existingStatus === shellStatus
+        ? Math.max(existing.updated_at_ms, shellCard.updated_at_ms)
+        : merged.status === existingStatus
+          ? existing.updated_at_ms
+          : shellCard.updated_at_ms;
+    await tx.run(
+      'UPDATE card_progress SET status = ?, updated_at_ms = ? WHERE book_id = ? AND card_id = ?',
+      [merged.status, updatedAtMs, targetBookId, shellCard.card_id],
+    );
+  }
+  await tx.run('DELETE FROM card_progress WHERE book_id = ?', [shellBookId]);
+
+  // 4. 阅读进度合并（epoch 取两书最大、目标有效位置 / 偏移优先，未读归零）。
+  const shellProgress = await tx.getFirst<ReadingProgressSnapshotRow>(
+    `SELECT ${READING_PROGRESS_SNAPSHOT_COLUMNS} FROM reading_progress WHERE book_id = ?`,
+    [shellBookId],
+  );
+  if (shellProgress !== null) {
+    const targetProgress = await tx.getFirst<ReadingProgressSnapshotRow>(
+      `SELECT ${READING_PROGRESS_SNAPSHOT_COLUMNS} FROM reading_progress WHERE book_id = ?`,
+      [targetBookId],
+    );
+    const merged = mergeMigratedReadingProgress(targetProgress, shellProgress, nowMs);
+    if (targetProgress === null) {
+      await tx.run(
+        `INSERT INTO reading_progress (
+           book_id, reset_epoch, furthest_reset_epoch, furthest_chapter_index,
+           furthest_paragraph_index, resume_reset_epoch, resume_chapter_index,
+           resume_paragraph_index, local_scroll_offset, local_char_offset,
+           local_anchor_content_hash, updated_at_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          targetBookId,
+          merged.resetEpoch,
+          merged.resetEpoch,
+          merged.furthestChapterIndex,
+          merged.furthestParagraphIndex,
+          merged.resetEpoch,
+          merged.resumeChapterIndex,
+          merged.resumeParagraphIndex,
+          merged.localScrollOffset,
+          merged.localCharOffset,
+          merged.localAnchorContentHash,
+          merged.updatedAtMs,
+        ],
+      );
+    } else {
+      await tx.run(
+        `UPDATE reading_progress
+            SET reset_epoch = ?, furthest_reset_epoch = ?, furthest_chapter_index = ?,
+                furthest_paragraph_index = ?, resume_reset_epoch = ?, resume_chapter_index = ?,
+                resume_paragraph_index = ?, local_scroll_offset = ?, local_char_offset = ?,
+                local_anchor_content_hash = ?, updated_at_ms = ?
+          WHERE book_id = ?`,
+        [
+          merged.resetEpoch,
+          merged.resetEpoch,
+          merged.furthestChapterIndex,
+          merged.furthestParagraphIndex,
+          merged.resetEpoch,
+          merged.resumeChapterIndex,
+          merged.resumeParagraphIndex,
+          merged.localScrollOffset,
+          merged.localCharOffset,
+          merged.localAnchorContentHash,
+          merged.updatedAtMs,
+          targetBookId,
+        ],
+      );
+    }
+    await raiseTargetPendingReadingProgressResetEpoch(tx, targetBookId, merged.resetEpoch);
+  }
+
+  // 5. 旧划线连同 notes（notes 按 highlight_id 关联，随 highlight 行保留）整体改挂目标书：
+  //    统一转本章批注汇总（detached），章索引按目标书最大活跃章索引兜底。
+  const maxChapterRow = await tx.getFirst<{ readonly max_index: number | null }>(
+    'SELECT MAX(chapter_index) AS max_index FROM chapters WHERE book_id = ? AND archived = 0',
+    [targetBookId],
+  );
+  const maxChapterIndex = Math.max(0, maxChapterRow?.max_index ?? 0);
+  await tx.run(
+    `UPDATE highlights
+        SET book_id = ?, detached_to_chapter_summary = 1,
+            chapter_index = CASE WHEN chapter_index > ? THEN ? ELSE chapter_index END,
+            updated_at_ms = ?
+      WHERE book_id = ?`,
+    [targetBookId, maxChapterIndex, maxChapterIndex, nowMs, shellBookId],
+  );
+
+  // 6. 删除旧 books 行释放 pack_id 唯一约束；旧壳其余内容行随 FK CASCADE 清理
+  //    （历史表 / 阅读进度 / 划线已先迁走；旧 questions 快照已由调用方保留）。
+  await tx.run('DELETE FROM books WHERE id = ?', [shellBookId]);
+}
+
 /** 绑定结果摘要。 */
 export interface QuestionPackBindingResult {
   readonly bookId: string;
@@ -547,6 +921,8 @@ export interface QuestionPackBindingResult {
   readonly packVersion: number;
   /** 本次绑定是否执行了三态升级（已绑定同 packId 的旧版本）。 */
   readonly upgraded: boolean;
+  /** 目标本地书的活跃章节数（云下载摘要用真实章节数）。 */
+  readonly chapterCount: number;
   readonly questionCount: number;
   readonly cardCount: number;
   /** 精确对齐 / 章号兜底 / 未命中题数（诊断与界面提示）。 */
@@ -554,6 +930,13 @@ export interface QuestionPackBindingResult {
     readonly exact: number;
     readonly chapterFallback: number;
     readonly unmatched: number;
+  };
+  /** T-VAN-318：升级路径的题目三态计数（首绑路径全为 0）。 */
+  readonly upgrade: {
+    readonly unchanged: number;
+    readonly stale: number;
+    readonly archived: number;
+    readonly added: number;
   };
 }
 
@@ -598,18 +981,55 @@ export async function bindQuestionPackToLocalBook(
       `已绑定第 ${binding.pack_version} 版，待绑定为第 ${pack.packVersion} 版`,
     );
   }
-  const occupied = await driver.getFirst<{ id: string }>(
-    'SELECT id FROM books WHERE pack_id = ? AND id != ?',
-    [pack.packId, localBookId],
-  );
-  if (occupied !== null) {
-    throw new BookPackUpgradeError(
-      'pack_id_mismatch',
-      `题包「${pack.packId}」已被另一本书占用，不能重复绑定`,
+
+  // 目标必须是有真实正文的活跃书：绝不绑定到归档书壳或空正文书壳。
+  const localChapters = await loadLocalChapters(driver, localBookId);
+  if (
+    localChapters.length === 0 ||
+    !localChapters.some((chapter) =>
+      chapter.paragraphs.some((paragraph) => paragraph.trim().length > 0),
+    )
+  ) {
+    throw new ImportFlowError(
+      'import.pack_id_mismatch',
+      '这本书没有可绑定的正文，请先导入正文后再绑定题包。',
     );
   }
 
-  const localChapters = await loadLocalChapters(driver, localBookId);
+  // T-VAN-318：同一 packId 的「占位」旧书（旧书包壳 / 被移除的旧本地书）。
+  // - 活跃占位：题包已被另一本在架书占用，拒绝；
+  // - 归档占位：仅版本不降级时允许，随后把旧壳历史迁移到当前活跃正文目标。
+  const placeholder = await driver.getFirst<PlaceholderBookRow>(
+    'SELECT id, archived, source_type, pack_version FROM books WHERE pack_id = ? AND id != ?',
+    [pack.packId, localBookId],
+  );
+  if (placeholder !== null) {
+    if (placeholder.archived === 0) {
+      throw new BookPackUpgradeError(
+        'pack_id_mismatch',
+        `题包「${pack.packId}」已被另一本书占用，不能重复绑定`,
+      );
+    }
+    if (placeholder.pack_version !== null && pack.packVersion < placeholder.pack_version) {
+      throw new BookPackUpgradeError(
+        'pack_version_downgrade',
+        `旧书已绑定第 ${placeholder.pack_version} 版，待绑定为第 ${pack.packVersion} 版`,
+      );
+    }
+  }
+  const placeholderQuestions =
+    placeholder === null
+      ? []
+      : await driver.getAll<QuestionSnapshotRow>(
+          `SELECT id, content_hash, archived, stale FROM questions
+            WHERE book_id = ? ORDER BY id ASC`,
+          [placeholder.id],
+        );
+  const targetQuestionsBeforeAlign = await driver.getAll<QuestionSnapshotRow>(
+    `SELECT id, content_hash, archived, stale FROM questions
+      WHERE book_id = ? ORDER BY id ASC`,
+    [localBookId],
+  );
   const progressReporter = options.onProgress;
 
   progressReporter?.({
@@ -702,6 +1122,8 @@ export async function bindQuestionPackToLocalBook(
   });
   throwIfAborted(options.signal);
 
+  // 升级路径的题目三态计数（写入事务内统计，事务成功后对外汇报）。
+  const upgradeCounts = { unchanged: 0, stale: 0, archived: 0, added: 0 };
   await driver.withTransaction(async (tx) => {
     // M3.5-A / M-21：耗时引文对齐结束、进入落库事务后**立刻二次校验**目标书状态。
     // 对齐期间书可能已被归档、章节可能已被改内容 / 重排，绝不能拿过期快照盲写。
@@ -725,6 +1147,7 @@ export async function bindQuestionPackToLocalBook(
         '这本书在题包对齐期间发生了变化，请重新打开后再绑定一次。',
       );
     }
+
     const freshChapters = await tx.getAll<{
       readonly chapter_index: number;
       readonly content_hash: string;
@@ -750,18 +1173,76 @@ export async function bindQuestionPackToLocalBook(
       );
     }
 
+    // T-VAN-318：二次校验占位旧书与对齐前 questions 快照；期间被改动就整笔拒绝。
+    const freshPlaceholder = await tx.getFirst<PlaceholderBookRow>(
+      'SELECT id, archived, source_type, pack_version FROM books WHERE pack_id = ? AND id != ?',
+      [pack.packId, localBookId],
+    );
+    if (!samePlaceholderRow(freshPlaceholder, placeholder)) {
+      throw new ImportFlowError(
+        'sync.content_changed',
+        '这本书在题包对齐期间发生了变化，请重新打开后再绑定一次。',
+      );
+    }
+    const freshPlaceholderQuestions =
+      freshPlaceholder === null
+        ? []
+        : await tx.getAll<QuestionSnapshotRow>(
+            `SELECT id, content_hash, archived, stale FROM questions
+              WHERE book_id = ? ORDER BY id ASC`,
+            [freshPlaceholder.id],
+          );
+    const freshTargetQuestions = await tx.getAll<QuestionSnapshotRow>(
+      `SELECT id, content_hash, archived, stale FROM questions
+        WHERE book_id = ? ORDER BY id ASC`,
+      [localBookId],
+    );
+    if (
+      !sameQuestionSnapshot(freshPlaceholderQuestions, placeholderQuestions) ||
+      !sameQuestionSnapshot(freshTargetQuestions, targetQuestionsBeforeAlign)
+    ) {
+      throw new ImportFlowError(
+        'sync.content_changed',
+        '这本书在题包对齐期间发生了变化，请重新打开后再绑定一次。',
+      );
+    }
+
     // 以本地章节作为「新旧同一套章节」：升级规划不会归档任何本地正文。
     const localChapterRefs = localChapters.map((chapter, index) => ({
       id: `local-ch-${index}`,
       contentHash: `local-hash-${chapter.index}`,
     }));
-    const existingQuestionRows = await tx.getAll<{ id: string; content_hash: string; archived: number }>(
-      'SELECT id, content_hash, archived FROM questions WHERE book_id = ?',
+    const upgraded = freshBook.pack_id === pack.packId;
+
+    // 旧 questions 快照（同 id 同 hash 保留 stale；hash 变化置 1）：
+    // 目标书既有题优先，归档旧壳快照覆盖同名题。
+    const previousQuestions = new Map<string, QuestionSnapshotRow>();
+    for (const row of freshTargetQuestions) {
+      previousQuestions.set(row.id, row);
+    }
+    for (const row of freshPlaceholderQuestions) {
+      previousQuestions.set(row.id, row);
+    }
+
+    // 只迁归档旧壳到活跃本地正文目标；删旧书释放 books.pack_id 唯一约束。
+    if (!upgraded && freshPlaceholder !== null) {
+      await migrateArchivedShellIntoLocalBook(
+        tx,
+        localBookId,
+        freshPlaceholder.id,
+        pack.packId,
+        nowMs,
+      );
+    }
+
+    const existingQuestionRows = await tx.getAll<QuestionSnapshotRow>(
+      `SELECT id, content_hash, archived, stale FROM questions
+        WHERE book_id = ? ORDER BY id ASC`,
       [localBookId],
     );
-
-    const upgraded = freshBook.pack_id === pack.packId;
     if (!upgraded) {
+      // 首次绑定：库内已有题目（同一本地书先前的练习快照）不与新题混判，
+      // 全部按「旧快照」归档保留；随后新题完整落库。
       await archiveMissingQuestions(
         tx,
         localBookId,
@@ -789,7 +1270,9 @@ export async function bindQuestionPackToLocalBook(
         },
       );
       const incoming = new Map(alignedQuestions.map((record) => [record.question.id, record]));
+      const counts = { unchanged: 0, stale: 0, archived: 0, added: 0 };
       for (const entry of plan.questions) {
+        counts[entry.status] += 1;
         const record = incoming.get(entry.id);
         if (entry.status === 'archived') {
           // 新版已移除：只归档，历史作答与复习进度原样保留。
@@ -815,17 +1298,18 @@ export async function bindQuestionPackToLocalBook(
             localBookId,
             record,
             record.question.contentHash ?? '',
+            0,
           );
         } else {
-          // unchanged：判分语义未变 → 保留历史作答与复习进度；
-          // 但非判分展示 / 定位字段必须一并写正（M3.5-C / R-M02）：
-          // 修错别字、润色解析、修正原书引文都不改判分哈希，却必须立即生效。
+          // unchanged：判分语义未变 → 保留历史作答与复习进度（含既有 stale 标记，
+          // 绝不因再次升级把 stale=1 清回 0）；非判分展示 / 定位字段仍一并写正
+          // （M3.5-C / R-M02：修错别字、润色解析、修正原书引文必须立即生效）。
           await tx.run(
             `UPDATE questions
                 SET explanation = ?, evidence_quote = ?, chapter_index = ?,
                     evidence_chapter_index = ?, evidence_paragraph_index = ?,
                     sort_order = ?, aligned_chapter_index = ?, aligned_paragraph_index = ?,
-                    alignment_status = ?, stale = 0, archived = 0
+                    alignment_status = ?, archived = 0
               WHERE book_id = ? AND id = ?`,
             [
               record.question.explanation,
@@ -843,11 +1327,23 @@ export async function bindQuestionPackToLocalBook(
           );
         }
       }
+      Object.assign(upgradeCounts, counts);
     }
 
     if (!upgraded) {
       for (const record of alignedQuestions) {
-        await insertAlignedQuestion(tx, localBookId, record, record.question.contentHash ?? '');
+        const questionId = record.question.id;
+        const contentHash = record.question.contentHash ?? '';
+        const previous = previousQuestions.get(questionId);
+        const stale =
+          previous === undefined
+            ? 0
+            : previous.content_hash === contentHash
+              ? previous.stale === 1
+                ? 1
+                : 0
+              : 1;
+        await insertAlignedQuestion(tx, localBookId, record, contentHash, stale);
       }
     }
 
@@ -888,6 +1384,8 @@ export async function bindQuestionPackToLocalBook(
     // T-M4-B3：本地导入书绑定题包后，在同一事务内重放暂存的外键依赖事件，
     // 并把先前以 packId 落库的五表 book_id 归一为本地 bookId。
     await replayDeferredBookStates(tx, localBookId, pack.packId, nowMs);
+    // T-VAN-318：主动绑定即解除「不再预置」标记（与落库同一事务，失败一起回滚）。
+    await clearDismissedDemoPackId(tx, pack.packId, nowMs);
   });
 
   progressReporter?.({
@@ -903,9 +1401,11 @@ export async function bindQuestionPackToLocalBook(
     packId: pack.packId,
     packVersion: pack.packVersion,
     upgraded: binding.pack_id === pack.packId,
+    chapterCount: localChapters.length,
     questionCount: pack.questions.length,
     cardCount: pack.knowledgeCards.length,
     alignment: alignmentStats,
+    upgrade: { ...upgradeCounts },
   };
 }
 
@@ -1145,7 +1645,9 @@ export async function importPastedArticle(
         ],
       );
       await tx.run(
-        `INSERT INTO reading_progress (book_id, updated_at_ms) VALUES (?, ?)`,
+        `INSERT INTO reading_progress (
+           book_id, local_scroll_offset, local_char_offset, local_anchor_content_hash, updated_at_ms
+         ) VALUES (?, 0, 0, NULL, ?)`,
         [bookId, nowMs],
       );
     });
@@ -1184,6 +1686,8 @@ export type GlintJsonImportOutcome =
       readonly packId: string;
       readonly packVersion: number;
       readonly action: 'inserted' | 'unchanged' | 'upgraded';
+      /** T-VAN-318：upsert 落库摘要（云下载 toast / 诊断直接消费）。 */
+      readonly summary: BookPackUpsertSummary;
     }
   | {
       readonly kind: 'bound';
@@ -1232,13 +1736,16 @@ export function isLocalContentBook(sourceType: string): boolean {
 }
 
 /**
- * 解析并导入 `.glint.json`：
- * - 带 `chapters` 的完整书包 → `upsertBookPack`（同 `pack_id` 自动三态升级）；
- * - 纯题包且库中已有同 `pack_id` 的书、且该书有本地正文 → 对齐后绑定升级
- *   （绝不让 `upsertBookPack` 把既有正文整章归档）；
- * - 纯题包且唯一同名未绑定本地书 → 自动绑定；
- * - 纯题包但没有可绑定本地书 → 作为独立题包书目入库；
- * - 纯题包且有多个候选 / 无同名命中 → 返回 `needs_binding`，由抽屉让用户选择。
+ * 解析并导入 `.glint.json`（T-VAN-318 统一纯题包分流，JSON 导入与云下载共用）：
+ * - 带 `chapters` 的完整书包 → 直接 `upsertBookPack`（三态升级；本地壳书 / 归档壳书
+ *   的复活、正文回填与 stale 恢复均在 upsert 的既有升级事务内完成）；
+ * - 纯题包命中「活跃且有真实正文」的既有书 → 沿旧 bind 路径升级（兼容既有 cloud/demo）；
+ * - 活跃但无正文的既有书（独立纯题包书）→ `upsertBookPack` 原地升级，绝不绑定空正文；
+ * - 归档书壳彻底跳过旧 bind 分支，纯题包先找活跃正文候选：
+ *   - 唯一同名命中 → 绑定该活跃本地正文书（bind 内部迁移归档旧壳历史）；
+ *   - 未匹配但有候选 → `needs_binding`（云端下载返回温和提示）；
+ *   - 无候选 → `upsertBookPack`（独立题包入库 / 归档旧章）。
+ * - 主动导入 / 下载调用 upsert 时传 `clearDemoDismissal: true`；bind 路径在写事务内清除。
  */
 export async function importGlintJsonPack(
   driver: SqliteDriver,
@@ -1253,44 +1760,62 @@ export async function importGlintJsonPack(
   const existing = await driver.getFirst<{
     id: string;
     source_type: string;
+    archived: number;
     pack_version: number | null;
-  }>('SELECT id, source_type, pack_version FROM books WHERE pack_id = ?', [pack.packId]);
+  }>(
+    'SELECT id, source_type, archived, pack_version FROM books WHERE pack_id = ?',
+    [pack.packId],
+  );
 
   const incomingHasChapters = hasPackChapters(rawPack);
-  const existingChapterCount =
-    existing === null
-      ? 0
-      : ((
-          await driver.getFirst<{ count: number }>(
-            'SELECT COUNT(*) AS count FROM chapters WHERE book_id = ? AND archived = 0',
-            [existing.id],
-          )
-        )?.count ?? 0);
-  if (existing !== null && existingChapterCount > 0 && !incomingHasChapters) {
-    // 纯题包升级：保留本地正文 / 阅读进度 / 划线，只升级题与卡片。
-    const binding = await bindQuestionPackToLocalBook(driver, existing.id, rawPack, {
-      ...options,
-      nowMs,
-    });
-    return { kind: 'bound', binding, matchedByTitle: false };
-  }
+  const upsertOptions = {
+    sourceType: 'book_pack' as const,
+    nowMs,
+    clearDemoDismissal: true,
+  };
 
-  if (incomingHasChapters || existing !== null) {
-    const result = await upsertBookPack(driver, rawPack, {
-      sourceType: 'book_pack',
-      nowMs,
-    });
+  // 完整书包：直接 upsertBookPack（不做纯题包 bind 分流）。
+  if (incomingHasChapters) {
+    const result = await upsertBookPack(driver, rawPack, upsertOptions);
     return {
       kind: 'upserted',
       bookId: result.bookId,
       packId: result.packId,
       packVersion: result.packVersion,
       action: result.action,
+      summary: result.summary,
     };
   }
 
-  // 纯题包：按归一化书名在未绑定本地书中寻找唯一匹配。
-  const candidates = await listBindableLocalBooks(driver);
+  // 纯题包 + 活跃既有书：只有确有真实正文才沿旧 bind 路径升级。
+  if (existing !== null && existing.archived === 0) {
+    if (await hasActiveChapterBody(driver, existing.id)) {
+      // 兼容既有 cloud / demo：保留正文 / 进度 / 划线，只升级题与卡片。
+      const binding = await bindQuestionPackToLocalBook(driver, existing.id, rawPack, {
+        ...options,
+        nowMs,
+      });
+      return { kind: 'bound', binding, matchedByTitle: false };
+    }
+    // 活跃但无正文（独立纯题包书）：原地 upsert，绝不绑定归档 / 空正文书。
+    const result = await upsertBookPack(driver, rawPack, upsertOptions);
+    return {
+      kind: 'upserted',
+      bookId: result.bookId,
+      packId: result.packId,
+      packVersion: result.packVersion,
+      action: result.action,
+      summary: result.summary,
+    };
+  }
+
+  // 归档书壳（或此前无同 packId 书）：纯题包先找活跃正文候选本地书。
+  const candidates: LibraryBookSummary[] = [];
+  for (const candidate of await listBindableLocalBooks(driver)) {
+    if (await hasActiveChapterBody(driver, candidate.id)) {
+      candidates.push(candidate);
+    }
+  }
   const targetTitle = normalizePackBookTitle(pack.book.title);
   const titleMatches = candidates.filter(
     (candidate) => normalizePackBookTitle(candidate.title) === targetTitle,
@@ -1304,16 +1829,15 @@ export async function importGlintJsonPack(
     return { kind: 'bound', binding, matchedByTitle: true };
   }
   if (candidates.length === 0) {
-    const result = await upsertBookPack(driver, rawPack, {
-      sourceType: 'book_pack',
-      nowMs,
-    });
+    // 无活跃正文候选：独立题包入库 / 归档书壳由 upsert 在既有升级事务内处理（归档旧章）。
+    const result = await upsertBookPack(driver, rawPack, upsertOptions);
     return {
       kind: 'upserted',
       bookId: result.bookId,
       packId: result.packId,
       packVersion: result.packVersion,
       action: result.action,
+      summary: result.summary,
     };
   }
   return {

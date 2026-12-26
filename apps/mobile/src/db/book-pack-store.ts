@@ -7,7 +7,7 @@
  * - 题目内容变化标 `stale = 1`（建议重练，旧作答仍是事实）；
  * - 章节内容变化时，该章既有划线统一转「本章批注汇总」
  *   （`detached_to_chapter_summary = 1`），绝不硬挂到错位段落；
- * - 同版本、同哈希的重复导入走快速幂等跳过，不碰任何既有数据。
+ * - 同版本、同哈希的重复导入走快速幂等跳过，已移除的书包在升级路径回填正文。
  *
  * 所有写库动作在**同一个** `driver.withTransaction` 内完成：导入失败
  * 不会留下半本书。
@@ -24,7 +24,9 @@ import {
 } from '@glint/core';
 
 import { replayDeferredBookStates } from '../sync/pull-projector';
+import { clearDismissedDemoPackId } from './app-meta';
 import type { SqliteDriver, SqliteTransactionExecutor } from './driver';
+import { isLocalContentSourceType, type LibraryBookSourceType } from './library-store';
 
 /** 书包来源：内置示范包或用户导入的书包。 */
 export type BookPackSourceType = 'demo_pack' | 'book_pack';
@@ -35,6 +37,8 @@ export interface UpsertBookPackOptions {
   readonly sourceType?: BookPackSourceType;
   /** 覆盖 `Date.now()`（测试注入固定时钟）。 */
   readonly nowMs?: number;
+  /** 主动安装成功后恢复该书包的预置资格。 */
+  readonly clearDemoDismissal?: boolean;
 }
 
 /** 单次 upsert 的动作类别。 */
@@ -70,6 +74,8 @@ interface ExistingBookRow {
   readonly id: string;
   readonly pack_id: string | null;
   readonly pack_version: number | null;
+  readonly archived: number;
+  readonly source_type: LibraryBookSourceType;
 }
 
 /** 数据库里 chapters 行的升级快照。 */
@@ -78,6 +84,7 @@ interface ExistingChapterRow {
   readonly chapter_index: number;
   readonly content_hash: string;
   readonly archived: number;
+  readonly body_cleared: number;
 }
 
 /** 数据库里 questions 行的升级快照。 */
@@ -1052,9 +1059,12 @@ export async function upsertBookPack(
 
   return driver.withTransaction(async (tx) => {
     const existing = await tx.getFirst<ExistingBookRow>(
-      'SELECT id, pack_id, pack_version FROM books WHERE pack_id = ?',
+      'SELECT id, pack_id, pack_version, archived, source_type FROM books WHERE pack_id = ?',
       [pack.packId],
     );
+    if (options.clearDemoDismissal === true) {
+      await clearDismissedDemoPackId(tx, pack.packId, nowMs);
+    }
     const counts = {
       chapters: pack.chapters?.length ?? 0,
       questions: pack.questions.length,
@@ -1090,7 +1100,9 @@ export async function upsertBookPack(
 
     const bookId = existing.id;
     const existingChapterRows = await tx.getAll<ExistingChapterRow>(
-      'SELECT id, chapter_index, content_hash, archived FROM chapters WHERE book_id = ?',
+      `SELECT id, chapter_index, content_hash, archived,
+              CASE WHEN paragraphs_json = '[]' AND paragraph_count > 0 THEN 1 ELSE 0 END AS body_cleared
+         FROM chapters WHERE book_id = ?`,
       [bookId],
     );
     const existingQuestionRows = await tx.getAll<ExistingQuestionRow>(
@@ -1129,6 +1141,9 @@ export async function upsertBookPack(
 
     if (
       existing.pack_version === pack.packVersion &&
+      existing.archived === 0 &&
+      !(counts.chapters > 0 && isLocalContentSourceType(existing.source_type)) &&
+      !existingChapterRows.some((chapter) => chapter.archived === 0 && chapter.body_cleared === 1) &&
       existingMetadata !== null &&
       isFastIdempotentReplay(
         pack,
@@ -1180,6 +1195,7 @@ export async function upsertBookPack(
     );
 
     const incomingChapters = new Map((pack.chapters ?? []).map((chapter) => [chapter.id, chapter]));
+    const previousChapters = new Map(existingChapterRows.map((chapter) => [chapter.id, chapter]));
     const incomingQuestions = new Map(pack.questions.map((question) => [question.id, question]));
     let detachedHighlights = 0;
 
@@ -1200,7 +1216,7 @@ export async function upsertBookPack(
         continue;
       }
       const chapter = incomingChapters.get(entry.id);
-      const previous = existingChapterRows.find((row) => row.id === entry.id);
+      const previous = previousChapters.get(entry.id);
       if (chapter !== undefined && previous !== undefined) {
         detachedHighlights += await updateChangedChapter(
           tx,
@@ -1243,10 +1259,29 @@ export async function upsertBookPack(
       if (chapter === undefined) {
         continue;
       }
+      const previous = previousChapters.get(entry.id);
       if (entry.status === 'added') {
         await insertChapter(tx, bookId, chapter, packChapterHash(chapter));
+      } else if (
+        entry.status === 'unchanged' &&
+        (existing.archived === 1 || previous?.archived === 1 || previous?.body_cleared === 1)
+      ) {
+        await tx.run(
+          `UPDATE chapters SET title = ?, paragraphs_json = ?, paragraph_count = ?,
+                               char_count = ?, chapter_index = ?, archived = 0
+            WHERE book_id = ? AND id = ?`,
+          [
+            chapter.title,
+            JSON.stringify(chapter.paragraphs),
+            chapter.paragraphs.length,
+            countCharacters(chapter.paragraphs),
+            chapter.index,
+            bookId,
+            chapter.id,
+          ],
+        );
       } else {
-        // unchanged / changed：落定最终序号（内容未变的归档章在这里复活）。
+        // 活跃正文未变，或已在阶段 2 更新，只需落定最终序号。
         await tx.run(
           'UPDATE chapters SET chapter_index = ?, archived = 0 WHERE book_id = ? AND id = ?',
           [chapter.index, bookId, chapter.id],
@@ -1278,7 +1313,7 @@ export async function upsertBookPack(
           );
         }
       } else {
-        // unchanged：判分语义未变 → 保留 `stale = 0` 与用户 SRS 掌握度；
+        // unchanged：判分语义未变，保留既有 stale 与复习进度。
         // 但非判分展示 / 定位字段必须一并写正（M3.5-C / R-M02）：修错别字、润色解析、
         // 修正原书引文都属「判分不变但用户可见内容变了」，绝不静默保留旧值。
         const question = incomingQuestions.get(entry.id);
@@ -1288,7 +1323,7 @@ export async function upsertBookPack(
             : expectedQuestionAlignment(question);
         if (question === undefined || alignment === null) {
           await tx.run(
-            'UPDATE questions SET sort_order = ?, stale = 0, archived = 0 WHERE book_id = ? AND id = ?',
+            'UPDATE questions SET sort_order = ?, archived = 0 WHERE book_id = ? AND id = ?',
             [questionOrder.get(entry.id) ?? 0, bookId, entry.id],
           );
         } else {
@@ -1298,7 +1333,7 @@ export async function upsertBookPack(
                 SET explanation = ?, evidence_quote = ?, chapter_index = ?,
                     evidence_chapter_index = ?, evidence_paragraph_index = ?,
                     sort_order = ?, aligned_chapter_index = ?, aligned_paragraph_index = ?,
-                    alignment_status = ?, stale = 0, archived = 0
+                    alignment_status = ?, archived = 0
               WHERE book_id = ? AND id = ?`,
             [
               columns.explanation,
@@ -1337,7 +1372,8 @@ export async function upsertBookPack(
       `UPDATE books
           SET pack_version = ?, title = ?, author = ?, subtitle = ?, summary = ?,
               cover_hue = ?, cover_motif = ?, kind = ?,
-              chapter_count = ?, question_count = ?, card_count = ?, updated_at_ms = ?
+              chapter_count = ?, question_count = ?, card_count = ?, updated_at_ms = ?,
+              archived = 0, source_type = ?
         WHERE id = ?`,
       [
         pack.packVersion,
@@ -1352,6 +1388,9 @@ export async function upsertBookPack(
         counts.questions,
         counts.cards,
         nowMs,
+        isLocalContentSourceType(existing.source_type) && (counts.chapters > 0 || existing.archived === 1)
+          ? 'book_pack'
+          : existing.source_type,
         bookId,
       ],
     );
@@ -1362,7 +1401,9 @@ export async function upsertBookPack(
       bookId,
       packId: pack.packId,
       packVersion: pack.packVersion,
-      action: 'upgraded' as const,
+      action: existing.archived === 1 && existing.pack_version === pack.packVersion
+        ? 'inserted' as const
+        : 'upgraded' as const,
       warnings,
       upgradePlan: plan,
       summary: {

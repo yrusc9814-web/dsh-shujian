@@ -6,9 +6,10 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import { readAppMeta, APP_META_KEYS } from '../app-meta';
+import { readAppMeta, APP_META_KEYS, writeAppMeta } from '../app-meta';
 import { bootstrapLocalDatabase } from '../bootstrap';
-import { DEMO_BOOK_PACK_IDS } from '../demo-packs';
+import { upsertBookPack } from '../book-pack-store';
+import { DEMO_BOOK_PACK_IDS, DEMO_BOOK_PACKS, DEMO_BOOK_SEED_VERSION } from '../demo-packs';
 import type { SqliteDriver } from '../driver';
 import {
   createSqliteMigrationAdapter,
@@ -31,6 +32,73 @@ async function countRows(driver: SqliteDriver, table: string): Promise<number> {
   return row?.n ?? 0;
 }
 
+async function countRowsWhere(
+  driver: SqliteDriver,
+  table: string,
+  where: string,
+  params: readonly (string | number)[],
+): Promise<number> {
+  const row = await driver.getFirst<{ n: number }>(
+    `SELECT COUNT(*) AS n FROM ${table} WHERE ${where}`,
+    params,
+  );
+  return row?.n ?? 0;
+}
+
+/** 第 4 本内置示范书《关键对话（原书第2版）》。 */
+const GUAN_JIAN_DUI_HUA_ID = 'book-10-guan-jian-dui-hua';
+
+/** 按表统计《关键对话》落库规模（章节 / 段 / 卡 / 题 / 剧本 / 灵感）。 */
+async function countGuanJianDuihua(driver: SqliteDriver): Promise<{
+  readonly chapters: number;
+  readonly paragraphs: number;
+  readonly cards: number;
+  readonly questions: number;
+  readonly roleplayScenarios: number;
+  readonly inspirations: number;
+}> {
+  const paragraphs = await driver.getFirst<{ total: number | null }>(
+    'SELECT SUM(paragraph_count) AS total FROM chapters WHERE book_id = ?',
+    [GUAN_JIAN_DUI_HUA_ID],
+  );
+  return {
+    chapters: await countRowsWhere(driver, 'chapters', 'book_id = ?', [GUAN_JIAN_DUI_HUA_ID]),
+    paragraphs: paragraphs?.total ?? 0,
+    cards: await countRowsWhere(driver, 'knowledge_cards', 'book_id = ?', [GUAN_JIAN_DUI_HUA_ID]),
+    questions: await countRowsWhere(driver, 'questions', 'book_id = ?', [GUAN_JIAN_DUI_HUA_ID]),
+    roleplayScenarios: await countRowsWhere(driver, 'roleplay_scenarios', 'book_id = ?', [
+      GUAN_JIAN_DUI_HUA_ID,
+    ]),
+    inspirations: await countRowsWhere(driver, 'inspirations', 'book_id = ?', [GUAN_JIAN_DUI_HUA_ID]),
+  };
+}
+
+interface ReadingProgressRow {
+  readonly book_id: string;
+  readonly reset_epoch: number;
+  readonly furthest_reset_epoch: number;
+  readonly furthest_chapter_index: number;
+  readonly furthest_paragraph_index: number;
+  readonly resume_reset_epoch: number;
+  readonly resume_chapter_index: number;
+  readonly resume_paragraph_index: number;
+  readonly local_scroll_offset: number;
+  readonly updated_at_ms: number;
+}
+
+async function readProgressRow(
+  driver: SqliteDriver,
+  bookId: string,
+): Promise<ReadingProgressRow | null> {
+  return driver.getFirst<ReadingProgressRow>(
+    `SELECT book_id, reset_epoch, furthest_reset_epoch, furthest_chapter_index,
+            furthest_paragraph_index, resume_reset_epoch, resume_chapter_index,
+            resume_paragraph_index, local_scroll_offset, updated_at_ms
+       FROM reading_progress WHERE book_id = ?`,
+    [bookId],
+  );
+}
+
 async function expectSchemaVersion(driver: SqliteDriver, expected: number): Promise<void> {
   const row = await driver.getFirst<{ user_version: number }>('PRAGMA user_version;');
   expect(row?.user_version).toBe(expected);
@@ -41,8 +109,8 @@ describe('V1 迁移：建表 / 幂等 / 降级防护', () => {
     const driver = await openNodeSqliteTestDriver();
     try {
       const result = await runLocalMigrations(driver);
-      expect(result).toEqual({ fromVersion: 0, toVersion: 3, appliedVersions: [1, 2, 3] });
-      await expectSchemaVersion(driver, 3);
+      expect(result).toEqual({ fromVersion: 0, toVersion: 4, appliedVersions: [1, 2, 3, 4] });
+      await expectSchemaVersion(driver, 4);
 
       const names = await sqliteMasterTables(driver);
       for (const table of LOCAL_V1_TABLES) {
@@ -68,8 +136,8 @@ describe('V1 迁移：建表 / 幂等 / 降级防护', () => {
     try {
       await runLocalMigrations(driver);
       const second = await runLocalMigrations(driver);
-      expect(second).toEqual({ fromVersion: 3, toVersion: 3, appliedVersions: [] });
-      await expectSchemaVersion(driver, 3);
+      expect(second).toEqual({ fromVersion: 4, toVersion: 4, appliedVersions: [] });
+      await expectSchemaVersion(driver, 4);
     } finally {
       await driver.close();
     }
@@ -112,7 +180,7 @@ describe('V1 迁移：建表 / 幂等 / 降级防护', () => {
       const mode = await driver.getFirst<{ journal_mode: string }>('PRAGMA journal_mode;');
       expect(mode?.journal_mode.toLowerCase()).toBe('wal');
       const first = await runLocalMigrations(driver);
-      expect(first.appliedVersions).toEqual([1, 2, 3]);
+      expect(first.appliedVersions).toEqual([1, 2, 3, 4]);
       const second = await runLocalMigrations(driver);
       expect(second.appliedVersions).toEqual([]);
     } finally {
@@ -155,8 +223,8 @@ describe('V2 迁移：持久同步事件账本', () => {
       );
 
       const result = await runLocalMigrations(driver);
-      expect(result).toEqual({ fromVersion: 1, toVersion: 3, appliedVersions: [2, 3] });
-      await expectSchemaVersion(driver, 3);
+      expect(result).toEqual({ fromVersion: 1, toVersion: 4, appliedVersions: [2, 3, 4] });
+      await expectSchemaVersion(driver, 4);
 
       const rows = await driver.getAll<{
         readonly client_event_id: string;
@@ -232,8 +300,8 @@ describe('V2 迁移：持久同步事件账本', () => {
       );
 
       const result = await runLocalMigrations(driver);
-      expect(result).toEqual({ fromVersion: 1, toVersion: 3, appliedVersions: [2, 3] });
-      await expectSchemaVersion(driver, 3);
+      expect(result).toEqual({ fromVersion: 1, toVersion: 4, appliedVersions: [2, 3, 4] });
+      await expectSchemaVersion(driver, 4);
 
       // 保留「最后更新」的一条，旧行只软删，正文完整保留。
       const notes = await driver.getAll<{
@@ -314,25 +382,40 @@ describe('V2 迁移：持久同步事件账本', () => {
 });
 
 describe('冷启 bootstrapLocalDatabase：全链路 / 耗时 / 幂等', () => {
-  it('空库一次引导：全表 + install id + 3 本书包，耗时 < 3000ms', async () => {
+  it('空库一次引导：全表 + install id + 4 本书包，耗时 < 3000ms', async () => {
     const driver = await openNodeSqliteTestDriver();
     try {
       const snapshot = await bootstrapLocalDatabase(driver);
-      expect(snapshot.schemaVersion).toBe(3);
-      expect(snapshot.seededBookCount).toBe(3);
+      expect(snapshot.schemaVersion).toBe(4);
+      expect(snapshot.seededBookCount).toBe(4);
       expect(snapshot.seedRan).toBe(true);
       expect(snapshot.clientInstallId).toMatch(
         /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
       );
       expect(snapshot.elapsedMs).toBeLessThan(3000);
 
-      expect(await countRows(driver, 'books')).toBe(3);
-      expect(await countRows(driver, 'chapters')).toBeGreaterThanOrEqual(9);
-      expect(await countRows(driver, 'knowledge_cards')).toBeGreaterThanOrEqual(15);
-      expect(await countRows(driver, 'questions')).toBeGreaterThanOrEqual(26);
-      expect(await countRows(driver, 'inspirations')).toBeGreaterThanOrEqual(11);
-      expect(await countRows(driver, 'roleplay_scenarios')).toBeGreaterThanOrEqual(5);
-      expect(await countRows(driver, 'reading_progress')).toBe(3);
+      expect(await countRows(driver, 'books')).toBe(4);
+      expect(await countRows(driver, 'chapters')).toBe(24);
+      expect(await countRows(driver, 'knowledge_cards')).toBe(21);
+      expect(await countRows(driver, 'questions')).toBe(42);
+      expect(await countRows(driver, 'inspirations')).toBe(16);
+      expect(await countRows(driver, 'roleplay_scenarios')).toBe(8);
+      expect(await countRows(driver, 'reading_progress')).toBe(4);
+
+      // 《关键对话》按资产逐项落库：13 章 / 1556 段 / 4 卡 / 12 题 / 2 剧本 / 4 灵感。
+      expect(await countGuanJianDuihua(driver)).toEqual({
+        chapters: 13,
+        paragraphs: 1556,
+        cards: 4,
+        questions: 12,
+        roleplayScenarios: 2,
+        inspirations: 4,
+      });
+      const guanJianBook = await driver.getFirst<{ kind: string; pack_version: number }>(
+        'SELECT kind, pack_version FROM books WHERE pack_id = ?',
+        [GUAN_JIAN_DUI_HUA_ID],
+      );
+      expect(guanJianBook).toEqual({ kind: 'methodology', pack_version: 1 });
 
       // 三种题型都已在 questions 表里。
       const types = await driver.getAll<{ type: string }>(
@@ -344,7 +427,7 @@ describe('冷启 bootstrapLocalDatabase：全链路 / 耗时 / 幂等', () => {
         'true_false',
       ]);
 
-      // 题库/卡片/情景全部归属这 3 本书。
+      // 题库/卡片/情景全部归属这 4 本书。
       const packs = await driver.getAll<{ pack_id: string }>(
         'SELECT pack_id FROM books ORDER BY pack_id',
       );
@@ -355,7 +438,8 @@ describe('冷启 bootstrapLocalDatabase：全链路 / 耗时 / 幂等', () => {
         'SELECT last_server_seq FROM sync_cursor WHERE id = 1',
       );
       expect(cursor?.last_server_seq).toBe(0);
-      expect(await readAppMeta(driver, APP_META_KEYS.demoBooksSeedVersion)).toBe('v1');
+      expect(DEMO_BOOK_SEED_VERSION).toBe('v2');
+      expect(await readAppMeta(driver, APP_META_KEYS.demoBooksSeedVersion)).toBe('v2');
     } finally {
       await driver.close();
     }
@@ -374,16 +458,110 @@ describe('冷启 bootstrapLocalDatabase：全链路 / 耗时 / 幂等', () => {
       expect(second.clientInstallId).toBe(first.clientInstallId);
       expect(second.seededBookCount).toBe(0);
       expect(second.seedRan).toBe(false);
-      expect(second.schemaVersion).toBe(3);
-      expect(await countRows(driver, 'books')).toBe(3);
-      expect(await countRows(driver, 'chapters')).toBeGreaterThanOrEqual(9);
-      expect(await countRows(driver, 'questions')).toBeGreaterThanOrEqual(26);
+      expect(second.schemaVersion).toBe(4);
+      expect(await countRows(driver, 'books')).toBe(4);
+      expect(await countRows(driver, 'chapters')).toBe(24);
+      expect(await countRows(driver, 'questions')).toBe(42);
 
       // 快速幂等跳过：books 行连 updated_at_ms 都没被碰。
       const secondBookRows = await driver.getAll<{ id: string; updated_at_ms: number }>(
         'SELECT id, updated_at_ms FROM books ORDER BY id',
       );
       expect(secondBookRows).toEqual(firstBookRows);
+    } finally {
+      await driver.close();
+    }
+  });
+
+  it('v1 老设备升级到 v2：只增量导入《关键对话》，旧 3 本 unchanged 且阅读进度不被覆盖', async () => {
+    const driver = await openNodeSqliteTestDriver();
+    try {
+      // 模拟 v1 老库：迁移完成 + 已预置旧 3 本示范书 + 种子版本停在 v1。
+      await runLocalMigrations(driver);
+      const oldPacks = DEMO_BOOK_PACKS.slice(0, 3);
+      expect(oldPacks).toHaveLength(3);
+      for (const pack of oldPacks) {
+        const result = await upsertBookPack(driver, pack, {
+          sourceType: 'demo_pack',
+          nowMs: 1000,
+        });
+        expect(result.action).toBe('inserted');
+      }
+      await writeAppMeta(driver, APP_META_KEYS.clientInstallId, 'old-install-id', 1000);
+      await writeAppMeta(driver, APP_META_KEYS.demoBooksSeedVersion, 'v1', 1000);
+
+      // 老设备上已有阅读进度（含重置纪元与滚动偏移），升级不能覆盖。
+      await driver.run(
+        `UPDATE reading_progress
+            SET reset_epoch = 4, furthest_reset_epoch = 4,
+                furthest_chapter_index = 2, furthest_paragraph_index = 7,
+                resume_reset_epoch = 4, resume_chapter_index = 1, resume_paragraph_index = 3,
+                local_scroll_offset = 123.5, updated_at_ms = 4321
+          WHERE book_id = 'demo-shan-yue-ji'`,
+      );
+      const oldProgressBefore = await readProgressRow(driver, 'demo-shan-yue-ji');
+      expect(oldProgressBefore?.resume_chapter_index).toBe(1);
+      expect(oldProgressBefore?.local_scroll_offset).toBe(123.5);
+      const oldBooksBefore = await driver.getAll<{ id: string; updated_at_ms: number }>(
+        `SELECT id, updated_at_ms FROM books
+          WHERE pack_id IN ('demo-shan-yue-ji', 'demo-bei-ying', 'demo-active-reading')
+          ORDER BY id`,
+      );
+
+      // 旧 3 本单独重放必须是 `unchanged`（同版本同哈希快路径）。
+      for (const pack of oldPacks) {
+        const replay = await upsertBookPack(driver, pack, {
+          sourceType: 'demo_pack',
+          nowMs: 2000,
+        });
+        expect(replay.action).toBe('unchanged');
+      }
+      expect(await countRowsWhere(driver, 'books', 'pack_id = ?', [GUAN_JIAN_DUI_HUA_ID])).toBe(0);
+      expect(await countRows(driver, 'reading_progress')).toBe(3);
+      expect(await readAppMeta(driver, APP_META_KEYS.demoBooksSeedVersion)).toBe('v1');
+
+      // 冷启：种子版本从 v1 升到 v2，只增量导入《关键对话》。
+      const snapshot = await bootstrapLocalDatabase(driver);
+      expect(snapshot.schemaVersion).toBe(4);
+      expect(snapshot.seedRan).toBe(true);
+      expect(snapshot.seededBookCount).toBe(1);
+      expect(snapshot.clientInstallId).toBe('old-install-id');
+      expect(await readAppMeta(driver, APP_META_KEYS.demoBooksSeedVersion)).toBe('v2');
+      expect(await countRows(driver, 'books')).toBe(4);
+
+      const packIds = await driver.getAll<{ pack_id: string }>(
+        'SELECT pack_id FROM books ORDER BY pack_id',
+      );
+      expect(packIds.map((row) => row.pack_id)).toEqual([...DEMO_BOOK_PACK_IDS].sort());
+
+      // 旧 3 本全部走 unchanged：books.updated_at_ms 原封未动。
+      const oldBooksAfter = await driver.getAll<{ id: string; updated_at_ms: number }>(
+        `SELECT id, updated_at_ms FROM books
+          WHERE pack_id IN ('demo-shan-yue-ji', 'demo-bei-ying', 'demo-active-reading')
+          ORDER BY id`,
+      );
+      expect(oldBooksAfter).toEqual(oldBooksBefore);
+
+      // 已有阅读进度原样保留；只在《关键对话》上新增一行进度。
+      expect(await countRows(driver, 'reading_progress')).toBe(4);
+      expect(await readProgressRow(driver, 'demo-shan-yue-ji')).toEqual(oldProgressBefore);
+
+      // 新增的只有《关键对话》：13 章 / 1556 段 / 4 卡 / 12 题 / 2 剧本 / 4 灵感。
+      expect(await countGuanJianDuihua(driver)).toEqual({
+        chapters: 13,
+        paragraphs: 1556,
+        cards: 4,
+        questions: 12,
+        roleplayScenarios: 2,
+        inspirations: 4,
+      });
+
+      // 升级后再次冷启：种子版本已是最新，完全幂等。
+      const second = await bootstrapLocalDatabase(driver);
+      expect(second.seedRan).toBe(false);
+      expect(second.seededBookCount).toBe(0);
+      expect(await countRows(driver, 'books')).toBe(4);
+      expect(await countRows(driver, 'reading_progress')).toBe(4);
     } finally {
       await driver.close();
     }

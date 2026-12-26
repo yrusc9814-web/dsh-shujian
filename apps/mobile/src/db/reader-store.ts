@@ -21,7 +21,12 @@ import {
   mergeReadingResume,
 } from '@glint/core';
 
-import { getReaderPreferences, setReaderPreferences, type ReaderPreferences } from './app-meta';
+import {
+  getReaderPreferences,
+  setReaderPreferences,
+  type ReaderFontFamily,
+  type ReaderPreferences,
+} from './app-meta';
 import type { SqliteDriver, SqliteTransactionExecutor } from './driver';
 import { executeAtomicSyncWrite } from './outbox';
 
@@ -44,6 +49,10 @@ export interface ReaderProgressState {
   readonly resume: ReaderAnchor;
   /** 本机像素滚动偏移（切后台 / 退出时落盘）。 */
   readonly localScrollOffset: number;
+  /** 本机字符偏移（纯本机翻页恢复用，非负整数）。 */
+  readonly localCharOffset: number;
+  /** 本机锚点对应的正文内容哈希（纯本机翻页恢复用）。 */
+  readonly localAnchorContentHash: string | null;
   readonly updatedAtMs: number;
 }
 
@@ -86,6 +95,24 @@ export interface SaveReaderProgressInput {
    * 整笔跳过（不得把 reset 之后的进度写回旧位置）。缺省表示按当前轮次写入。
    */
   readonly resetEpoch?: number;
+  /**
+   * 分离推进的 `furthest` 锚点（VAN-320-3A）。
+   *
+   * 传入时：`resume` 仍用本次 `chapterIndex/paragraphIndex` 合并，
+   * `furthest` 用本对象与当前 `furthest` 做只进不退合并；
+   * 缺省时保持旧行为——`furthest` 也用本次 `chapterIndex/paragraphIndex`。
+   */
+  readonly furthestAnchor?: {
+    readonly chapterIndex: number;
+    readonly paragraphIndex: number;
+  };
+  /** 本机字符偏移；缺省沿用库内当前值，非法/NaN/负数安全归 0。 */
+  readonly localCharOffset?: number;
+  /**
+   * 本机锚点正文哈希；缺省沿用库内当前值，`null` 或空串清零为 null。
+   * 纯本机列变化绝不触发任何云同步事件。
+   */
+  readonly localAnchorContentHash?: string | null;
   readonly nowMs?: number;
 }
 
@@ -97,6 +124,8 @@ export interface SaveReaderProgressResult {
   readonly resume: ReaderAnchor;
   readonly furthest: ReaderAnchor;
   readonly localScrollOffset: number;
+  readonly localCharOffset: number;
+  readonly localAnchorContentHash: string | null;
   readonly queuedResume: boolean;
   readonly queuedFurthest: boolean;
 }
@@ -162,6 +191,8 @@ interface ProgressReadRow {
   readonly resume_chapter_index: number;
   readonly resume_paragraph_index: number;
   readonly local_scroll_offset: number;
+  readonly local_char_offset: number;
+  readonly local_anchor_content_hash: string | null;
   readonly updated_at_ms: number;
 }
 
@@ -175,7 +206,7 @@ interface DailyReadingRow {
 const PROGRESS_COLUMNS = `book_id, reset_epoch,
   furthest_reset_epoch, furthest_chapter_index, furthest_paragraph_index,
   resume_reset_epoch, resume_chapter_index, resume_paragraph_index,
-  local_scroll_offset, updated_at_ms`;
+  local_scroll_offset, local_char_offset, local_anchor_content_hash, updated_at_ms`;
 
 /** 章节列。 */
 const CHAPTER_COLUMNS = `id, chapter_index, title, paragraphs_json,
@@ -212,6 +243,16 @@ function normalizeScrollOffset(value: number): number {
     return 0;
   }
   return Math.max(0, Math.round(value * 1000) / 1000);
+}
+
+/** 本机字符偏移归一化为非负整数；非法 / NaN / 负数安全归 0。 */
+function normalizeCharOffset(value: number): number {
+  return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0;
+}
+
+/** 本机锚点正文哈希归一化：仅接受非空字符串，空串 / 非字符串归 null。 */
+function normalizeAnchorContentHash(value: unknown): string | null {
+  return typeof value === 'string' && value.length > 0 ? value : null;
 }
 
 /** 解析 `paragraphs_json`：非数组 / 损坏值一律回落空数组，绝不让 UI 崩溃。 */
@@ -251,6 +292,8 @@ function toProgressState(row: ProgressReadRow | null): ReaderProgressState {
       furthest: { resetEpoch: 0, chapterIndex: 0, paragraphIndex: 0 },
       resume: { resetEpoch: 0, chapterIndex: 0, paragraphIndex: 0 },
       localScrollOffset: 0,
+      localCharOffset: 0,
+      localAnchorContentHash: null,
       updatedAtMs: 0,
     };
   }
@@ -267,6 +310,8 @@ function toProgressState(row: ProgressReadRow | null): ReaderProgressState {
       paragraphIndex: Math.max(0, Math.floor(row.resume_paragraph_index)),
     },
     localScrollOffset: normalizeScrollOffset(row.local_scroll_offset),
+    localCharOffset: normalizeCharOffset(row.local_char_offset),
+    localAnchorContentHash: normalizeAnchorContentHash(row.local_anchor_content_hash),
     updatedAtMs: row.updated_at_ms,
   };
 }
@@ -291,6 +336,8 @@ async function upsertProgress(
     readonly furthest: ReaderAnchor;
     readonly resume: ReaderAnchor;
     readonly localScrollOffset: number;
+    readonly localCharOffset: number;
+    readonly localAnchorContentHash: string | null;
     readonly nowMs: number;
   },
 ): Promise<void> {
@@ -299,8 +346,8 @@ async function upsertProgress(
        book_id, reset_epoch,
        furthest_reset_epoch, furthest_chapter_index, furthest_paragraph_index,
        resume_reset_epoch, resume_chapter_index, resume_paragraph_index,
-       local_scroll_offset, updated_at_ms
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       local_scroll_offset, local_char_offset, local_anchor_content_hash, updated_at_ms
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(book_id) DO UPDATE SET
        reset_epoch = excluded.reset_epoch,
        furthest_reset_epoch = excluded.furthest_reset_epoch,
@@ -310,6 +357,8 @@ async function upsertProgress(
        resume_chapter_index = excluded.resume_chapter_index,
        resume_paragraph_index = excluded.resume_paragraph_index,
        local_scroll_offset = excluded.local_scroll_offset,
+       local_char_offset = excluded.local_char_offset,
+       local_anchor_content_hash = excluded.local_anchor_content_hash,
        updated_at_ms = excluded.updated_at_ms`,
     [
       input.bookId,
@@ -321,6 +370,8 @@ async function upsertProgress(
       input.resume.chapterIndex,
       input.resume.paragraphIndex,
       input.localScrollOffset,
+      input.localCharOffset,
+      input.localAnchorContentHash,
       input.nowMs,
     ],
   );
@@ -382,34 +433,46 @@ export async function loadReaderSession(
 }
 
 /**
- * 写出阅读器偏好（纸色 / 字号），返回落库后的完整偏好。
+ * 写出阅读器偏好（纸色 / 字号 / 字体 / 翻页模式），返回落库后的完整偏好。
  *
  * 只是 `setReaderPreferences` 的语义化包装：阅读器 UI 通过本模块统一访问偏好，
  * 不直接依赖 `app-meta` 的内部实现。
  */
 export async function saveReaderPreferences(
   driver: SqliteDriver,
-  patch: { readonly paperTheme?: ReaderPreferences['paperTheme']; readonly fontSize?: number },
+  patch: {
+    readonly paperTheme?: ReaderPreferences['paperTheme'];
+    readonly fontSize?: number;
+    readonly fontFamily?: ReaderFontFamily;
+    readonly turnMode?: ReaderPreferences['turnMode'];
+  },
   nowMs: number = Date.now(),
 ): Promise<ReaderPreferences> {
   return setReaderPreferences(driver, patch, nowMs);
 }
 
 /* ------------------------------------------------------------------ */
+/* 字体偏好（VAN-319）                                                 */
+/* ------------------------------------------------------------------ */
+
+/** 阅读器字体类型（re-export；注册表与增删函数由 `../db` 统一出口提供）。 */
+export type { ReaderFontFamily, ReaderCustomFont } from './app-meta';
+
+/* ------------------------------------------------------------------ */
 /* 双进度锚点保存                                                     */
 /* ------------------------------------------------------------------ */
 
 /**
- * 保存阅读进度（章节 / 段落 / 本机滚动偏移）。
+ * 保存阅读进度（章节 / 段落 / 本机滚动偏移 / 本机字符锚点）。
  *
  * 规则：
  * - `mode === 'evidence_preview'` 直接跳过：不改 `reading_progress`、不推高
  *   `furthest`、不改 `resume`、不入队任何同步事件；
  * - 同一轮次内 `resume` 采纳最新位置（可回翻），`furthest` 取字典序最大（只进不退）；
- * - 只要 `(resetEpoch, chapterIndex, paragraphIndex)` 真实变化，就**无条件**在
- *   同一事务内入队对应事件（M-01：已移除调用方可关闭事件入队的旁路开关，避免
- *   「本地进度已变、云端永远学不到」的静默数据割裂）；
- * - 纯像素滚动只更新 `local_scroll_offset` 与 `updated_at_ms`，不发任何事件；
+ *   传入 `furthestAnchor` 时，`furthest` 按该锚点独立合并，可与 `resume` 分离推进；
+ * - 仅当 `resume` 锚点实际变化才入队 `reading_progress_resume`；
+ *   仅当 `furthest` 严格前进才入队 `reading_progress_furthest`；
+ * - 纯像素滚动 / 字符偏移 / 锚点哈希只更新本机列与 `updated_at_ms`，绝不发任何事件；
  * - 所有写入与事件入队在同一笔事务内完成。
  */
 export async function saveReaderProgress(
@@ -420,6 +483,27 @@ export async function saveReaderProgress(
   const chapterIndex = requireNonNegativeInt(input.chapterIndex, 'chapterIndex');
   const paragraphIndex = requireNonNegativeInt(input.paragraphIndex, 'paragraphIndex');
   const localScrollOffset = normalizeScrollOffset(input.localScrollOffset);
+  const localCharOffsetInput =
+    input.localCharOffset === undefined
+      ? undefined
+      : normalizeCharOffset(input.localCharOffset);
+  const localAnchorHashInput =
+    input.localAnchorContentHash === undefined
+      ? undefined
+      : normalizeAnchorContentHash(input.localAnchorContentHash);
+  const furthestAnchor =
+    input.furthestAnchor === undefined
+      ? undefined
+      : {
+          chapterIndex: requireNonNegativeInt(
+            input.furthestAnchor.chapterIndex,
+            'furthestAnchor.chapterIndex',
+          ),
+          paragraphIndex: requireNonNegativeInt(
+            input.furthestAnchor.paragraphIndex,
+            'furthestAnchor.paragraphIndex',
+          ),
+        };
   if (input.resetEpoch !== undefined) {
     requireNonNegativeInt(input.resetEpoch, 'resetEpoch');
   }
@@ -436,6 +520,8 @@ export async function saveReaderProgress(
       resume: current.resume,
       furthest: current.furthest,
       localScrollOffset: current.localScrollOffset,
+      localCharOffset: current.localCharOffset,
+      localAnchorContentHash: current.localAnchorContentHash,
       queuedResume: false,
       queuedFurthest: false,
     };
@@ -444,16 +530,21 @@ export async function saveReaderProgress(
   return executeAtomicSyncWrite(
     driver,
     async ({ tx, enqueueSyncEvent, nowMs }) => {
-      const row = await readProgressRow(tx, input.bookId);
-      const current = toProgressState(row);
-      // 旧轮次残余写入（例如 reset 之前排队的后台 flush）：整笔跳过，绝不把进度写回旧位置。
-      if (input.resetEpoch !== undefined && input.resetEpoch < current.resetEpoch) {
+      const book = await tx.getFirst<{ active: number }>(
+        'SELECT 1 AS active FROM books WHERE id = ? AND archived = 0',
+        [input.bookId],
+      );
+      const current = toProgressState(await readProgressRow(tx, input.bookId));
+      // 删除或重置前排队的后台 flush 可能迟到，仍返回库中已有的进度。
+      if (book === null || (input.resetEpoch !== undefined && input.resetEpoch < current.resetEpoch)) {
         return {
           applied: false,
           resetEpoch: current.resetEpoch,
           resume: current.resume,
           furthest: current.furthest,
           localScrollOffset: current.localScrollOffset,
+          localCharOffset: current.localCharOffset,
+          localAnchorContentHash: current.localAnchorContentHash,
           queuedResume: false,
           queuedFurthest: false,
         };
@@ -468,15 +559,28 @@ export async function saveReaderProgress(
         { ...current.resume, resetEpoch: current.resume.resetEpoch },
         incoming,
       );
+      const furthestIncoming: ReaderAnchor =
+        furthestAnchor === undefined
+          ? incoming
+          : {
+              resetEpoch: epoch,
+              chapterIndex: furthestAnchor.chapterIndex,
+              paragraphIndex: furthestAnchor.paragraphIndex,
+            };
       const nextFurthest = mergeReadingFurthest(
         { ...current.furthest, resetEpoch: current.furthest.resetEpoch },
-        incoming,
+        furthestIncoming,
       );
       const resumeChanged = !sameAnchor(nextResume, current.resume);
       const furthestAdvanced = compareAnchors(nextFurthest, current.furthest) > 0;
       // 未变化的锚点沿用旧值，避免把「被拒绝的旧轮次」原样写回去。
       const resume = resumeChanged ? nextResume : current.resume;
       const furthest = furthestAdvanced ? nextFurthest : current.furthest;
+      // 本机列缺省沿用当前值；纯本机变化不触发任何云事件。
+      const localCharOffset =
+        localCharOffsetInput === undefined ? current.localCharOffset : localCharOffsetInput;
+      const localAnchorContentHash =
+        localAnchorHashInput === undefined ? current.localAnchorContentHash : localAnchorHashInput;
 
       await upsertProgress(tx, {
         bookId: input.bookId,
@@ -484,6 +588,8 @@ export async function saveReaderProgress(
         furthest,
         resume,
         localScrollOffset,
+        localCharOffset,
+        localAnchorContentHash,
         nowMs,
       });
 
@@ -522,6 +628,8 @@ export async function saveReaderProgress(
         resume,
         furthest,
         localScrollOffset,
+        localCharOffset,
+        localAnchorContentHash,
         queuedResume,
         queuedFurthest,
       };
@@ -548,8 +656,16 @@ export async function resetReaderProgress(
   return executeAtomicSyncWrite(
     driver,
     async ({ tx, enqueueSyncEvent, nowMs }) => {
+      const book = await tx.getFirst<{ active: number }>(
+        'SELECT 1 AS active FROM books WHERE id = ? AND archived = 0',
+        [input.bookId],
+      );
       const row = await readProgressRow(tx, input.bookId);
-      const nextEpoch = (row === null ? 0 : Math.max(0, Math.floor(row.reset_epoch))) + 1;
+      const currentEpoch = row === null ? 0 : Math.max(0, Math.floor(row.reset_epoch));
+      if (book === null) {
+        return { resetEpoch: currentEpoch, updatedAtMs: row?.updated_at_ms ?? 0 };
+      }
+      const nextEpoch = currentEpoch + 1;
       const origin: ReaderAnchor = {
         resetEpoch: nextEpoch,
         chapterIndex: 0,
@@ -561,6 +677,8 @@ export async function resetReaderProgress(
         furthest: origin,
         resume: origin,
         localScrollOffset: 0,
+        localCharOffset: 0,
+        localAnchorContentHash: null,
         nowMs,
       });
       await enqueueSyncEvent({

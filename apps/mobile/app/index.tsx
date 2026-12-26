@@ -73,7 +73,7 @@ import {
   withBookDetail,
 } from '../src/library/view-model';
 import { getErrorCopy } from '@glint/core';
-import type { LibraryBookSummary } from '../src/db/library-store';
+import type { BookRemovalPreview, LibraryBookSummary } from '../src/db';
 import {
   BaizeTabBar,
   BookDetailContent,
@@ -486,6 +486,8 @@ function BookDetailOverlay({
   onPaperThemeChange,
   onSelectChapter,
   onRequestPack,
+  onPreviewBookRemoval,
+  onDeleteBook,
 }: {
   readonly book: BookDetailItem;
   readonly onClose: () => void;
@@ -494,9 +496,36 @@ function BookDetailOverlay({
   readonly onPaperThemeChange: (key: ReaderPaperKey) => void;
   readonly onSelectChapter?: (book: BookDetailItem, chapterIndex: number) => void;
   readonly onRequestPack?: (book: BookDetailItem) => void;
+  readonly onPreviewBookRemoval: (bookId: string) => Promise<BookRemovalPreview | null>;
+  readonly onDeleteBook: (preview: BookRemovalPreview, options: { unshareClubHighlights?: boolean }) => Promise<boolean>;
 }): React.JSX.Element {
   const opacity = useSharedValue(0);
   const closingRef = useRef(false);
+  const removingRef = useRef(false);
+  const removalPreviewRef = useRef<BookRemovalPreview | null>(null);
+  const previewRemoval = useCallback(async () => {
+    if (closingRef.current) {
+      return null;
+    }
+    const preview = await onPreviewBookRemoval(book.bookId);
+    if (closingRef.current) {
+      return null;
+    }
+    removalPreviewRef.current = preview;
+    return preview;
+  }, [book.bookId, onPreviewBookRemoval]);
+  const confirmRemoval = useCallback(async (options: { unshareClubHighlights?: boolean }) => {
+    const preview = removalPreviewRef.current;
+    if (closingRef.current || removingRef.current || preview?.bookId !== book.bookId) {
+      return false;
+    }
+    removingRef.current = true;
+    try {
+      return await onDeleteBook(preview, options);
+    } finally {
+      removingRef.current = false;
+    }
+  }, [book.bookId, onDeleteBook]);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
     opacity.value = withTiming(1, { duration: 180 });
@@ -507,7 +536,7 @@ function BookDetailOverlay({
     };
   }, [opacity]);
   const close = useCallback(() => {
-    if (closingRef.current) {
+    if (closingRef.current || removingRef.current) {
       return;
     }
     closingRef.current = true;
@@ -533,6 +562,8 @@ function BookDetailOverlay({
         onPaperThemeChange={onPaperThemeChange}
         onSelectChapter={onSelectChapter}
         onRequestPack={onRequestPack}
+        onPreviewBookRemoval={previewRemoval}
+        onDeleteBook={confirmRemoval}
       />
     </Animated.View>
   );
@@ -581,14 +612,15 @@ export default function ShowcaseScreen(): React.JSX.Element {
    * M-15：书库内容真的变更（导入 / 升级 / 绑定题包 / 粘贴长文成功）后，立即让
    * 今日页重读快照、训练页重读目录 —— 新内容绝不等下次手动下拉才出现。
    */
+  const [favoritesCatalogVersion, setFavoritesCatalogVersion] = useState(0);
   const handleCatalogChanged = useCallback(() => {
     setTodayRefreshToken((previous) => previous + 1);
+    setFavoritesCatalogVersion((previous) => previous + 1);
     void practiceRef.current?.refreshCatalog();
   }, []);
   // 真实 SQLite 藏书 + 统一导入编排（非阻塞、可取消）。
   const library = useLibrary({ onCatalogChanged: handleCatalogChanged });
-  /** 详情页题包绑定进行中（用于防止重复点按与展示胶囊）。 */
-  const [packBinding, setPackBinding] = useState(false);
+  const detailMutationRef = useRef<'binding' | 'removing' | null>(null);
   /**
    * 训练页「直接刷题」进站请求：单书详情页按 bookId 指定作用域；
    * token 每次递增，保证同一本书重复进入也会重新对齐。
@@ -852,6 +884,9 @@ export default function ShowcaseScreen(): React.JSX.Element {
   // 章节点击：接通真实阅读器，直接打开第 k 章章首。
   const handleSelectChapter = useCallback(
     (book: BookDetailItem, chapterIndex: number) => {
+      if (detailMutationRef.current === 'removing') {
+        return;
+      }
       void openReader(book.bookId, { kind: 'chapter', chapterIndex });
     },
     [openReader],
@@ -860,39 +895,42 @@ export default function ShowcaseScreen(): React.JSX.Element {
   // 详情页「绑定题包 / 更新题包」：调起 `.glint.json` 选择并直接绑定到这本书。
   const handleRequestPack = useCallback(
     (book: BookDetailItem) => {
-      if (packBinding) {
+      if (detailMutationRef.current !== null) {
         return;
       }
+      detailMutationRef.current = 'binding';
       void (async () => {
-        const picked = await pickImportFile('pack');
-        if (picked.kind === 'cancelled') {
-          return;
-        }
-        if (picked.kind === 'too_large') {
-          showPillToast({ message: getErrorCopy('import.file_too_large').message, kind: 'poke' });
-          return;
-        }
-        // N-05：文件流读取失败同样温和提示，绝不留下未捕获拒绝。
-        if (picked.kind === 'read_failed') {
-          showPillToast({ message: getErrorCopy('import.corrupted_file').message, kind: 'poke' });
-          return;
-        }
-        setPackBinding(true);
-        await library.importPackBytesForBook(book.bookId, {
-          fileName: picked.fileName,
-          bytes: picked.bytes,
-        });
-        setPackBinding(false);
-        // 绑定完成后补齐详情（题目数 / 知识卡数即时更新）。
-        const detail = await library.readBookDetail(book.bookId);
-        if (detail !== null) {
-          setDetailBook((previous) =>
-            previous !== null && previous.bookId === detail.id ? withBookDetail(detail) : previous,
-          );
+        try {
+          const picked = await pickImportFile('pack');
+          if (picked.kind === 'cancelled') {
+            return;
+          }
+          if (picked.kind === 'too_large') {
+            showPillToast({ message: getErrorCopy('import.file_too_large').message, kind: 'poke' });
+            return;
+          }
+          if (picked.kind === 'read_failed') {
+            showPillToast({ message: getErrorCopy('import.corrupted_file').message, kind: 'poke' });
+            return;
+          }
+          await library.importPackBytesForBook(book.bookId, {
+            fileName: picked.fileName,
+            bytes: picked.bytes,
+          });
+          const detail = await library.readBookDetail(book.bookId);
+          if (detail !== null) {
+            setDetailBook((previous) =>
+              previous !== null && previous.bookId === detail.id ? withBookDetail(detail) : previous,
+            );
+          }
+        } catch {
+          showPillToast({ message: '题包暂时无法导入，请稍后再试', kind: 'poke' });
+        } finally {
+          detailMutationRef.current = null;
         }
       })();
     },
-    [library, packBinding],
+    [library],
   );
 
   useEffect(() => {
@@ -927,18 +965,27 @@ export default function ShowcaseScreen(): React.JSX.Element {
   const tabBarVariant = activeTab === 'club' && clubWelcome ? 'dark' : 'light';
 
   const handleCloseDetail = useCallback(() => {
-    setDetailBook(null);
+    if (detailMutationRef.current !== 'removing') {
+      detailBookRef.current = null;
+      setDetailBook(null);
+    }
   }, []);
 
   /** 详情页「继续阅读」：真正打开阅读器并落到上次续读位置。 */
   const handleStartReading = useCallback(
     (book: BookDetailItem) => {
+      if (detailMutationRef.current === 'removing') {
+        return;
+      }
       void openReader(book.bookId, { kind: 'continue' });
     },
     [openReader],
   );
 
   const handleStartPractice = useCallback((book: BookDetailItem) => {
+    if (detailMutationRef.current === 'removing') {
+      return;
+    }
     // 单书详情「直接刷题」：按该 bookId 打开训练页并切到问答模式；
     // token 递增确保同一本书重复进入也会重新对齐作用域与组卷。
     setDetailBook(null);
@@ -1019,6 +1066,57 @@ export default function ShowcaseScreen(): React.JSX.Element {
       setClubWelcome(false);
     }
   }, []);
+
+  const handlePreviewBookRemoval = useCallback(async (bookId: string) => {
+    try {
+      const preview = await library.previewBookRemoval(bookId);
+      if (preview === null) {
+        showPillToast({ message: '这本书已不在书架上', kind: 'poke' });
+      }
+      return preview;
+    } catch {
+      showPillToast({ message: '暂时无法读取书籍信息，请稍后再试', kind: 'poke' });
+      return null;
+    }
+  }, [library]);
+
+  const handleDeleteBook = useCallback(async (
+    preview: BookRemovalPreview,
+    options: { unshareClubHighlights?: boolean },
+  ): Promise<boolean> => {
+    if (detailBookRef.current?.bookId !== preview.bookId || detailMutationRef.current !== null) {
+      showPillToast({ message: '书籍操作正在进行，请稍后再试', kind: 'poke' });
+      return false;
+    }
+    detailMutationRef.current = 'removing';
+    try {
+      const current = await library.previewBookRemoval(preview.bookId);
+      if (current === null || current.mode !== preview.mode || current.packId !== preview.packId ||
+          current.highlightCount !== preview.highlightCount ||
+          current.sharedHighlightCount !== preview.sharedHighlightCount) {
+        showPillToast({ message: '书籍状态已变化，请重新确认', kind: 'poke' });
+        return false;
+      }
+      const { deleted } = await library.deleteBook(preview.bookId, options);
+      if (!deleted) {
+        showPillToast({ message: '这本书已不在书架上', kind: 'poke' });
+        return false;
+      }
+      detailBookRef.current = null;
+      setDetailBook(null);
+      handleSelectTab('library');
+      showPillToast({
+        message: preview.mode === 'permanent' ? '已永久删除这本书' : '已从本机移除这本书',
+        kind: 'checkin',
+      });
+      return true;
+    } catch {
+      showPillToast({ message: '暂时无法移除这本书，请稍后再试', kind: 'poke' });
+      return false;
+    } finally {
+      detailMutationRef.current = null;
+    }
+  }, [handleSelectTab, library]);
 
   const handleToggleUnread = useCallback(() => {
     setClubUnread((previous) => !previous);
@@ -1239,9 +1337,7 @@ export default function ShowcaseScreen(): React.JSX.Element {
       exitReader: () => {
         readerRef.current?.requestExit();
       },
-      closeBookDetail: () => {
-        setDetailBook(null);
-      },
+      closeBookDetail: handleCloseDetail,
       backToTodayTab: () => {
         setActiveTab('today');
       },
@@ -1435,6 +1531,7 @@ export default function ShowcaseScreen(): React.JSX.Element {
         {/* 详情覆盖层盖住整页含底栏；抽屉仍在其上层。 */}
         {detailBook === null ? null : (
           <BookDetailOverlay
+            key={detailBook.bookId}
             book={detailBook}
             onClose={handleCloseDetail}
             onStartReading={handleStartReading}
@@ -1442,6 +1539,8 @@ export default function ShowcaseScreen(): React.JSX.Element {
             onPaperThemeChange={handlePaperThemeChange}
             onSelectChapter={handleSelectChapter}
             onRequestPack={handleRequestPack}
+            onPreviewBookRemoval={handlePreviewBookRemoval}
+            onDeleteBook={handleDeleteBook}
           />
         )}
         {/* 收藏金句本覆盖层：挂载在阅读器之前，因此「跳原文查阅」打开的阅读器天然盖住它。
@@ -1450,6 +1549,7 @@ export default function ShowcaseScreen(): React.JSX.Element {
         {favoritesOpen ? (
           <View collapsable={false} style={[StyleSheet.absoluteFill, styles.favoritesLayer]}>
             <FavoriteQuotesOverlay
+              key={favoritesCatalogVersion}
               onClose={handleCloseFavorites}
               onOpenSource={(target) => {
                 void openReader(target.bookId, {

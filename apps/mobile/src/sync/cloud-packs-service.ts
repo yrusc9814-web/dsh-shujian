@@ -8,13 +8,13 @@
  * - 401 清 Token 只清安全存储，绝不动 SQLite 学习数据；
  * - 避免循环依赖：本文件可导入 club-session-service，反向绝不导入。
  */
-import { getErrorCopy, parseAndNormalizeBookPack, ERROR_CODES, type ErrorCode } from '@glint/core';
+import { getErrorCopy, parseAndNormalizeBookPack, ERROR_CODES, type BookPack, type ErrorCode } from '@glint/core';
 
 import type { SqliteDriver } from '../db/driver';
-import {
-  upsertBookPack,
-  type BookPackUpsertAction,
-  type BookPackUpsertSummary,
+import { importGlintJsonPack } from '../db/book-importer';
+import type {
+  BookPackUpsertAction,
+  BookPackUpsertSummary,
 } from '../db/book-pack-store';
 import type { SecretKeyValueStore } from '../ai/ai-config-store';
 import {
@@ -232,7 +232,11 @@ export async function fetchCloudPackManifest(
 }
 
 /**
- * 下载云端书包并入库（单事务三态升级，历史进度 / 批注无损）。
+ * 下载云端书包并入库（T-VAN-318 统一纯题包分流，历史进度 / 批注无损）。
+ *
+ * 完整书包与纯题包共用 `importGlintJsonPack` 的分流规则：
+ * - 完整书包 → `upsertBookPack` 三态升级（单事务 + 延迟重放）；
+ * - 纯题包 → 统一 bind 分流（保护活跃本地正文，书包壳自动复活）。
  *
  * 失败一律返回温和错误，绝不抛错、绝不留半本书。
  */
@@ -319,10 +323,12 @@ export async function downloadAndApplyCloudPack(
   // 严格校验 + 归一化（Zod）。
   let packIdFromPack: string;
   let title: string;
+  let normalizedPack: BookPack | null = null;
   try {
     const parsed = parseAndNormalizeBookPack(raw);
     packIdFromPack = parsed.pack.packId;
     title = parsed.pack.book.title;
+    normalizedPack = parsed.pack;
   } catch {
     return {
       ok: false,
@@ -344,12 +350,62 @@ export async function downloadAndApplyCloudPack(
     };
   }
 
-  // 入库：复用既有单事务三态升级（含 replayDeferredBookStates）。
+  // 入库（T-VAN-318 统一分流）：与 JSON 导入共用 `importGlintJsonPack`——
+  // 完整书包走 `upsertBookPack` 三态升级；纯题包走统一 bind 分流
+  //（保护活跃本地正文，归档旧壳历史由 bind 迁移）。
   try {
-    const result = await upsertBookPack(driver, raw, {
-      sourceType: 'book_pack',
+    const outcome = await importGlintJsonPack(driver, raw, {
       ...(options?.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
     });
+    if (outcome.kind === 'needs_binding') {
+      // 云端下载没有「选择绑定目标」的交互：纯题包且无法自动定位目标时
+      // 按下载失败温和返回，原有数据不受影响。
+      return {
+        ok: false,
+        kind: 'invalid_response',
+        status: 200,
+        errorCode: 'import.pack_id_mismatch',
+        message: '这个题包无法自动匹配到书房里的书，请在书房内导入并选择目标书籍',
+        lockedUntilMs: null,
+      };
+    }
+    let result: {
+      readonly bookId: string;
+      readonly packId: string;
+      readonly packVersion: number;
+      readonly action: BookPackUpsertAction;
+      readonly summary: BookPackUpsertSummary;
+    };
+    if (outcome.kind === 'upserted') {
+      // 完整书包 / 独立题包：透传 upsertBookPack 的真实落库摘要。
+      result = {
+        bookId: outcome.bookId,
+        packId: outcome.packId,
+        packVersion: outcome.packVersion,
+        action: outcome.action,
+        summary: outcome.summary,
+      };
+    } else {
+      const binding = outcome.binding;
+      // 纯题包绑定：章节数 / 题卡数按 binding 真实值汇报（不再归零）。
+      result = {
+        bookId: binding.bookId,
+        packId: binding.packId,
+        packVersion: binding.packVersion,
+        action: binding.upgraded ? 'upgraded' : 'inserted',
+        summary: {
+          chapters: binding.chapterCount,
+          questions: binding.questionCount,
+          knowledgeCards: binding.cardCount,
+          inspirations: normalizedPack?.inspirations.length ?? 0,
+          roleplayScenarios: normalizedPack?.roleplayScenarios.length ?? 0,
+          archivedChapters: 0,
+          archivedQuestions: binding.upgrade.archived,
+          staleQuestions: binding.upgrade.stale,
+          detachedHighlights: 0,
+        } satisfies BookPackUpsertSummary,
+      };
+    }
     return {
       ok: true,
       bookId: result.bookId,

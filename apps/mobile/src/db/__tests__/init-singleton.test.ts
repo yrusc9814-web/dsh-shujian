@@ -86,15 +86,15 @@ describe('initMobileLocalDatabase', () => {
       if (!a.ok) {
         throw new Error(`初始化失败：${a.error}`);
       }
-      expect(a.snapshot.seededBookCount).toBe(3);
-      expect(a.snapshot.schemaVersion).toBe(3);
+      expect(a.snapshot.seededBookCount).toBe(4);
+      expect(a.snapshot.schemaVersion).toBe(4);
       expect(getMobileDatabase()).toBe(driver);
       expect(getMobileDatabaseInitResult()).toBe(a);
       const boot = getBootstrapResult();
       expect(boot?.ok).toBe(true);
-      // 驱动真的可用：能查到 3 本书。
+      // 驱动真的可用：能查到 4 本书。
       const books = await driver.getAll<{ id: string }>('SELECT id FROM books ORDER BY id');
-      expect(books).toHaveLength(3);
+      expect(books).toHaveLength(4);
     } finally {
       await driver.close();
       loadNodeFs().rmSync(path, { force: true });

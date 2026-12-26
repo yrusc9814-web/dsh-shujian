@@ -453,7 +453,22 @@ const V3_STATEMENTS: readonly string[] = [
   `CREATE INDEX idx_club_peer_highlights_pack_chapter ON club_peer_highlights_cache(pack_id, chapter_index);`,
 ];
 
-/** 本地 SQLite 迁移表（VAN-239 起，V1 离线闭环，V2 持久账本，V3 书院缓存与延迟同步）。 */
+/**
+ * V4：阅读器本机精确锚点（VAN-320-3A）。
+ *
+ * 背景：翻页模式需要记住「本机滚动/字符偏移 + 锚点正文哈希」，用于在
+ * 正文未变时恢复到精确位置；这两列是**纯本机状态**，不进入云同步协议。
+ * - `local_char_offset`：本机字符偏移，非负整数，默认 0；
+ * - `local_anchor_content_hash`：本机锚点对应正文哈希，默认 NULL。
+ *
+ * 老 V3 库升级后既有行无损：新列由 SQLite 按默认值补齐（0 / NULL）。
+ */
+const V4_STATEMENTS: readonly string[] = [
+  `ALTER TABLE reading_progress ADD COLUMN local_char_offset INTEGER NOT NULL DEFAULT 0;`,
+  `ALTER TABLE reading_progress ADD COLUMN local_anchor_content_hash TEXT;`,
+];
+
+/** 本地 SQLite 迁移表（VAN-239 起，V1 离线闭环，V2 持久账本，V3 书院缓存与延迟同步，V4 本机精确锚点）。 */
 export const LOCAL_SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
   {
     version: 1,
@@ -470,10 +485,15 @@ export const LOCAL_SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
     name: 'v3_club_cache_and_deferred_sync',
     statements: V3_STATEMENTS,
   },
+  {
+    version: 4,
+    name: 'v4_reader_local_char_anchor',
+    statements: V4_STATEMENTS,
+  },
 ];
 
-/** 当前客户端支持的最高 schema 版本（V3）。 */
-export const LOCAL_SQLITE_SCHEMA_VERSION = 3;
+/** 当前客户端支持的最高 schema 版本（V4）。 */
+export const LOCAL_SQLITE_SCHEMA_VERSION = 4;
 
 /** V3 新增表（测试与诊断共用）。 */
 export const LOCAL_V3_TABLES: readonly string[] = [

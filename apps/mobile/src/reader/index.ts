@@ -6,6 +6,7 @@
  */
 export { BookReaderOverlay } from './BookReaderOverlay';
 export type { BookReaderOverlayHandle, BookReaderOverlayProps } from './BookReaderOverlay';
+export { ReaderBodyText, type ReaderBodyTextProps } from './ReaderBodyText';
 export { AiCompanionSheet, COMPANION_QUICK_QUESTIONS } from './AiCompanionSheet';
 export type { AiCompanionSheetProps } from './AiCompanionSheet';
 export { useReader } from './use-reader';
@@ -20,6 +21,14 @@ export {
   resolvePersistParagraphIndex,
   resolveReaderEntry,
   resolveReaderMode,
+  resolveReaderProgressAnchors,
   stepReaderFontSize,
 } from './reader-state';
-export type { ReaderChapterLike, ReaderEntryTarget, ReaderOpenRequest } from './reader-state';
+export type {
+  ReaderChapterLike,
+  ReaderEntryTarget,
+  ReaderOpenRequest,
+  ReaderProgressAnchorInput,
+  ReaderProgressAnchorPosition,
+  ReaderProgressAnchors,
+} from './reader-state';

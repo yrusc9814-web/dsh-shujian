@@ -35,7 +35,8 @@ import {
   type ImportProgress,
   type PackNeedsBindingOutcome,
 } from '../db/book-importer';
-import { writeBookActionCheckin } from '../db/checkin-store';
+import { localDateOf, writeBookActionCheckin } from '../db/checkin-store';
+import { deleteBookFromLibrary, previewBookRemoval as previewBookRemovalFromDb } from '../db/book-delete';
 import type { SqliteDriver } from '../db/driver';
 import { getMobileDatabase, initMobileLocalDatabase } from '../db/init';
 import {
@@ -57,19 +58,25 @@ import {
 import { CHECKIN_EMPTY_TOAST, CHECKIN_SAVE_FAILED_TOAST } from './checkin-visibility';
 import { buildCloudPackViewItems } from './view-model';
 import type {
+  BookRemovalPreview,
   CloudPackViewItem,
   CloudPacksStatus,
+  DeleteBookOptions,
+  DeleteBookResult,
   ImportFilePayload,
   ImportJob,
   ImportJobStage,
 } from './types';
 
 export type {
+  BookRemovalPreview,
+  CloudPackViewItem,
+  CloudPacksStatus,
+  DeleteBookOptions,
+  DeleteBookResult,
   ImportFilePayload,
   ImportJob,
   ImportJobStage,
-  CloudPackViewItem,
-  CloudPacksStatus,
 } from './types';
 
 /** 待选择绑定目标的纯题包。 */
@@ -189,6 +196,20 @@ export interface LibraryController {
   readonly refreshCloudPacks: () => Promise<void>;
   /** 下载并应用单个云端书包（三态升级，历史进度与批注无损）。 */
   readonly downloadCloudPack: (packId: string) => Promise<void>;
+  /**
+   * 详情页移除预览（永久删除 / 仅移除本机、划线数等）；找不到或读取失败返回 null。
+   */
+  readonly previewBookRemoval: (bookId: string) => Promise<BookRemovalPreview | null>;
+  /**
+   * 详情页确认移除：返回 `{ deleted }`；失败抛异常（含与云端下载互斥冲突）。
+   *
+   * 成功后会刷新本地 books、立即用最新 books 对已有云清单重算（离线可下载）、
+   * 作废旧刷新、异步触发 `refreshCloudPacks` 并调用 `onCatalogChanged`。
+   */
+  readonly deleteBook: (
+    bookId: string,
+    options?: DeleteBookOptions,
+  ) => Promise<DeleteBookResult>;
 }
 
 /** 失败时展示错误文案的标准方式。 */
@@ -268,8 +289,18 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
   const downloadingPackIdRef = useRef<string | null>(null);
   /** 并发刷新保护：只采纳最新一次请求的结果，旧响应直接丢弃。 */
   const cloudPacksRequestIdRef = useRef(0);
+  /** 正在移除的书（同步占位，首个 await 前写入）：与云下载互斥并阻止重入（防 TOCTOU）。 */
+  const activeRemovalRef = useRef<{
+    readonly bookId: string;
+    readonly packId: string | null;
+  } | null>(null);
+  /** 本地书架读取版本：删除成功后递增，屏蔽旧 `refresh` / `loadBooks` 的迟到结果。 */
+  const booksRequestIdRef = useRef(0);
+  /** 云端清单条目镜像：删除成功后离线立即重算，不依赖网络。 */
+  const cloudPacksRef = useRef<readonly CloudPackViewItem[]>(cloudPacks);
 
   booksRef.current = books;
+  cloudPacksRef.current = cloudPacks;
 
   useEffect(() => {
     onCatalogChangedRef.current = options.onCatalogChanged;
@@ -288,10 +319,18 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
     onCatalogChangedRef.current?.();
   }, []);
 
+  /** 同步更新云端书包视图与镜像（仅调用方确认 mounted 后调用）。 */
+  const updateCloudPacks = useCallback((next: readonly CloudPackViewItem[]): void => {
+    cloudPacksRef.current = next;
+    setCloudPacks(next);
+  }, []);
+
   /** 拉取真实藏书；数据库尚未就绪时先等初始化（绝不阻塞首帧）。 */
   const loadBooks = useCallback(async (): Promise<void> => {
+    booksRequestIdRef.current += 1;
+    const requestId = booksRequestIdRef.current;
     const init = await initMobileLocalDatabase();
-    if (!mountedRef.current) {
+    if (!mountedRef.current || booksRequestIdRef.current !== requestId) {
       return;
     }
     if (!init.ok) {
@@ -302,14 +341,15 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
     driverRef.current = init.driver;
     try {
       const list = await listLibraryBooks(init.driver);
-      if (!mountedRef.current) {
+      if (!mountedRef.current || booksRequestIdRef.current !== requestId) {
         return;
       }
+      booksRef.current = list;
       setBooks(list);
       setStatus('ready');
       setErrorMessage(null);
     } catch {
-      if (!mountedRef.current) {
+      if (!mountedRef.current || booksRequestIdRef.current !== requestId) {
         return;
       }
       setStatus('error');
@@ -333,6 +373,8 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
   const refreshCloudPacks = useCallback(async (): Promise<void> => {
     cloudPacksRequestIdRef.current += 1;
     const requestId = cloudPacksRequestIdRef.current;
+    /** 本地书架读取版本快照：若期间有更新的 refresh / 删除，则本轮的本地书列表不回写。 */
+    const booksRequestId = booksRequestIdRef.current;
     const isCurrent = (): boolean =>
       mountedRef.current && cloudPacksRequestIdRef.current === requestId;
 
@@ -375,7 +417,7 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
     }
     if (serverUrl === null || token === null) {
       setHasClubSession(false);
-      setCloudPacks([]);
+      updateCloudPacks([]);
       setCloudPacksStatus('unbound');
       setCloudPacksError(null);
       return;
@@ -390,7 +432,8 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
     try {
       const list = await listLibraryBooks(driver);
       localBooks = list.map(toCloudPackLocalBook);
-      if (isCurrent()) {
+      if (isCurrent() && booksRequestIdRef.current === booksRequestId) {
+        booksRef.current = list;
         setBooks(list);
       }
     } catch {
@@ -405,7 +448,10 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
       return;
     }
     if (result.ok) {
-      setCloudPacks(buildCloudPackViewItems(result.manifest.packs, localBooks));
+      const currentLocalBooks = booksRequestIdRef.current === booksRequestId
+        ? localBooks
+        : booksRef.current.map(toCloudPackLocalBook);
+      updateCloudPacks(buildCloudPackViewItems(result.manifest.packs, currentLocalBooks));
       setCloudPacksStatus('ready');
       setCloudPacksError(null);
       return;
@@ -413,7 +459,7 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
     if (result.kind === 'unauthorized' || result.errorCode === 'auth.not_bound') {
       // 服务层已清 Token：这里只回落展示态，绝不弹错误、绝不动本地数据。
       setHasClubSession(false);
-      setCloudPacks([]);
+      updateCloudPacks([]);
       setCloudPacksStatus('unbound');
       setCloudPacksError(null);
       return;
@@ -421,7 +467,7 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
     // 离线 / 超时 / http：保留上一帧清单，只温和标注错误；会话仍视为已绑定。
     setCloudPacksStatus('error');
     setCloudPacksError(describeClubApiError(result, Date.now()));
-  }, []);
+  }, [updateCloudPacks]);
 
   useEffect(() => {
     void loadBooks().then(
@@ -443,14 +489,21 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
       void refreshCloudPacks();
       return;
     }
+    booksRequestIdRef.current += 1;
+    const requestId = booksRequestIdRef.current;
     try {
       const list = await listLibraryBooks(driver);
-      if (mountedRef.current) {
+      if (mountedRef.current && booksRequestIdRef.current === requestId) {
+        booksRef.current = list;
         setBooks(list);
         setStatus('ready');
       }
     } catch {
       // 刷新失败不清空已有列表：宁可展示上一帧真实数据，也不闪白。
+    }
+    if (booksRequestIdRef.current !== requestId) {
+      // 被更新的刷新或删除操作接管：不再发起可能过时的云清单对比。
+      return;
     }
     // 本地书架变了，云端三态（已装 / 可升级）可能同步变化；不 await、不阻塞刷新。
     void refreshCloudPacks();
@@ -769,7 +822,159 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
     [],
   );
 
-  /** 粘贴长文：标题 / 正文由抽屉表单给出。 */  const importArticle = useCallback(
+  /** 取可用于移除流程的驱动（未就绪时尝试初始化一次）。 */
+  const resolveRemovalDriver = useCallback(async (): Promise<SqliteDriver | null> => {
+    let driver: SqliteDriver | null = driverRef.current ?? getMobileDatabase();
+    if (driver === null) {
+      try {
+        const init = await initMobileLocalDatabase();
+        driver = init.ok ? init.driver : null;
+        if (driver !== null) {
+          driverRef.current = driver;
+        }
+      } catch {
+        driver = null;
+      }
+    }
+    return driver;
+  }, []);
+
+  /**
+   * 详情页移除预览：找不到书、驱动未就绪或读取失败统一返回 null（界面留原页）。
+   */
+  const previewBookRemoval = useCallback(
+    async (bookId: string): Promise<BookRemovalPreview | null> => {
+      const normalized = typeof bookId === 'string' ? bookId.trim() : '';
+      if (normalized.length === 0) {
+        return null;
+      }
+      try {
+        const driver = await resolveRemovalDriver();
+        if (driver === null) {
+          return null;
+        }
+        return await previewBookRemovalFromDb(driver, normalized);
+      } catch {
+        return null;
+      }
+    },
+    [resolveRemovalDriver],
+  );
+
+  /**
+   * 用最新本地书架离线重算已有云端清单（保留原 manifest 顺序，不触网）。
+   *
+   * 「已有云清单」= 当前视图里保留的 manifest 条目；即使整体状态处于 error
+   * （离线保留了上一帧），也能立刻把被移除书对应的条目从「已装」改回「下载」。
+   */
+  const recomputeCloudPacksForBooks = useCallback(
+    (localBooks: readonly LibraryBookSummary[]): void => {
+      const currentItems = cloudPacksRef.current;
+      if (currentItems.length === 0) {
+        return;
+      }
+      const manifestPacks = currentItems.map((item) => item.entry);
+      const next = buildCloudPackViewItems(manifestPacks, localBooks.map(toCloudPackLocalBook));
+      cloudPacksRef.current = next;
+      if (mountedRef.current) {
+        setCloudPacks(next);
+      }
+    },
+    [],
+  );
+
+  /**
+   * 详情页确认移除（T-VAN-318 / AC4）。
+   *
+   * - 互斥：与云端书包下载双向互斥；首个 `await` 之前同步写入 `activeRemovalRef`，
+   *   同时封死重入（双击）与「检查后被下载插队」的 TOCTOU 窗口；
+   * - 失败一律抛异常（调用方 toast 并留在详情页），`deleted: false` 原样返回；
+   * - 成功：作废旧刷新 → 刷新本地 books → 立即用最新 books 重算已有云清单（离线可下载）
+   *   → 异步触发 `refreshCloudPacks` → 通知宿主 `onCatalogChanged`。
+   */
+  const deleteBook = useCallback(
+    async (
+      bookId: string,
+      options?: DeleteBookOptions,
+    ): Promise<DeleteBookResult> => {
+      const normalized = typeof bookId === 'string' ? bookId.trim() : '';
+      if (normalized.length === 0) {
+        throw new Error('缺少要移除的书籍编号');
+      }
+      const activeRemoval = activeRemovalRef.current;
+      if (activeRemoval !== null) {
+        throw new Error(
+          activeRemoval.bookId === normalized
+            ? '这本书正在移除中，请勿重复操作'
+            : '正在移除另一本书，请稍后再试',
+        );
+      }
+      const activeDownloadPackId = downloadingPackIdRef.current;
+      const targetBook = booksRef.current.find((book) => book.id === normalized) ?? null;
+      if (activeDownloadPackId !== null) {
+        throw new Error(
+          targetBook?.packId === activeDownloadPackId
+            ? '这本书的云端书包正在下载，请稍后再移除'
+            : '云端书包正在下载，请稍后再移除这本书',
+        );
+      }
+      // 同步占位（在首个 await 之前）：防重入，并与 downloadCloudPack 的开场检查互斥。
+      activeRemovalRef.current = {
+        bookId: normalized,
+        packId: targetBook?.packId ?? null,
+      };
+      try {
+        const driver = await resolveRemovalDriver();
+        if (driver === null) {
+          throw new Error(LOCAL_SHELF_NOT_READY_MESSAGE);
+        }
+        const result = await deleteBookFromLibrary(driver, {
+          bookId: normalized,
+          ...(options?.unshareClubHighlights === true ? { unshareClubHighlights: true } : {}),
+          localDate: localDateOf(),
+          nowMs: Date.now(),
+        });
+        if (!result.deleted) {
+          return { deleted: false };
+        }
+        if (options?.unshareClubHighlights === true) {
+          void syncClubNow(driver, expoSecureSecretStore).catch(() => undefined);
+        }
+        // 成功后立刻作废正在运行的旧云端清单刷新/旧书架刷新，防止旧结果回写。
+        cloudPacksRequestIdRef.current += 1;
+        booksRequestIdRef.current += 1;
+        const booksRequestId = booksRequestIdRef.current;
+        let latestBooks: readonly LibraryBookSummary[] | null = null;
+        try {
+          latestBooks = await listLibraryBooks(driver);
+        } catch {
+          latestBooks = null;
+        }
+        const resolvedBooks =
+          latestBooks ?? booksRef.current.filter((book) => book.id !== normalized);
+        if (booksRequestIdRef.current === booksRequestId) {
+          booksRef.current = resolvedBooks;
+          if (mountedRef.current) {
+            setBooks(resolvedBooks);
+            setStatus('ready');
+            setErrorMessage(null);
+          }
+        }
+        // 立即用最新本地书架离线重算已有云清单（不等待网络，离线也能马上「下载」）。
+        recomputeCloudPacksForBooks(resolvedBooks);
+        // 异步触发云端清单刷新（不 await、不阻塞删除结果；新一轮会读取最新本地书）。
+        void refreshCloudPacks();
+        notifyCatalogChanged();
+        return { deleted: true };
+      } finally {
+        activeRemovalRef.current = null;
+      }
+    },
+    [notifyCatalogChanged, recomputeCloudPacksForBooks, refreshCloudPacks, resolveRemovalDriver],
+  );
+
+  /** 粘贴长文：标题 / 正文由抽屉表单给出。 */
+  const importArticle = useCallback(
     async (input: { readonly title: string; readonly content: string }): Promise<boolean> => {
       const displayName = input.title.trim().length > 0 ? input.title.trim() : '粘贴长文';
       const { id, controller } = beginJob('article', displayName);
@@ -921,6 +1126,7 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
    * 下载并应用单个云端书包（T-M4-B4）。
    *
    * - 双击 / 并发点击：`downloadingPackIdRef` 同步判重，第二次直接返回；
+   * - 与详情页移除互斥：`activeRemovalRef` 占用时直接温和提示并返回；
    * - 会话失效：回落 `unbound` 并安抚「本地数据零丢失」，绝不删任何 SQLite 数据；
    * - 其它失败：温和 toast（离线不崩页），不改动本地书架；
    * - 成功：按 upsert 三态给出文案 → 刷新本地 books → 通知今日 / 训练场 →
@@ -933,6 +1139,10 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
         return;
       }
       if (downloadingPackIdRef.current !== null) {
+        return;
+      }
+      if (activeRemovalRef.current !== null) {
+        showPillToast({ message: '正在移除这本书，稍后再试一次下载', kind: 'poke' });
         return;
       }
       downloadingPackIdRef.current = trimmedPackId;
@@ -970,7 +1180,7 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
             // 服务层已清 Token；本地书籍 / 进度 / 批注一行不动。
             if (mountedRef.current) {
               setHasClubSession(false);
-              setCloudPacks([]);
+              updateCloudPacks([]);
               setCloudPacksStatus('unbound');
               setCloudPacksError(null);
             }
@@ -1003,7 +1213,7 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
         }
       }
     },
-    [notifyCatalogChanged, refresh, refreshCloudPacks],
+    [notifyCatalogChanged, refresh, refreshCloudPacks, updateCloudPacks],
   );
 
   return useMemo<LibraryController>(
@@ -1031,6 +1241,8 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
       hasClubSession,
       refreshCloudPacks,
       downloadCloudPack,
+      previewBookRemoval,
+      deleteBook,
     }),
     [
       bindPendingPackTo,
@@ -1039,6 +1251,7 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
       cloudPacks,
       cloudPacksError,
       cloudPacksStatus,
+      deleteBook,
       dismissPendingBinding,
       downloadCloudPack,
       downloadingPackId,
@@ -1051,6 +1264,7 @@ export function useLibrary(options: UseLibraryOptions = {}): LibraryController {
       importPackBytesForBook,
       importTxtBytes,
       pendingBinding,
+      previewBookRemoval,
       readBookDetail,
       refresh,
       refreshCloudPacks,

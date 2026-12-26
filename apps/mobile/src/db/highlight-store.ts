@@ -23,7 +23,7 @@
 import { localDateSchema } from '@glint/core';
 
 import type { SqliteDriver, SqliteTransactionExecutor } from './driver';
-import { executeAtomicSyncWrite, generateUuidV4 } from './outbox';
+import { executeAtomicSyncWrite, generateUuidV4, type AtomicSyncWriteContext } from './outbox';
 
 /** 批注来源：本机用户 / AI 伴读（VAN-243 直接复用 `ai_companion`）。 */
 export type HighlightNoteSource = 'user' | 'ai_companion';
@@ -795,6 +795,95 @@ export async function setHighlightFavorite(
     },
     input.nowMs === undefined ? {} : { nowMs: input.nowMs },
   );
+}
+
+/* ------------------------------------------------------------------ */
+/* 共享位切换（事务内版本，供删除书籍等调用方复用）                       */
+/* ------------------------------------------------------------------ */
+
+/** `setHighlightShareInTransaction` 入参。 */
+export interface SetHighlightShareInTransactionInput {
+  readonly highlightId: string;
+  readonly sharedToClub: boolean;
+  readonly localDate: string;
+}
+
+/** `setHighlightShareInTransaction` 结果。 */
+export interface SetHighlightShareInTransactionResult {
+  /** 目标值与本地行一致时为 false（幂等零写入、零事件）。 */
+  readonly updated: boolean;
+  /** 真正切换时才有事件 id / 序号；幂等无变化为 null。 */
+  readonly clientEventId: string | null;
+  readonly localSeq: number | null;
+}
+
+/**
+ * 在**调用方已有的事务上下文**里切换一条划线的共享位（T-VAN-318 / D08 前置）。
+ *
+ * 与 `setHighlightFavorite` 同一克制口径，本函数自身绝不再套事务
+ * （`AtomicSyncWriteContext.tx` 已是唯一合法 SQL 入口）：
+ * - 从划线行读取原始坐标 / 引文 / `pack_id` / `pack_version` / `chapter_content_hash`
+ *   与活跃双槽批注（`user` + `ai_companion`），拼出无损 `highlight_upsert`；
+ * - 只更新共享位、同步凭据（`client_event_id` / `server_seq = NULL`）与
+ *   `updated_at_ms`，划线本体、坐标、批注、收藏位一律原样保留；
+ * - 缺活跃章节（`chapters` 无未归档行）时照常切换共享位：坐标是纯元数据，
+ *   章节缺失只影响分桶展示，绝不阻断共享位收敛；
+ * - 不改 `detached_to_chapter_summary`，绝不发 `highlight_delete`；
+ * - 划线不存在 / 非本机（`member_id IS NOT NULL`）/ 已软删，或目标值已一致时
+ *   幂等返回 `{ updated: false, clientEventId: null, localSeq: null }`，零事件。
+ */
+export async function setHighlightShareInTransaction(
+  context: AtomicSyncWriteContext,
+  input: SetHighlightShareInTransactionInput,
+): Promise<SetHighlightShareInTransactionResult> {
+  const localDate = localDateSchema.parse(input.localDate);
+  const highlightId = input.highlightId.trim();
+  if (highlightId.length === 0) {
+    throw new Error('切换共享缺少 highlightId');
+  }
+  const { tx, enqueueSyncEvent, nowMs } = context;
+  const row = await tx.getFirst<HighlightRow>(
+    `SELECT ${HIGHLIGHT_COLUMNS} FROM highlights
+      WHERE id = ? AND member_id IS NULL AND deleted_at_ms IS NULL`,
+    [highlightId],
+  );
+  if (row === null) {
+    return { updated: false, clientEventId: null, localSeq: null };
+  }
+  if ((row.shared_to_club === 1) === input.sharedToClub) {
+    return { updated: false, clientEventId: null, localSeq: null };
+  }
+  const notes = await readActiveNotes(tx, highlightId);
+  const userNote = notes.find((note) => note.source === 'user')?.body.trim() ?? '';
+  const aiNote = notes.find((note) => note.source === 'ai_companion')?.body.trim() ?? '';
+  const noteSummary = composeHighlightNoteSummary(userNote, aiNote.length > 0 ? [aiNote] : []);
+  const { event, localSeq } = await enqueueSyncEvent({
+    type: 'highlight_upsert',
+    localDate,
+    payload: {
+      highlightId,
+      bookId: row.book_id,
+      chapterIndex: row.chapter_index,
+      paragraphIndex: row.paragraph_index,
+      quote: row.quote,
+      chapterContentHash: row.chapter_content_hash,
+      sharedToClub: input.sharedToClub,
+      isFavorite: row.is_favorite === 1,
+      userNote: userNote.length > 0 ? userNote : null,
+      aiCompanionNote: aiNote.length > 0 ? aiNote : null,
+      ...(noteSummary.length > 0 ? { note: noteSummary } : {}),
+      ...(row.pack_id === null ? {} : { packId: row.pack_id }),
+      ...(row.pack_version === null ? {} : { packVersion: row.pack_version }),
+    },
+  });
+  // 只动共享位与同步凭据：划线本体、坐标、双槽批注、收藏位一律原样保留。
+  await tx.run(
+    `UPDATE highlights
+        SET shared_to_club = ?, client_event_id = ?, server_seq = NULL, updated_at_ms = ?
+      WHERE id = ? AND member_id IS NULL AND deleted_at_ms IS NULL`,
+    [input.sharedToClub ? 1 : 0, event.clientEventId, nowMs, highlightId],
+  );
+  return { updated: true, clientEventId: event.clientEventId, localSeq };
 }
 
 /* ------------------------------------------------------------------ */

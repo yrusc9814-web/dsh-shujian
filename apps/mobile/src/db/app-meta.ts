@@ -5,19 +5,37 @@
  * - `client_install_id`：首次冷启生成并永久复用（同步协议里的设备身份基础）；
  * - `demo_books_seed_version`：示范书包预置版本（由 bootstrap 写入）；
  * - `reader_paper_theme` / `reader_font_size`：阅读器三档纸色与字号
- *   （VAN-241 直接调用；字号钳制为 14..28 的整数，默认 17）。
+ *   （VAN-241 直接调用；字号钳制为 14..28 的整数，默认 17）；
+ * - `reader_font_family` / `reader_custom_fonts`：阅读器字体偏好与自定义字体
+ *   注册表（VAN-319；内置档 system/song/kai/fangsong，自定义走 `custom:<uuid>`，
+ *   二进制本体不进 SQLite，这里只存 `{id,displayName,format,sizeBytes,addedAtMs}`
+ *   元数据，上限 8 条）；
+ * - `reader_turn_mode`：阅读翻页模式（VAN-320 阶段 3B；`scroll` / `slide` / `curl`
+ *   三档，缺省或非法值一律安全回落 `scroll`；`slide` 与 `curl` 同属分页翻阅）。
  *
  * 所有写入都是幂等 upsert；并发调用由驱动的事务串行队列兜底。
  */
 import type { SqliteDriver, SqliteTransactionExecutor } from './driver';
 import { generateUuidV4 } from './outbox';
 
+/** RFC 4122 UUID（含 v4）的宽松校验：8-4-4-4-12 十六进制，大小写均可。 */
+const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+
+/** 校验字符串是否为合法 UUID（8-4-4-4-12 十六进制）。 */
+export function isValidUuid(value: unknown): value is string {
+  return typeof value === 'string' && value.length === 36 && UUID_RE.test(value);
+}
+
 /** `app_meta` 的已知键。 */
 export const APP_META_KEYS = {
   clientInstallId: 'client_install_id',
   demoBooksSeedVersion: 'demo_books_seed_version',
+  dismissedDemoPackIds: 'dismissed_demo_pack_ids',
   readerPaperTheme: 'reader_paper_theme',
   readerFontSize: 'reader_font_size',
+  readerFontFamily: 'reader_font_family',
+  readerCustomFonts: 'reader_custom_fonts',
+  readerTurnMode: 'reader_turn_mode',
   // ---- AI 非敏感配置（VAN-243）----
   // 只存 provider / 基址 / 模型名；API Key 一律走 expo-secure-store，
   // 绝不进入 SQLite 任何表（见 `src/ai/ai-config-store.ts`）。
@@ -55,10 +73,56 @@ export const APP_META_KEYS = {
 /** 阅读器纸色档位（与阅读器三档护眼纸色一一对应：纯白 / 暖米 / 夜读墨绿）。 */
 export type ReaderPaperTheme = 'white' | 'warm' | 'night';
 
+/** 阅读器翻页模式（VAN-320 阶段 3B：上下滚动 / 左右滑页 / 仿真翻页三档）。 */
+export type ReaderTurnMode = 'scroll' | 'slide' | 'curl';
+
+/** 合法翻页模式清单（顺序与 UI 档位一致）。 */
+export const READER_TURN_MODES: readonly ReaderTurnMode[] = ['scroll', 'slide', 'curl'];
+
+/** 默认翻页模式。 */
+export const DEFAULT_READER_TURN_MODE: ReaderTurnMode = 'scroll';
+
+/** 翻页模式合法性校验：只认 `'scroll' | 'slide' | 'curl'`，其余一律 false。 */
+export function isReaderTurnMode(value: unknown): value is ReaderTurnMode {
+  return value === 'scroll' || value === 'slide' || value === 'curl';
+}
+
+/** 是否为分页翻阅模式（左右滑页 / 仿真翻页）；除 `scroll` 外都同属分页。 */
+export function isPagedTurnMode(mode: ReaderTurnMode): mode is 'slide' | 'curl' {
+  return mode !== 'scroll';
+}
+
+/** 阅读器内置字体档（VAN-319）。 */
+export type ReaderFontBuiltin = 'system' | 'song' | 'kai' | 'fangsong';
+
+/** 自定义字体文件格式。 */
+export type ReaderCustomFontFormat = 'ttf' | 'otf';
+
+/** 自定义字体注册表项：字体二进制本体存文件系统，这里只存元数据。 */
+export interface ReaderCustomFont {
+  /** `custom:<uuid>` 中的 uuid 段，全局唯一。 */
+  readonly id: string;
+  readonly displayName: string;
+  readonly format: ReaderCustomFontFormat;
+  /** 字体文件字节数（仅展示用）。 */
+  readonly sizeBytes: number;
+  /** 导入时刻的宿主毫秒时间戳。 */
+  readonly addedAtMs: number;
+}
+
+/**
+ * 阅读器字体取值：
+ * - 内置档：`system` / `song` / `kai` / `fangsong`；
+ * - 自定义：`custom:<合法 uuid>`，指向 `reader_custom_fonts` 注册表项。
+ */
+export type ReaderFontFamily = ReaderFontBuiltin | `custom:${string}`;
+
 /** 阅读器偏好。 */
 export interface ReaderPreferences {
   readonly paperTheme: ReaderPaperTheme;
   readonly fontSize: number;
+  readonly fontFamily: ReaderFontFamily;
+  readonly turnMode: ReaderTurnMode;
 }
 
 /** 字号允许区间与默认值（16 进制无关，纯产品参数）。 */
@@ -70,12 +134,42 @@ export const READER_FONT_SIZE_DEFAULT = 17;
 export const DEFAULT_READER_PREFERENCES: ReaderPreferences = Object.freeze({
   paperTheme: 'white',
   fontSize: READER_FONT_SIZE_DEFAULT,
+  fontFamily: 'system',
+  turnMode: DEFAULT_READER_TURN_MODE,
 });
+
+/** 自定义字体注册表条数上限：超过后拒绝再导入。 */
+export const READER_CUSTOM_FONT_LIMIT = 8;
+export const READER_CUSTOM_FONT_MAX_BYTES = 25 * 1024 * 1024;
 
 const READER_PAPER_THEMES: readonly ReaderPaperTheme[] = ['white', 'warm', 'night'];
 
+const READER_FONT_BUILTINS: readonly ReaderFontBuiltin[] = ['system', 'song', 'kai', 'fangsong'];
+
 function isReaderPaperTheme(value: string): value is ReaderPaperTheme {
   return (READER_PAPER_THEMES as readonly string[]).includes(value);
+}
+
+/** 内置字体档校验。 */
+export function isReaderFontBuiltin(value: unknown): value is ReaderFontBuiltin {
+  return (READER_FONT_BUILTINS as readonly string[]).includes(value as string);
+}
+
+/**
+ * 自定义字体引用校验：`custom:<合法 uuid>`。
+ * 注意：只验证格式合法，不验证 uuid 是否仍在注册表中（读取路径自愈）。
+ */
+export function isCustomFontFamilyRef(value: unknown): value is `custom:${string}` {
+  return (
+    typeof value === 'string' &&
+    value.startsWith('custom:') &&
+    isValidUuid(value.slice('custom:'.length))
+  );
+}
+
+/** `ReaderFontFamily` 合法性校验（内置档或 `custom:<uuid>`）。 */
+export function isReaderFontFamily(value: unknown): value is ReaderFontFamily {
+  return isReaderFontBuiltin(value) || isCustomFontFamilyRef(value);
 }
 
 /** 把任意输入钳制为 14..28 的整数；非有限值回落默认字号。 */
@@ -119,6 +213,46 @@ export async function writeAppMeta(
   );
 }
 
+export async function readDismissedDemoPackIds(
+  executor: SqliteTransactionExecutor,
+): Promise<ReadonlySet<string>> {
+  const raw = await readAppMeta(executor, APP_META_KEYS.dismissedDemoPackIds);
+  if (raw !== null) {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return new Set(parsed.filter((id): id is string => typeof id === 'string'));
+      }
+    } catch {
+      // 无法读取旧值时从空清单开始。
+    }
+  }
+  return new Set();
+}
+
+export async function dismissDemoPackId(
+  executor: SqliteTransactionExecutor,
+  packId: string,
+  nowMs: number,
+): Promise<void> {
+  const ids = await readDismissedDemoPackIds(executor);
+  if (!ids.has(packId)) {
+    await writeAppMeta(executor, APP_META_KEYS.dismissedDemoPackIds, JSON.stringify([...ids, packId]), nowMs);
+  }
+}
+
+export async function clearDismissedDemoPackId(
+  executor: SqliteTransactionExecutor,
+  packId: string,
+  nowMs: number = Date.now(),
+): Promise<void> {
+  const ids = await readDismissedDemoPackIds(executor);
+  if (ids.has(packId)) {
+    const remaining = [...ids].filter((id) => id !== packId);
+    await writeAppMeta(executor, APP_META_KEYS.dismissedDemoPackIds, JSON.stringify(remaining), nowMs);
+  }
+}
+
 /**
  * 确保 `client_install_id` 存在并返回。
  *
@@ -156,70 +290,240 @@ export async function readSyncCursor(driver: SqliteDriver): Promise<number> {
   return row?.last_server_seq ?? 0;
 }
 
-/** 读取阅读器偏好：缺省或非法值一律回落到默认值，永不抛错。 */
+/** 读取阅读器偏好，缺省或非法值回落默认档位。 */
 export async function getReaderPreferences(driver: SqliteDriver): Promise<ReaderPreferences> {
-  const rows = await driver.getAll<{ key: string; value: string }>(
-    'SELECT key, value FROM app_meta WHERE key IN (?, ?)',
-    [APP_META_KEYS.readerPaperTheme, APP_META_KEYS.readerFontSize],
-  );
-  let paperTheme: ReaderPaperTheme = DEFAULT_READER_PREFERENCES.paperTheme;
-  let fontSize: number = DEFAULT_READER_PREFERENCES.fontSize;
-  for (const row of rows) {
-    if (row.key === APP_META_KEYS.readerPaperTheme && isReaderPaperTheme(row.value)) {
-      paperTheme = row.value;
-    } else if (row.key === APP_META_KEYS.readerFontSize) {
-      fontSize = clampReaderFontSize(Number(row.value));
-    }
-  }
-  return { paperTheme, fontSize };
+  return readPreferences(driver);
 }
 
 /**
  * 写入阅读器偏好（部分更新）：
  * - 非法纸色回落到默认 `white`；
- * - 字号先四舍五入再钳制到 14..28。
+ * - 字号先四舍五入再钳制到 14..28；
+ * - `fontFamily` 非法回落 `system`；`custom:` 引用必须指向注册表中现存项
+ *   （且仅在 patch 显式给出 fontFamily 时才校验），否则回落 `system`，
+ *   绝不复活已删除的字体；
+ * - `turnMode` 非法回落 `scroll`；仅 patch 显式传入 `turnMode` 时才写库，
+ *   避免旧调用方只改纸色 / 字号时覆盖已有翻页模式。
  */
 export async function setReaderPreferences(
   driver: SqliteDriver,
-  patch: { readonly paperTheme?: ReaderPaperTheme; readonly fontSize?: number },
+  patch: {
+    readonly paperTheme?: ReaderPaperTheme;
+    readonly fontSize?: number;
+    readonly fontFamily?: ReaderFontFamily;
+    readonly turnMode?: ReaderTurnMode;
+  },
   nowMs: number = Date.now(),
 ): Promise<ReaderPreferences> {
   return driver.withTransaction(async (tx) => {
-    const current = await readPreferencesInTx(tx);
-    const next: ReaderPreferences = {
-      paperTheme:
-        patch.paperTheme !== undefined && isReaderPaperTheme(patch.paperTheme)
-          ? patch.paperTheme
-          : patch.paperTheme === undefined
-            ? current.paperTheme
-            : DEFAULT_READER_PREFERENCES.paperTheme,
-      fontSize:
-        patch.fontSize === undefined
-          ? current.fontSize
-          : clampReaderFontSize(patch.fontSize),
-    };
+    const current = await readPreferences(tx);
+    const paperTheme =
+      patch.paperTheme !== undefined && isReaderPaperTheme(patch.paperTheme)
+        ? patch.paperTheme
+        : patch.paperTheme === undefined
+          ? current.paperTheme
+          : DEFAULT_READER_PREFERENCES.paperTheme;
+    const fontSize =
+      patch.fontSize === undefined ? current.fontSize : clampReaderFontSize(patch.fontSize);
+    let fontFamily = current.fontFamily;
+    if (patch.fontFamily !== undefined) {
+      if (isReaderFontBuiltin(patch.fontFamily)) {
+        fontFamily = patch.fontFamily;
+      } else if (isCustomFontFamilyRef(patch.fontFamily)) {
+        const id = patch.fontFamily.slice('custom:'.length);
+        const fonts = await readCustomFontsInTx(tx);
+        fontFamily = fonts.some((font) => font.id === id)
+          ? patch.fontFamily
+          : DEFAULT_READER_PREFERENCES.fontFamily;
+      } else {
+        fontFamily = DEFAULT_READER_PREFERENCES.fontFamily;
+      }
+    }
+    const turnMode =
+      patch.turnMode !== undefined && isReaderTurnMode(patch.turnMode)
+        ? patch.turnMode
+        : patch.turnMode === undefined
+          ? current.turnMode
+          : DEFAULT_READER_TURN_MODE;
+    const next: ReaderPreferences = { paperTheme, fontSize, fontFamily, turnMode };
     await writeAppMeta(tx, APP_META_KEYS.readerPaperTheme, next.paperTheme, nowMs);
     await writeAppMeta(tx, APP_META_KEYS.readerFontSize, String(next.fontSize), nowMs);
+    if (patch.fontFamily !== undefined) {
+      await writeAppMeta(tx, APP_META_KEYS.readerFontFamily, next.fontFamily, nowMs);
+    }
+    if (patch.turnMode !== undefined) {
+      await writeAppMeta(tx, APP_META_KEYS.readerTurnMode, next.turnMode, nowMs);
+    }
     return next;
   });
 }
 
-/** 事务内读取偏好（避免 set 时嵌套驱动顶层调用）。 */
-async function readPreferencesInTx(
-  tx: SqliteTransactionExecutor,
-): Promise<ReaderPreferences> {
-  const rows = await tx.getAll<{ key: string; value: string }>(
-    'SELECT key, value FROM app_meta WHERE key IN (?, ?)',
-    [APP_META_KEYS.readerPaperTheme, APP_META_KEYS.readerFontSize],
+async function readPreferences(executor: SqliteTransactionExecutor): Promise<ReaderPreferences> {
+  const rows = await executor.getAll<{ key: string; value: string }>(
+    'SELECT key, value FROM app_meta WHERE key IN (?, ?, ?, ?)',
+    [
+      APP_META_KEYS.readerPaperTheme,
+      APP_META_KEYS.readerFontSize,
+      APP_META_KEYS.readerFontFamily,
+      APP_META_KEYS.readerTurnMode,
+    ],
   );
-  let paperTheme: ReaderPaperTheme = DEFAULT_READER_PREFERENCES.paperTheme;
-  let fontSize: number = DEFAULT_READER_PREFERENCES.fontSize;
-  for (const row of rows) {
-    if (row.key === APP_META_KEYS.readerPaperTheme && isReaderPaperTheme(row.value)) {
-      paperTheme = row.value;
-    } else if (row.key === APP_META_KEYS.readerFontSize) {
-      fontSize = clampReaderFontSize(Number(row.value));
+  let { paperTheme, fontSize, fontFamily, turnMode } = DEFAULT_READER_PREFERENCES;
+  for (const { key, value } of rows) {
+    if (key === APP_META_KEYS.readerPaperTheme && isReaderPaperTheme(value)) {
+      paperTheme = value;
+    } else if (key === APP_META_KEYS.readerFontSize) {
+      fontSize = clampReaderFontSize(Number(value));
+    } else if (key === APP_META_KEYS.readerFontFamily && isReaderFontFamily(value)) {
+      fontFamily = value;
+    } else if (key === APP_META_KEYS.readerTurnMode && isReaderTurnMode(value)) {
+      turnMode = value;
     }
   }
-  return { paperTheme, fontSize };
+  return { paperTheme, fontSize, fontFamily, turnMode };
+}
+
+/* ------------------------------------------------------------------ */
+/* 自定义字体注册表（VAN-319）                                         */
+/* ------------------------------------------------------------------ */
+
+function normalizeCustomFont(item: unknown): ReaderCustomFont | null {
+  if (typeof item !== 'object' || item === null) return null;
+  const { id, displayName, format, sizeBytes, addedAtMs } = item as Record<string, unknown>;
+  if (
+    !isValidUuid(id) ||
+    typeof displayName !== 'string' || displayName.trim().length === 0 ||
+    (format !== 'ttf' && format !== 'otf') ||
+    typeof sizeBytes !== 'number' || !Number.isSafeInteger(sizeBytes) ||
+    sizeBytes < 1 || sizeBytes > READER_CUSTOM_FONT_MAX_BYTES ||
+    typeof addedAtMs !== 'number' || !Number.isSafeInteger(addedAtMs) || addedAtMs < 0
+  ) {
+    return null;
+  }
+  return { id, displayName: displayName.trim(), format, sizeBytes, addedAtMs };
+}
+
+/** 读取至多八条合法、互不重复的字体元数据。 */
+export function parseCustomFontRegistry(raw: string | null): readonly ReaderCustomFont[] {
+  if (raw === null) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(parsed)) return [];
+  const fonts: ReaderCustomFont[] = [];
+  const seen = new Set<string>();
+  for (const item of parsed) {
+    const font = normalizeCustomFont(item);
+    if (font === null) continue;
+    const id = font.id.toLowerCase();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    fonts.push(font);
+    if (fonts.length === READER_CUSTOM_FONT_LIMIT) break;
+  }
+  return fonts.sort((a, b) => a.addedAtMs - b.addedAtMs);
+}
+
+async function readCustomFontsInTx(executor: SqliteTransactionExecutor): Promise<readonly ReaderCustomFont[]> {
+  return parseCustomFontRegistry(await readAppMeta(executor, APP_META_KEYS.readerCustomFonts));
+}
+
+/** 读取自定义字体注册表（坏 JSON / 脏项跳过，按导入先后升序）。 */
+export async function getReaderCustomFonts(
+  driver: SqliteDriver,
+): Promise<readonly ReaderCustomFont[]> {
+  return readCustomFontsInTx(driver);
+}
+
+/**
+ * 注册自定义字体并可选立即选中（原子提交）。
+ *
+ * 规则：
+ * - `font.id` 必须是合法 uuid；重复导入同一 id 报错（去重：注册表不重复收项）；
+ * - 注册表满 `READER_CUSTOM_FONT_LIMIT` 条时拒绝导入；
+ * - `options.select === true` 时同一事务内把 `reader_font_family` 写成 `custom:<id>`；
+ * - `options.select === false`（缺省）不触碰当前选中偏好。
+ */
+export async function addReaderCustomFont(
+  driver: SqliteDriver,
+  font: ReaderCustomFont,
+  options: { readonly select?: boolean } = {},
+): Promise<void> {
+  const clean = normalizeCustomFont(font);
+  if (clean === null) throw new Error('字体信息无效，请重新选择文件');
+  await driver.withTransaction(async (tx) => {
+    const fonts = await readCustomFontsInTx(tx);
+    if (fonts.some((existing) => existing.id.toLowerCase() === clean.id.toLowerCase())) {
+      throw new Error('这款自定义字体已存在');
+    }
+    if (fonts.length >= READER_CUSTOM_FONT_LIMIT) {
+      throw new Error(`自定义字体已达 ${READER_CUSTOM_FONT_LIMIT} 款上限，删除一款后可以继续导入`);
+    }
+    await writeAppMeta(
+      tx,
+      APP_META_KEYS.readerCustomFonts,
+      JSON.stringify([...fonts, clean]),
+    );
+    if (options.select === true) {
+      await writeAppMeta(
+        tx,
+        APP_META_KEYS.readerFontFamily,
+        `custom:${clean.id}`,
+      );
+    }
+  });
+}
+
+/**
+ * 删除自定义字体注册项（原子提交）。
+ *
+ * - 注册表项不存在时静默返回（幂等）；
+ * - 当前 `reader_font_family` 正指向该字体时，同一事务内先回落写 `system`
+ *   再移除注册项（先写 system 保证任何读侧自愈看到的都是合法状态）。
+ */
+export async function removeReaderCustomFont(
+  driver: SqliteDriver,
+  id: string,
+): Promise<void> {
+  if (!isValidUuid(id)) {
+    throw new Error(`自定义字体 id 必须是合法 uuid，收到：${String(id)}`);
+  }
+  await driver.withTransaction(async (tx) => {
+    const fonts = await readCustomFontsInTx(tx);
+    if (!fonts.some((font) => font.id === id)) {
+      return;
+    }
+    const currentFamily = await readAppMeta(tx, APP_META_KEYS.readerFontFamily);
+    if (currentFamily === `custom:${id}`) {
+      await writeAppMeta(tx, APP_META_KEYS.readerFontFamily, DEFAULT_READER_PREFERENCES.fontFamily);
+    }
+    await writeAppMeta(
+      tx,
+      APP_META_KEYS.readerCustomFonts,
+      JSON.stringify(fonts.filter((font) => font.id !== id)),
+    );
+  });
+}
+
+/**
+ * 仅当当前选中字体等于 `fontFamily` 时，原子回落到 `system`；否则不改动。
+ *
+ * 供打开阅读器时自愈使用：发现引用的注册项已被删除时调用本函数回落，
+ * 返回是否发生了回落（false 表示当前选中的不是该字体，未做任何写入）。
+ */
+export async function resetReaderFontFamilyIfSelected(
+  driver: SqliteDriver,
+  fontFamily: ReaderFontFamily,
+): Promise<boolean> {
+  return driver.withTransaction(async (tx) => {
+    const current = await readAppMeta(tx, APP_META_KEYS.readerFontFamily);
+    if (current !== fontFamily) {
+      return false;
+    }
+    await writeAppMeta(tx, APP_META_KEYS.readerFontFamily, DEFAULT_READER_PREFERENCES.fontFamily);
+    return true;
+  });
 }

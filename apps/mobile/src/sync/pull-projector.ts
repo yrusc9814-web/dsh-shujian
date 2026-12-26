@@ -9,7 +9,8 @@
  * 不变量：
  * - 个人同步拉回的 `highlights.member_id` 恒为 `NULL`（本人划线所有权）；
  * - 阅读进度 monotonic 合并（`mergeReadingFurthest` / `mergeReadingResume`），
- *   且本机存在未推 `resume` / `reset` 时保护本地 `resume_*` 与 `local_scroll_offset`；
+ *   且本机存在未推 `resume` / `reset` 时保护本地 `resume_*` 与三列本机锚点
+ *   （`local_scroll_offset` / `local_char_offset` / `local_anchor_content_hash`）；
  * - 双槽批注三态回放：`string` 更新/复活，`null` 软删对应单槽，`undefined` 保持不动；
  * - 任何外键依赖事件在本机找不到书时写入 `sync_deferred_book_states`，绝不撞外键；
  * - 不修改 `sync_outbox` / `sync_acked_events` 行数（只回填业务表字段）。
@@ -66,6 +67,8 @@ interface ProgressRow {
   readonly resume_chapter_index: number;
   readonly resume_paragraph_index: number;
   readonly local_scroll_offset: number;
+  readonly local_char_offset: number;
+  readonly local_anchor_content_hash: string | null;
   readonly updated_at_ms: number;
 }
 
@@ -148,30 +151,6 @@ interface PendingOutboxLiteRow {
   readonly acked_seq: number | null;
 }
 
-async function readPendingLocalEvents(
-  executor: SqliteTransactionExecutor,
-  eventTypes: readonly string[],
-): Promise<{ readonly eventType: string; readonly payload: Record<string, unknown> }[]> {
-  const placeholders = eventTypes.map(() => '?').join(', ');
-  const rows = await executor.getAll<PendingOutboxLiteRow>(
-    `SELECT event_type, payload_json FROM sync_outbox
-      WHERE origin = 'local' AND delivery_state = 'pending' AND event_type IN (${placeholders})`,
-    [...eventTypes],
-  );
-  const out: { readonly eventType: string; readonly payload: Record<string, unknown> }[] = [];
-  for (const row of rows) {
-    try {
-      const parsed: unknown = JSON.parse(row.payload_json);
-      if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
-        out.push({ eventType: row.event_type, payload: parsed as Record<string, unknown> });
-      }
-    } catch {
-      // 坏 JSON 只跳过，不阻断投影。
-    }
-  }
-  return out;
-}
-
 /**
  * 保护本机阅读续读进度不被远端旧值回退。
  *
@@ -228,22 +207,46 @@ async function hasProtectedLocalProgress(
 }
 
 /**
- * 本机是否存在针对该 highlightId 的未推送 `highlight_upsert` / `highlight_delete`。
+ * 划线保护判定（T-VAN-318 / D04）：远端 `highlight_upsert` / `highlight_delete`
+ * 是否必须给本机状态让路。命中任一条件即保护：
+ * - 本机存在针对该 highlightId 的未推送（pending）`highlight_upsert` / `highlight_delete`；
+ * - 本机同 highlightId 的 ACK 事件 `acked_seq` 严格大于远端 `server_seq`（本机
+ *   更新的状态已生效，绝不让更早的远端事件覆盖；`acked_seq` 相等视为同一事件，
+ *   走幂等重放，不保护）；
+ * - 本地划线行已有 `server_seq` 严格大于远端 `server_seq`（该行已被更新的服务端
+ *   确认覆盖，旧远端事件不得回退本地行）。
+ *
+ * 与 `hasProtectedLocalProgress` 同一严谨口径：direct 投影（Pull 第 3 层）与
+ * 书包入库后的 deferred replay（`replayDeferredBookStates`）都必须先过这道闸。
  */
-async function hasPendingLocalHighlight(
-  executor: SqliteTransactionExecutor,
+export async function hasProtectedLocalHighlight(
+  tx: SqliteTransactionExecutor,
   highlightId: string,
+  incomingServerSeq: number,
 ): Promise<boolean> {
-  const pending = await readPendingLocalEvents(executor, [
-    'highlight_upsert',
-    'highlight_delete',
-  ]);
-  for (const entry of pending) {
-    if (entry.payload.highlightId === highlightId) {
-      return true;
+  const rows = await tx.getAll<{ readonly payload_json: string }>(
+    `SELECT so.payload_json FROM sync_outbox so
+       LEFT JOIN sync_acked_events ack ON ack.client_event_id = so.client_event_id
+      WHERE so.origin = 'local' AND so.event_type IN ('highlight_upsert', 'highlight_delete')
+        AND (so.delivery_state = 'pending'
+             OR (so.delivery_state = 'acked' AND ? >= 0 AND ack.acked_seq > ?))`,
+    [incomingServerSeq, incomingServerSeq],
+  );
+  for (const row of rows) {
+    try {
+      const payload = JSON.parse(row.payload_json) as { highlightId?: unknown } | null;
+      if (payload?.highlightId === highlightId) {
+        return true;
+      }
+    } catch {
+      // 损坏的历史载荷不阻断拉取。
     }
   }
-  return false;
+  const localRow = await tx.getFirst<{ readonly server_seq: number }>(
+    'SELECT server_seq FROM highlights WHERE id = ? AND member_id IS NULL AND server_seq > ?',
+    [highlightId, incomingServerSeq],
+  );
+  return incomingServerSeq >= 0 && localRow !== null;
 }
 
 /* ------------------------------------------------------------------ */
@@ -348,7 +351,8 @@ async function readProgressRow(
   return tx.getFirst<ProgressRow>(
     `SELECT book_id, reset_epoch, furthest_reset_epoch, furthest_chapter_index,
             furthest_paragraph_index, resume_reset_epoch, resume_chapter_index,
-            resume_paragraph_index, local_scroll_offset, updated_at_ms
+            resume_paragraph_index, local_scroll_offset, local_char_offset,
+            local_anchor_content_hash, updated_at_ms
        FROM reading_progress WHERE book_id = ?`,
     [bookId],
   );
@@ -387,6 +391,8 @@ async function writeProgressRow(
     readonly resumeChapterIndex: number;
     readonly resumeParagraphIndex: number;
     readonly localScrollOffset: number;
+    readonly localCharOffset: number;
+    readonly localAnchorContentHash: string | null;
   },
   nowMs: number,
 ): Promise<void> {
@@ -394,7 +400,8 @@ async function writeProgressRow(
     `UPDATE reading_progress
         SET reset_epoch = ?, furthest_reset_epoch = ?, furthest_chapter_index = ?,
             furthest_paragraph_index = ?, resume_reset_epoch = ?, resume_chapter_index = ?,
-            resume_paragraph_index = ?, local_scroll_offset = ?, updated_at_ms = ?
+            resume_paragraph_index = ?, local_scroll_offset = ?, local_char_offset = ?,
+            local_anchor_content_hash = ?, updated_at_ms = ?
       WHERE book_id = ?`,
     [
       next.resetEpoch,
@@ -405,6 +412,8 @@ async function writeProgressRow(
       next.resumeChapterIndex,
       next.resumeParagraphIndex,
       next.localScrollOffset,
+      next.localCharOffset,
+      next.localAnchorContentHash,
       nowMs,
       row.book_id,
     ],
@@ -446,6 +455,8 @@ async function projectReadingFurthest(
       resumeChapterIndex: row.resume_chapter_index,
       resumeParagraphIndex: row.resume_paragraph_index,
       localScrollOffset: row.local_scroll_offset,
+      localCharOffset: row.local_char_offset,
+      localAnchorContentHash: row.local_anchor_content_hash,
     },
     context.nowMs,
   );
@@ -479,6 +490,11 @@ async function projectReadingResume(
     paragraphIndex: payload.paragraphIndex,
   });
   const resetEpoch = Math.max(row.reset_epoch, merged.resetEpoch);
+  // 只有 resume 的章号或段号实际发生变化时，本机精确锚点（滚动 / 字符 / 正文哈希）
+  // 才失效清零；同位置重放或旧轮次被拒绝时保留原三列。
+  const resumeMoved =
+    merged.chapterIndex !== row.resume_chapter_index ||
+    merged.paragraphIndex !== row.resume_paragraph_index;
   await writeProgressRow(
     tx,
     row,
@@ -490,7 +506,9 @@ async function projectReadingResume(
       resumeResetEpoch: merged.resetEpoch,
       resumeChapterIndex: merged.chapterIndex,
       resumeParagraphIndex: merged.paragraphIndex,
-      localScrollOffset: row.local_scroll_offset,
+      localScrollOffset: resumeMoved ? 0 : row.local_scroll_offset,
+      localCharOffset: resumeMoved ? 0 : row.local_char_offset,
+      localAnchorContentHash: resumeMoved ? null : row.local_anchor_content_hash,
     },
     context.nowMs,
   );
@@ -545,6 +563,8 @@ async function projectReadingReset(
       resumeChapterIndex: mergedResume.chapterIndex,
       resumeParagraphIndex: mergedResume.paragraphIndex,
       localScrollOffset: protectResume ? row.local_scroll_offset : 0,
+      localCharOffset: protectResume ? row.local_char_offset : 0,
+      localAnchorContentHash: protectResume ? row.local_anchor_content_hash : null,
     },
     context.nowMs,
   );
@@ -602,9 +622,6 @@ async function projectHighlightUpsert(
   context: ProjectEventContext,
 ): Promise<ProjectEventOutcome> {
   const payload = event.payload;
-  if (await hasPendingLocalHighlight(tx, payload.highlightId)) {
-    return { status: 'skipped', reason: 'local_pending_highlight' };
-  }
   const existing = await tx.getFirst<HighlightRow>(
     `SELECT id, book_id, pack_id, pack_version, is_favorite, deleted_at_ms, created_at_ms
        FROM highlights WHERE id = ?`,
@@ -706,9 +723,6 @@ async function projectHighlightDelete(
     [highlightId],
   );
   if (existing !== null) {
-    if (await hasPendingLocalHighlight(tx, highlightId)) {
-      return { status: 'skipped', reason: 'local_pending_highlight' };
-    }
     await tx.run(
       `UPDATE highlights
           SET deleted_at_ms = ?, updated_at_ms = ?, server_seq = ?
@@ -798,6 +812,9 @@ export async function projectEventIntoLocal(
     }
     case 'highlight_upsert': {
       const payload = event.payload;
+      if (await hasProtectedLocalHighlight(tx, payload.highlightId, context.serverSeq)) {
+        return { status: 'skipped', reason: 'local_pending_highlight' };
+      }
       const book = await resolveLocalBookRow(tx, payload.bookId, context.forcedLocalBookId);
       if (book === null) {
         await writeDeferredEvent(tx, event, payload.bookId, context);
@@ -806,6 +823,9 @@ export async function projectEventIntoLocal(
       return projectHighlightUpsert(tx, event, book, context);
     }
     case 'highlight_delete':
+      if (await hasProtectedLocalHighlight(tx, event.payload.highlightId, context.serverSeq)) {
+        return { status: 'skipped', reason: 'local_pending_highlight' };
+      }
       return projectHighlightDelete(tx, event, context);
     case 'quiz_attempt': {
       const payload = event.payload;
