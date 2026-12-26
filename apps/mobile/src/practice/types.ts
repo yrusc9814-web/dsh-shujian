@@ -184,6 +184,13 @@ export interface PracticeSessionSnapshot {
   readonly sessionId: string;
   /** null = 全部藏书；否则限定单书。 */
   readonly scopeBookId: string | null;
+  /**
+   * 小测按题型筛选（VAN-323）：null = 全部题型；否则只抽取该题型的题。
+   *
+   * 旧快照缺失该字段一律归一化为 `null`（全部题型），
+   * 保证历史快照 100% 向后兼容（绝不因升级丢失未完成进度）。
+   */
+  readonly scopeQuestionType?: PracticeQuestionType | null;
   /** 本轮题序（跨书唯一）。 */
   readonly items: readonly PracticeQuestionKey[];
   /** 当前停靠题号；最后一题答完仍指向末题，另有 `completed`。 */

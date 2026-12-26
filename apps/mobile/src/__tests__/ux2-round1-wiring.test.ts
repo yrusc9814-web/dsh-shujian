@@ -84,11 +84,11 @@ describe('C2b 建书成功提示量词统一为「本」', () => {
   });
 });
 
-describe('C3 情境对练隐藏 UI 入口但保留代码', () => {
+describe('C3 情境对练正式启用 UI 入口并保留代码', () => {
   const source = readSource('../practice/PracticeScreen.tsx');
 
-  it('入口开关为 false，Chip 受控隐藏；RoleplayPanel 与逻辑保留', () => {
-    expect(source).toContain('const ROLEPLAY_ENTRY_VISIBLE = false;');
+  it('入口开关为 true，Chip 正常展示；RoleplayPanel 与逻辑保留', () => {
+    expect(source).toContain('const ROLEPLAY_ENTRY_VISIBLE = true;');
     expect(source).toContain('{ROLEPLAY_ENTRY_VISIBLE ? (');
     expect(source).toContain('onPress={handleSelectRoleplay}');
     expect(source).toContain('function RoleplayPanel(');

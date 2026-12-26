@@ -17,11 +17,11 @@
  * - 任何数据库 / 网络 / 通知异常都收敛为温和文案与胶囊提示，绝不让设置页崩溃。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { ReactElement, RefObject } from 'react';
-import { Pressable, ScrollView, StyleSheet, Switch, TextInput, View } from 'react-native';
+import type { ReactElement, ReactNode, RefObject } from 'react';
+import { Animated, Pressable, ScrollView, StyleSheet, Switch, TextInput, View } from 'react-native';
 import type { LayoutChangeEvent } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { ArrowLeft } from 'lucide-react-native';
+import { ArrowLeft, ChevronDown, ChevronRight } from 'lucide-react-native';
 
 import type { AiProvider } from '@glint/core';
 
@@ -41,6 +41,7 @@ import {
   showPillToast,
 } from '../components';
 import { useKeyboardAvoidScroll } from '../components/use-keyboard-avoid-scroll';
+import { useEffectiveReducedMotion } from '../components/motion';
 import { colors, layout, radii, SansText, SerifText, spacing } from '../theme';
 import { DEFAULT_AI_PROVIDER, expoSecureSecretStore, readPublicAiSettings, saveAiSettings } from '../ai';
 import type { SqliteDriver } from '../db/driver';
@@ -95,7 +96,10 @@ import {
   clampNameToCodePointLimit,
   countNameCodePoints,
   describeClubRoleLabel,
+  describeClubSectionSummary,
   describeClubSyncStatusLine,
+  describeAiSectionSummary,
+  describeReminderSectionSummary,
   describeUnboundClubSyncLine,
   formatReminderTime,
   isReminderPresetSelected,
@@ -105,12 +109,13 @@ import {
   placeholderBaseUrl,
   placeholderModel,
   resolveFormBottomPadding,
+  resolveInitialExpandedSection,
   resolveInitialSectionScrollY,
   shiftReminderTime,
   summarizeSyncStatus,
   validateJoinForm,
 } from './view-model';
-import type { JoinFormErrors, SettingsInitialSection } from './view-model';
+import type { JoinFormErrors, SettingsAccordionSection, SettingsInitialSection } from './view-model';
 
 /** 覆盖层 props（宿主据此接线，字段名不可更动）。 */
 export interface SettingsOverlayProps {
@@ -225,6 +230,39 @@ function SettingsField({
 
 /** 未绑定态的三种加入方式。 */
 type ClubJoinMode = 'invite' | 'transfer' | 'bootstrap';
+
+/**
+ * 手风琴展开体的淡入容器（VAN-326）。
+ *
+ * 挂载时从 opacity 0 淡入到 1；`reducedMotion` 时跳过过渡直接落终态，
+ * 尊重系统「减弱动态效果」。零缩放、零位移、零阴影。
+ */
+function AccordionReveal({
+  reducedMotion,
+  children,
+}: {
+  readonly reducedMotion: boolean;
+  readonly children: ReactNode;
+}): ReactElement {
+  const fade = useRef(new Animated.Value(reducedMotion ? 1 : 0)).current;
+  useEffect(() => {
+    if (reducedMotion) {
+      fade.setValue(1);
+      return undefined;
+    }
+    fade.setValue(0);
+    const animation = Animated.timing(fade, {
+      toValue: 1,
+      duration: 150,
+      useNativeDriver: true,
+    });
+    animation.start();
+    return () => {
+      animation.stop();
+    };
+  }, [fade, reducedMotion]);
+  return <Animated.View style={{ opacity: fade }}>{children}</Animated.View>;
+}
 
 /** 我的换机码瞬态展示（组件卸载即销毁，绝不持久化）。 */
 interface MyTransferCodeView {
@@ -346,6 +384,25 @@ export function SettingsOverlay({
       setClubSectionY(nextY);
     }
   }, []);
+
+  /**
+   * VAN-326 手风琴：三行默认收起、任一时刻最多展开一个。
+   * 外部带 `initialSection === 'club'` 打开时自动展开书院区。
+   */
+  const [expandedSection, setExpandedSection] = useState<SettingsAccordionSection | null>(() =>
+    resolveInitialExpandedSection(initialSection),
+  );
+  const toggleSection = useCallback((section: SettingsAccordionSection) => {
+    setExpandedSection((previous) => (previous === section ? null : section));
+  }, []);
+  useEffect(() => {
+    const initial = resolveInitialExpandedSection(initialSection);
+    if (initial !== null) {
+      setExpandedSection(initial);
+    }
+  }, [initialSection]);
+  /** 展开体淡入过渡时长；减弱动态时直接落终态（不播过渡）。 */
+  const reduceMotion = useEffectiveReducedMotion();
 
   useEffect(() => {
     if (!driverReady || !aiHydrated) {
@@ -1186,6 +1243,10 @@ export function SettingsOverlay({
     : [];
   const clubBusy = clubBusyKind !== 'none';
   const clubInputsDisabled = clubBusy || driver === null;
+  /** 手风琴三个区块的展开态（单展开互斥）。 */
+  const aiExpanded = expandedSection === 'ai';
+  const reminderExpanded = expandedSection === 'reminder';
+  const clubExpanded = expandedSection === 'club';
 
   const renderUnboundClub = (): ReactElement => {
     // 未绑定只显示这一条同步提示（不再叠加状态行与待同步记录行造成三行重复）。
@@ -1609,145 +1670,211 @@ export function SettingsOverlay({
         showsVerticalScrollIndicator={false}
       >
         {/* 1. AI 伴读与简评 */}
-        <SectionHead title="AI 伴读与简评" subtitle="密钥只存进系统安全存储。" />
-        <View style={styles.sectionBody}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityState={{ expanded: aiExpanded }}
+          onPress={() => {
+            toggleSection('ai');
+          }}
+          style={styles.sectionHeader}
+          hitSlop={{ top: 8, bottom: 8 }}
+        >
+          <View style={styles.sectionHeadText}>
+            <SectionHead title="AI 伴读与简评" subtitle="密钥只存进系统安全存储。" />
+          </View>
           <SansText
             variant="meta"
-            style={[styles.statusLine, hasApiKey ? null : styles.statusLineIdle]}
+            numberOfLines={1}
+            ellipsizeMode="tail"
+            style={styles.sectionSummaryTrailing}
           >
-            {maskStoredApiKey(hasApiKey)}
+            {describeAiSectionSummary({ hasApiKey, provider })}
           </SansText>
-          <View style={styles.chipRow}>
-            {buildAiProviderChips().map((chip) => (
-              <Chip
-                key={chip.value}
-                label={chip.label}
-                selected={provider === chip.value}
-                onPress={() => {
-                  markAiFieldEdited('provider');
-                  setProvider(chip.value);
-                }}
-              />
-            ))}
+          <View style={styles.headerChevronSlot}>
+            {aiExpanded ? (
+              <ChevronDown size={16} color={colors.ink3} pointerEvents="none" />
+            ) : (
+              <ChevronRight size={16} color={colors.ink3} pointerEvents="none" />
+            )}
           </View>
-          {aiReady ? (
-            <>
-              <SettingsField
-                label="API Key"
-                hint="保存后只写入系统安全存储，可随时清除。"
-                value={apiKeyDraft}
-                onChangeText={(text) => {
-                  // API Key 输入框没有首屏回填（恒为空串），无需脏输入标记。
-                  setApiKeyDraft(text);
-                }}
-                placeholder={hasApiKey ? '已保存密钥，留空保持不变' : '粘贴你的 API Key'}
-                accessibilityLabel="AI API Key"
-                secureTextEntry
-                editable={!savingAi && !clearingKey}
-              />
-              <Pressable
-                accessibilityRole="button"
-                accessibilityState={{ expanded: aiAdvancedOpen }}
-                onPress={() => {
-                  aiAdvancedTouchedRef.current = true;
-                  setAiAdvancedOpen((previous) => !previous);
-                }}
-                style={styles.advancedToggle}
+        </Pressable>
+        {aiExpanded ? (
+          <AccordionReveal reducedMotion={reduceMotion}>
+            <View style={styles.sectionBody}>
+              <SansText
+                variant="meta"
+                style={[styles.statusLine, hasApiKey ? null : styles.statusLineIdle]}
               >
-                <SansText variant="meta" style={styles.advancedToggleLabel}>
-                  高级选项（自定义地址与模型）
-                </SansText>
-                <SansText variant="caption" style={styles.advancedToggleState}>
-                  {aiAdvancedOpen ? '收起' : '展开'}
-                </SansText>
-              </Pressable>
-              {aiAdvancedOpen ? (
-                <View style={styles.advancedFields}>
-                  <SettingsField
-                    label="Base URL"
-                    hint="留空则使用该厂商默认地址。"
-                    value={baseUrlDraft}
-                    onChangeText={(text) => {
-                      markAiFieldEdited('baseUrl');
-                      setBaseUrlDraft(text);
-                    }}
-                    placeholder={placeholderBaseUrl(provider)}
-                    accessibilityLabel="AI Base URL"
-                    editable={!savingAi && !clearingKey}
-                  />
-                  <SettingsField
-                    label="模型"
-                    hint="留空则使用该厂商默认模型。"
-                    value={modelDraft}
-                    onChangeText={(text) => {
-                      markAiFieldEdited('model');
-                      setModelDraft(text);
-                    }}
-                    placeholder={placeholderModel(provider)}
-                    accessibilityLabel="AI 模型名"
-                    editable={!savingAi && !clearingKey}
-                  />
-                </View>
-              ) : null}
-              <KeyCapsule
-                label={savingAi ? '保存中…' : '保存配置'}
-                onPress={() => {
-                  void handleSaveAi();
-                }}
-                disabled={savingAi || clearingKey}
-                style={styles.primaryAction}
-              />
-              {hasApiKey ? (
-                <QuietCapsule
-                  label="清除密钥"
-                  size="small"
-                  style={styles.clearKey}
-                  onPress={() => {
-                    void handleClearKey();
-                  }}
-                  disabled={savingAi || clearingKey}
-                />
-              ) : null}
-            </>
-          ) : (
-            <>
-              <SansText variant="meta" style={styles.placeholderCopy}>
-                {driverReady ? '数据正在准备，请稍后再试' : '正在准备…'}
+                {maskStoredApiKey(hasApiKey)}
               </SansText>
-              <KeyCapsule label="保存配置" onPress={() => {}} disabled style={styles.primaryAction} />
-            </>
-          )}
-        </View>
+              <View style={styles.chipRow}>
+                {buildAiProviderChips().map((chip) => (
+                  <Chip
+                    key={chip.value}
+                    label={chip.label}
+                    selected={provider === chip.value}
+                    onPress={() => {
+                      markAiFieldEdited('provider');
+                      setProvider(chip.value);
+                    }}
+                  />
+                ))}
+              </View>
+              {aiReady ? (
+                <>
+                  <SettingsField
+                    label="API Key"
+                    hint="保存后只写入系统安全存储，可随时清除。"
+                    value={apiKeyDraft}
+                    onChangeText={(text) => {
+                      // API Key 输入框没有首屏回填（恒为空串），无需脏输入标记。
+                      setApiKeyDraft(text);
+                    }}
+                    placeholder={hasApiKey ? '已保存密钥，留空保持不变' : '粘贴你的 API Key'}
+                    accessibilityLabel="AI API Key"
+                    secureTextEntry
+                    editable={!savingAi && !clearingKey}
+                  />
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityState={{ expanded: aiAdvancedOpen }}
+                    onPress={() => {
+                      aiAdvancedTouchedRef.current = true;
+                      setAiAdvancedOpen((previous) => !previous);
+                    }}
+                    style={styles.advancedToggle}
+                  >
+                    <SansText variant="meta" style={styles.advancedToggleLabel}>
+                      高级选项（自定义地址与模型）
+                    </SansText>
+                    <SansText variant="caption" style={styles.advancedToggleState}>
+                      {aiAdvancedOpen ? '收起' : '展开'}
+                    </SansText>
+                  </Pressable>
+                  {aiAdvancedOpen ? (
+                    <View style={styles.advancedFields}>
+                      <SettingsField
+                        label="Base URL"
+                        hint="留空则使用该厂商默认地址。"
+                        value={baseUrlDraft}
+                        onChangeText={(text) => {
+                          markAiFieldEdited('baseUrl');
+                          setBaseUrlDraft(text);
+                        }}
+                        placeholder={placeholderBaseUrl(provider)}
+                        accessibilityLabel="AI Base URL"
+                        editable={!savingAi && !clearingKey}
+                      />
+                      <SettingsField
+                        label="模型"
+                        hint="留空则使用该厂商默认模型。"
+                        value={modelDraft}
+                        onChangeText={(text) => {
+                          markAiFieldEdited('model');
+                          setModelDraft(text);
+                        }}
+                        placeholder={placeholderModel(provider)}
+                        accessibilityLabel="AI 模型名"
+                        editable={!savingAi && !clearingKey}
+                      />
+                    </View>
+                  ) : null}
+                  <KeyCapsule
+                    label={savingAi ? '保存中…' : '保存配置'}
+                    onPress={() => {
+                      void handleSaveAi();
+                    }}
+                    disabled={savingAi || clearingKey}
+                    style={styles.primaryAction}
+                  />
+                  {hasApiKey ? (
+                    <QuietCapsule
+                      label="清除密钥"
+                      size="small"
+                      style={styles.clearKey}
+                      onPress={() => {
+                        void handleClearKey();
+                      }}
+                      disabled={savingAi || clearingKey}
+                    />
+                  ) : null}
+                </>
+              ) : (
+                <>
+                  <SansText variant="meta" style={styles.placeholderCopy}>
+                    {driverReady ? '数据正在准备，请稍后再试' : '正在准备…'}
+                  </SansText>
+                  <KeyCapsule label="保存配置" onPress={() => {}} disabled style={styles.primaryAction} />
+                </>
+              )}
+            </View>
+          </AccordionReveal>
+        ) : null}
 
         <Hairline style={styles.sectionDivider} />
 
         {/* 2. 每日学习提醒 */}
-        <SectionHead title="每日学习提醒" subtitle="只在本机触发，不需要登录或联网。" />
-        <View style={styles.sectionBody}>
-          <View style={styles.reminderHead}>
-            <SerifText style={styles.reminderTime}>
-              {formatReminderTime(reminderHour, reminderMinute)}
-            </SerifText>
-            <View style={styles.reminderSwitchWrap}>
-              <Switch
-                value={reminderEnabled}
-                onValueChange={() => {
-                  void handleToggleReminder();
-                }}
-                disabled={reminderBusy || !reminderReady}
-                trackColor={{ false: colors.ink3, true: colors.baize }}
-                thumbColor={colors.sheet}
-                accessibilityLabel="每日学习提醒开关"
-              />
+        <View style={styles.reminderRow}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ expanded: reminderExpanded }}
+            onPress={() => {
+              toggleSection('reminder');
+            }}
+            style={[styles.sectionHeader, styles.reminderHeaderPress]}
+            hitSlop={{ top: 8, bottom: 8 }}
+          >
+            <View style={styles.sectionHeadText}>
+              <SectionHead title="每日学习提醒" subtitle="只在本机触发，不需要登录或联网。" />
+              <SansText variant="meta" style={styles.sectionSummary}>
+                {describeReminderSectionSummary({
+                  enabled: reminderEnabled,
+                  hour: reminderHour,
+                  minute: reminderMinute,
+                })}
+              </SansText>
             </View>
+          </Pressable>
+          <View style={styles.reminderSwitchWrap}>
+            <Switch
+              value={reminderEnabled}
+              onValueChange={() => {
+                void handleToggleReminder();
+              }}
+              disabled={reminderBusy || !reminderReady}
+              trackColor={{ false: colors.ink3, true: colors.baize }}
+              thumbColor={colors.sheet}
+              accessibilityLabel="每日学习提醒开关"
+            />
           </View>
-          <SansText variant="meta" style={styles.statusLine}>
-            {reminderEnabled
-              ? '到点会收到一条温和的轻读提醒。'
-              : '开启后每天到点提醒你读一段句子。'}
-          </SansText>
-          {reminderEnabled ? (
-            <>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={reminderExpanded ? '收起每日学习提醒' : '展开每日学习提醒'}
+            accessibilityState={{ expanded: reminderExpanded }}
+            onPress={() => {
+              toggleSection('reminder');
+            }}
+            style={styles.chevronKey}
+            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+          >
+            {reminderExpanded ? (
+              <ChevronDown size={16} color={colors.ink3} pointerEvents="none" />
+            ) : (
+              <ChevronRight size={16} color={colors.ink3} pointerEvents="none" />
+            )}
+          </Pressable>
+        </View>
+        {reminderExpanded ? (
+          <AccordionReveal reducedMotion={reduceMotion}>
+            <View style={styles.sectionBody}>
+              <SerifText style={styles.reminderTime}>
+                {formatReminderTime(reminderHour, reminderMinute)}
+              </SerifText>
+              <SansText variant="meta" style={styles.statusLine}>
+                {reminderEnabled
+                  ? '到点会收到一条温和的轻读提醒。'
+                  : '开启后每天到点提醒你读一段句子。'}
+              </SansText>
               <View style={styles.chipRow}>
                 {REMINDER_TIME_PRESETS.map((preset) => (
                   <Chip
@@ -1780,66 +1907,98 @@ export function SettingsOverlay({
                   disabled={!reminderReady}
                 />
               </View>
-            </>
-          ) : null}
-          {permissionDenied ? (
-            <WashWell style={styles.permissionWell}>
-              <SansText variant="meta" style={styles.permissionCopy}>
-                {permissionGuidanceCopy()}
-              </SansText>
-              <QuietCapsule
-                label="打开系统通知设置"
-                size="small"
-                style={[styles.permissionKey, styles.wellCapsule]}
-                onPress={() => {
-                  void handleOpenSystemSettings();
-                }}
-              />
-            </WashWell>
-          ) : null}
-          {reminderReady ? null : (
-            <SansText variant="meta" style={styles.placeholderCopy}>
-              {driverReady ? '数据正在准备，请稍后再试' : '正在准备…'}
+              {reminderReady ? null : (
+                <SansText variant="meta" style={styles.placeholderCopy}>
+                  {driverReady ? '数据正在准备，请稍后再试' : '正在准备…'}
+                </SansText>
+              )}
+            </View>
+          </AccordionReveal>
+        ) : null}
+        {/* 通知权限被拒：不随手风琴收起，拨动 Switch 遇拒后立刻可见。 */}
+        {permissionDenied ? (
+          <WashWell style={styles.permissionWell}>
+            <SansText variant="meta" style={styles.permissionCopy}>
+              {permissionGuidanceCopy()}
             </SansText>
-          )}
-        </View>
+            <QuietCapsule
+              label="打开系统通知设置"
+              size="small"
+              style={[styles.permissionKey, styles.wellCapsule]}
+              onPress={() => {
+                void handleOpenSystemSettings();
+              }}
+            />
+          </WashWell>
+        ) : null}
 
         <Hairline style={styles.sectionDivider} />
 
         {/* 3. 书院与同步 */}
         <View collapsable={false} onLayout={handleClubSectionLayout}>
-          <SectionHead title="书院与同步" subtitle="绑定书院后进度跨设备同步；不绑定也能离线阅读。" />
-          <View style={styles.sectionBody}>
-            {clubSyncStatusLine !== null ? (
-              <SansText variant="meta" style={styles.statusLine}>
-                {clubSyncStatusLine}
-              </SansText>
-            ) : null}
-            {syncRows.map((row) => (
-              <StateRow
-                key={row.key}
-                title={row.title}
-                meta={row.meta}
-                showDivider={false}
-              />
-            ))}
-            {clubReady ? (
-              clubBound ? (
-                renderBoundClub()
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ expanded: clubExpanded }}
+            onPress={() => {
+              toggleSection('club');
+            }}
+            style={styles.sectionHeader}
+            hitSlop={{ top: 8, bottom: 8 }}
+          >
+            <View style={styles.sectionHeadText}>
+              <SectionHead title="书院与同步" subtitle="绑定书院后进度跨设备同步；不绑定也能离线阅读。" />
+            </View>
+            <SansText
+              variant="meta"
+              numberOfLines={1}
+              ellipsizeMode="tail"
+              style={styles.sectionSummaryTrailing}
+            >
+              {describeClubSectionSummary({ bound: clubBound, member, pendingOutboxCount: clubPending })}
+            </SansText>
+            <View style={styles.headerChevronSlot}>
+              {clubExpanded ? (
+                <ChevronDown size={16} color={colors.ink3} pointerEvents="none" />
               ) : (
-                renderUnboundClub()
-              )
-            ) : (
-              <SansText variant="meta" style={styles.placeholderCopy}>
-                {driverReady ? '数据正在准备，请稍后再试' : '正在准备…'}
-              </SansText>
-            )}
-            {!clubBound && !serverUrlTouched && serverUrlDraft.length === 0 && driverReady ? (
-              <SansText variant="caption" style={styles.syncFootnote}>
-                无需登录即可完整使用全部离线阅读与练习功能。
-              </SansText>
-            ) : null}
-          </View>
+                <ChevronRight size={16} color={colors.ink3} pointerEvents="none" />
+              )}
+            </View>
+          </Pressable>
+          {clubExpanded ? (
+            <AccordionReveal reducedMotion={reduceMotion}>
+              <View style={styles.sectionBody}>
+                {clubSyncStatusLine !== null ? (
+                  <SansText variant="meta" style={styles.statusLine}>
+                    {clubSyncStatusLine}
+                  </SansText>
+                ) : null}
+                {syncRows.map((row) => (
+                  <StateRow
+                    key={row.key}
+                    title={row.title}
+                    meta={row.meta}
+                    showDivider={false}
+                  />
+                ))}
+                {clubReady ? (
+                  clubBound ? (
+                    renderBoundClub()
+                  ) : (
+                    renderUnboundClub()
+                  )
+                ) : (
+                  <SansText variant="meta" style={styles.placeholderCopy}>
+                    {driverReady ? '数据正在准备，请稍后再试' : '正在准备…'}
+                  </SansText>
+                )}
+                {!clubBound && !serverUrlTouched && serverUrlDraft.length === 0 && driverReady ? (
+                  <SansText variant="caption" style={styles.syncFootnote}>
+                    无需登录即可完整使用全部离线阅读与练习功能。
+                  </SansText>
+                ) : null}
+              </View>
+            </AccordionReveal>
+          ) : null}
         </View>
       </ScrollView>
       </SheetLedScreen>
@@ -2045,12 +2204,6 @@ const styles = StyleSheet.create({
     marginTop: 12,
     color: colors.ink3,
   },
-  reminderHead: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    columnGap: 12,
-  },
   reminderTime: {
     fontSize: 34,
     lineHeight: 40,
@@ -2060,6 +2213,47 @@ const styles = StyleSheet.create({
     minWidth: 48,
     minHeight: 48,
     alignItems: 'flex-end',
+    justifyContent: 'center',
+  },
+  sectionHeader: {
+    minHeight: 48,
+    flexDirection: 'row',
+    alignItems: 'center',
+    columnGap: 10,
+    paddingVertical: 4,
+  },
+  sectionHeadText: {
+    flex: 1,
+    minWidth: 0,
+  },
+  sectionSummary: {
+    color: colors.ink3,
+  },
+  sectionSummaryTrailing: {
+    flexShrink: 1,
+    maxWidth: '46%',
+    color: colors.ink3,
+  },
+  reminderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    columnGap: 8,
+    marginTop: 4,
+  },
+  reminderHeaderPress: {
+    flex: 1,
+    minWidth: 0,
+  },
+  headerChevronSlot: {
+    width: 48,
+    height: 48,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  chevronKey: {
+    minWidth: 48,
+    minHeight: 48,
+    alignItems: 'center',
     justifyContent: 'center',
   },
   permissionWell: {

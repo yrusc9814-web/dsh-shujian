@@ -16,7 +16,7 @@
  * 9. VAN-246 情境对练文案：轮次 / 分数 / 复盘标题 / 历史标题与 meta /
  *    输入区四态 / 说话人标签 / 情境 Chip 与来源标记 / 提交与占位文案 / 常量。
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import type { CardProgressStatus } from '@glint/core';
 
@@ -38,10 +38,13 @@ import {
   ROLEPLAY_KEY_MISSING_HINT,
   answersForSession,
   firstSentence,
+  performLeaveDrillForOrdinary,
   practiceModeLabel,
   questionTypeLabel,
+  quizEmptyCopy,
   quizEyebrowLabel,
   quizPrimaryLabel,
+  quizTypeFilterLabel,
   resolveDeckActions,
   resolveOptionVisual,
   resolveQuizPrimaryAction,
@@ -962,5 +965,99 @@ describe('情境对练文案（VAN-246）', () => {
         }),
       ).toEqual({ kind: 'ignore' });
     }
+  });
+});
+
+describe('小测题型筛选与空状态文案（VAN-323）', () => {
+  it('quizTypeFilterLabel：全部 / 单选 / 判断 / 问答 四态', () => {
+    expect(quizTypeFilterLabel(null)).toBe('全部');
+    expect(quizTypeFilterLabel('single_choice')).toBe('单选');
+    expect(quizTypeFilterLabel('true_false')).toBe('判断');
+    expect(quizTypeFilterLabel('subjective')).toBe('问答');
+  });
+
+  it('quizEmptyCopy：单书分题型标题与正文', () => {
+    expect(quizEmptyCopy({ scopeBookId: 'book-1', scopeQuestionType: 'single_choice' })).toEqual({
+      title: '这本书还没有可练的单选题',
+      message: '这本书的书包里暂时没有这类题目。切回全部题型，或换一本书看看。',
+    });
+    expect(quizEmptyCopy({ scopeBookId: 'book-1', scopeQuestionType: 'true_false' })).toEqual({
+      title: '这本书还没有可练的判断题',
+      message: '这本书的书包里暂时没有这类题目。切回全部题型，或换一本书看看。',
+    });
+    expect(quizEmptyCopy({ scopeBookId: 'book-1', scopeQuestionType: 'subjective' })).toEqual({
+      title: '这本书还没有可练的问答题',
+      message: '这本书的书包里暂时没有这类题目。切回全部题型，或换一本书看看。',
+    });
+  });
+
+  it('quizEmptyCopy：全部藏书分题型标题与正文', () => {
+    expect(quizEmptyCopy({ scopeBookId: null, scopeQuestionType: 'single_choice' })).toEqual({
+      title: '还没有可练的单选题',
+      message: '书房的这些书包暂时没有这类题目。切回全部题型，或导入带这类题目的题包。',
+    });
+    expect(quizEmptyCopy({ scopeBookId: null, scopeQuestionType: 'true_false' })).toEqual({
+      title: '还没有可练的判断题',
+      message: '书房的这些书包暂时没有这类题目。切回全部题型，或导入带这类题目的题包。',
+    });
+    expect(quizEmptyCopy({ scopeBookId: null, scopeQuestionType: 'subjective' })).toEqual({
+      title: '还没有可练的问答题',
+      message: '书房的这些书包暂时没有这类题目。切回全部题型，或导入带这类题目的题包。',
+    });
+  });
+
+  it('quizEmptyCopy：scopeQuestionType 为 null 时保留原有兜底口径', () => {
+    expect(quizEmptyCopy({ scopeBookId: 'book-1', scopeQuestionType: null })).toEqual({
+      title: '这本书还没有可练的客观题',
+      message: '这本书的书包暂时没有带这类内容。换一本书，或回到全部藏书看看。',
+    });
+    expect(quizEmptyCopy({ scopeBookId: null, scopeQuestionType: null })).toEqual({
+      title: '还没有可练的客观题',
+      message: '书房的这些书包暂时没有带知识卡或客观 / 判断题。导入题包后，这里就热闹了。',
+    });
+  });
+
+  it('performLeaveDrillForOrdinary：未提供 scopeQuestionType 时保持旧调用形状', async () => {
+    const ensureSession = vi.fn(async () => null);
+    await performLeaveDrillForOrdinary({
+      forceNewWhenMissing: true,
+      scopeBookId: 'book-x',
+      exitDrillSession: async () => ({ status: 'empty' }),
+      ensureSession,
+      showToast: () => {},
+    });
+    expect(ensureSession).toHaveBeenCalledWith({ bookId: 'book-x', forceNew: true });
+  });
+
+  it('performLeaveDrillForOrdinary：提供 scopeQuestionType 时透传（含显式 null）', async () => {
+    const ensureSubjective = vi.fn(async () => null);
+    await performLeaveDrillForOrdinary({
+      forceNewWhenMissing: false,
+      scopeBookId: 'book-x',
+      scopeQuestionType: 'subjective',
+      exitDrillSession: async () => ({ status: 'empty' }),
+      ensureSession: ensureSubjective,
+      showToast: () => {},
+    });
+    expect(ensureSubjective).toHaveBeenCalledWith({
+      bookId: 'book-x',
+      forceNew: false,
+      scopeQuestionType: 'subjective',
+    });
+
+    const ensureAll = vi.fn(async () => null);
+    await performLeaveDrillForOrdinary({
+      forceNewWhenMissing: true,
+      scopeBookId: null,
+      scopeQuestionType: null,
+      exitDrillSession: async () => ({ status: 'empty' }),
+      ensureSession: ensureAll,
+      showToast: () => {},
+    });
+    expect(ensureAll).toHaveBeenCalledWith({
+      bookId: null,
+      forceNew: true,
+      scopeQuestionType: null,
+    });
   });
 });

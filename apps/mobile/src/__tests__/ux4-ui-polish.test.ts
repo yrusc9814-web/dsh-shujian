@@ -46,14 +46,32 @@ describe('U-1 今日页：打卡独立区块 + 小号暖米次键', () => {
   });
 });
 
-describe('U-2 设置页：瘦身与呼吸感升级', () => {
+describe('U-2 设置页：瘦身与呼吸感升级（VAN-326 手风琴版）', () => {
   const source = readSource('../settings/SettingsOverlay.tsx');
   const aiSection = sliceBetween(source, '{/* 1. AI 伴读与简评 */}', '{/* 2. 每日学习提醒 */}');
   const reminderSection = sliceBetween(source, '{/* 2. 每日学习提醒 */}', '{/* 3. 书院与同步 */}');
 
+  it('三行默认收起：单展开状态由 resolveInitialExpandedSection 初始化，默认全收起', () => {
+    expect(source).toContain(
+      'const [expandedSection, setExpandedSection] = useState<SettingsAccordionSection | null>(() =>\n    resolveInitialExpandedSection(initialSection),\n  );',
+    );
+    expect(source).toContain(
+      'const toggleSection = useCallback((section: SettingsAccordionSection) => {\n    setExpandedSection((previous) => (previous === section ? null : section));\n  }, []);',
+    );
+    // 外部 initialSection === 'club' 时自动展开书院区。
+    expect(source).toContain('const initial = resolveInitialExpandedSection(initialSection);');
+    expect(source).toContain('if (initial !== null) {\n      setExpandedSection(initial);\n    }');
+    // Chevron 图标用于展开 / 收起箭头。
+    expect(source).toContain('ChevronDown');
+    expect(source).toContain('ChevronRight');
+    // 减弱动态已接入，且真正影响过渡。
+    expect(source).toContain('const reduceMotion = useEffectiveReducedMotion();');
+    expect(source).toContain('reducedMotion={reduceMotion}');
+  });
+
   it('状态行按 hasApiKey 分色，API Key 前置，高级选项默认折叠且无 chevron', () => {
     expect(source).toContain(
-      "import { Pressable, ScrollView, StyleSheet, Switch, TextInput, View } from 'react-native';",
+      "import { Animated, Pressable, ScrollView, StyleSheet, Switch, TextInput, View } from 'react-native';",
     );
     expect(source).toContain('const [aiAdvancedOpen, setAiAdvancedOpen] = useState(false);');
     expect(source).toContain('const aiAdvancedTouchedRef = useRef(false);');
@@ -75,9 +93,8 @@ describe('U-2 设置页：瘦身与呼吸感升级', () => {
     expect(toggleBlock).toContain('aiAdvancedTouchedRef.current = true;');
     expect(toggleBlock).toContain('setAiAdvancedOpen((previous) => !previous);');
     expect(toggleBlock).toContain("{aiAdvancedOpen ? '收起' : '展开'}");
+    // 高级选项折叠按钮内部不出现 Chevron（Chevron 只用于三个手风琴行头）。
     expect(toggleBlock).not.toContain('Chevron');
-    expect(source).not.toContain('ChevronRight');
-    expect(source).not.toContain('ChevronDown');
 
     const toggleStyle = sliceBetween(source, 'advancedToggle: {', 'advancedToggleLabel: {');
     expect(toggleStyle).toContain('minHeight: 48,');
@@ -104,7 +121,7 @@ describe('U-2 设置页：瘦身与呼吸感升级', () => {
     expect(source).toContain('clearKey: {\n    marginTop: spacing.s16,');
   });
 
-  it('每日学习提醒改用原生 Switch，关闭态折叠时间预设与 ±15 分钟行', () => {
+  it('每日学习提醒保留原生 Switch，Switch 独立于 Pressable，点开关不展开手风琴', () => {
     const switchBlock = sliceBetween(reminderSection, '<Switch', '/>');
     expect(switchBlock).toContain('value={reminderEnabled}');
     expect(switchBlock).toContain('onValueChange={() => {');
@@ -118,15 +135,84 @@ describe('U-2 设置页：瘦身与呼吸感升级', () => {
     );
     expect(source).not.toContain("label={reminderEnabled ? '已开启' : '已关闭'}");
 
-    const foldIdx = reminderSection.indexOf('{reminderEnabled ? (');
+    // 不嵌套 Pressable：Switch 包装层紧随标题 Pressable 之后，是兄弟结构。
+    const wrapIdx = reminderSection.indexOf('<View style={styles.reminderSwitchWrap}>');
+    expect(wrapIdx).toBeGreaterThan(-1);
+    const beforeWrap = reminderSection.slice(Math.max(0, wrapIdx - 60), wrapIdx);
+    expect(beforeWrap).toContain('</Pressable>');
+    expect(beforeWrap).not.toMatch(/<Pressable[^>]*>\s*$/);
+
+    // 点击行头或箭头切换展开，二者各自是独立 Pressable。
+    const rowHead = sliceBetween(
+      reminderSection,
+      '{/* 2. 每日学习提醒 */}',
+      '<View style={styles.reminderSwitchWrap}>',
+    );
+    expect((rowHead.match(/<Pressable/g) ?? []).length).toBe(1);
+    expect(rowHead).toContain('toggleSection(');
+    expect(rowHead).toContain('style={[styles.sectionHeader, styles.reminderHeaderPress]}');
+    expect(source).toContain('reminderHeaderPress: {\n    flex: 1,\n    minWidth: 0,\n  },');
+    expect(source).toContain(
+      "reminderRow: {\n    flexDirection: 'row',\n    alignItems: 'center',\n    columnGap: 8,\n    marginTop: 4,\n  },",
+    );
+    expect(source).toContain(
+      "headerChevronSlot: {\n    width: 48,\n    height: 48,\n    alignItems: 'center',\n    justifyContent: 'center',\n  },",
+    );
+    expect((source.match(/style=\{styles\.headerChevronSlot\}/g) ?? []).length).toBe(2);
+    expect(source).toContain("chevronKey: {\n    minWidth: 48,\n    minHeight: 48,");
+    const chevronKey = sliceBetween(
+      reminderSection,
+      'accessibilityLabel={reminderExpanded',
+      '</Pressable>',
+    );
+    expect(chevronKey).toContain('toggleSection(');
+  });
+
+  it('展开提醒区后：时间预设与 ±15 分钟由手风琴展开条件控制', () => {
+    const foldIdx = reminderSection.indexOf('{reminderExpanded ? (');
     expect(foldIdx).toBeGreaterThan(-1);
     expect(reminderSection.indexOf('REMINDER_TIME_PRESETS.map')).toBeGreaterThan(foldIdx);
     expect(reminderSection.indexOf('label="-15 分钟"')).toBeGreaterThan(foldIdx);
     expect(reminderSection.indexOf('label="+15 分钟"')).toBeGreaterThan(foldIdx);
-    // 权限引导块仍保留在折叠之外
-    expect(reminderSection.indexOf('{permissionDenied ? (')).toBeGreaterThan(
-      reminderSection.indexOf('label="+15 分钟"'),
+  });
+
+  it('权限被拒引导块位于提醒折叠体外，收起态拨 Switch 也能立即看到', () => {
+    const foldIdx = reminderSection.indexOf('{reminderExpanded ? (');
+    const foldEndIdx = reminderSection.indexOf(') : null}', foldIdx);
+    expect(foldIdx).toBeGreaterThan(-1);
+    expect(foldEndIdx).toBeGreaterThan(foldIdx);
+    const permissionIdx = reminderSection.indexOf('{permissionDenied ? (');
+    const dividerIdx = reminderSection.indexOf('<Hairline style={styles.sectionDivider} />');
+    expect(permissionIdx).toBeGreaterThan(foldEndIdx);
+    expect(dividerIdx).toBeGreaterThan(permissionIdx);
+    expect(reminderSection.slice(foldIdx, foldEndIdx)).not.toContain('permissionDenied');
+    const block = reminderSection.slice(permissionIdx, dividerIdx);
+    expect(block).toContain('permissionGuidanceCopy()');
+    expect(block).toContain('label="打开系统通知设置"');
+    expect(block).toContain('style={[styles.permissionKey, styles.wellCapsule]}');
+  });
+
+  it('三行行头摘要与书院行外层锚点保持原有接线', () => {
+    expect(source).toContain('describeAiSectionSummary({ hasApiKey, provider })');
+    expect(source).toContain(
+      'describeReminderSectionSummary({\n                  enabled: reminderEnabled,\n                  hour: reminderHour,\n                  minute: reminderMinute,\n                })',
     );
+    expect(source).toContain(
+      'describeClubSectionSummary({ bound: clubBound, member, pendingOutboxCount: clubPending })',
+    );
+    expect(source).toContain('<View collapsable={false} onLayout={handleClubSectionLayout}>');
+    expect(source).toContain('sectionHeadText: {\n    flex: 1,\n    minWidth: 0,\n  },');
+    expect(source).toContain(
+      "sectionSummaryTrailing: {\n    flexShrink: 1,\n    maxWidth: '46%',\n    color: colors.ink3,\n  },",
+    );
+    expect((source.match(/style=\{styles\.sectionSummaryTrailing\}/g) ?? []).length).toBe(2);
+    expect(aiSection).toContain('numberOfLines={1}');
+    expect(aiSection).toContain('ellipsizeMode="tail"');
+    expect(aiSection).toContain('style={styles.sectionSummaryTrailing}');
+    const clubSection = sliceBetween(source, '{/* 3. 书院与同步 */}', '</ScrollView>');
+    expect(clubSection).toContain('numberOfLines={1}');
+    expect(clubSection).toContain('ellipsizeMode="tail"');
+    expect(clubSection).toContain('style={styles.sectionSummaryTrailing}');
   });
 });
 
@@ -334,7 +420,9 @@ describe('P3 设置页主键顶距 + 高级选项左细线缩进分组', () => {
     // 保存配置双分支 + renderUnboundClub（加入 / 恢复 / 换新恢复 / 换新创建 / 创建 / 仍要加入）+ renderBoundClub（立即同步）
     const count = (source.match(/style=\{styles\.primaryAction\}/g) ?? []).length;
     expect(count).toBeGreaterThanOrEqual(8);
-    expect(source).toContain('disabled={savingAi || clearingKey}\n                style={styles.primaryAction}');
+    expect(source).toContain(
+      'disabled={savingAi || clearingKey}\n                    style={styles.primaryAction}',
+    );
     expect(source).toContain('label="保存配置" onPress={() => {}} disabled style={styles.primaryAction}');
   });
 });

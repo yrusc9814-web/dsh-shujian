@@ -199,6 +199,11 @@ function isPracticeQuestionType(value: string): value is PracticeQuestionType {
   return value === 'single_choice' || value === 'true_false' || value === 'subjective';
 }
 
+/** 把外部传入的题型归一化为合法枚举；省略 / null / 非法值一律回到 null（全部题型）。 */
+function normalizePracticeQuestionType(value: unknown): PracticeQuestionType | null {
+  return typeof value === 'string' && isPracticeQuestionType(value) ? value : null;
+}
+
 /**
  * 拆 SRS 复合键 `bookId\u0000questionId`（按首个分隔符拆，两段都非空才认）。
  *
@@ -787,13 +792,26 @@ interface PoolQuestion {
   readonly row: QuestionRow;
 }
 
-/** 读取可练题池（活跃书 / 活跃题 / 三种可练题型 / 未失配）。 */
+/**
+ * 读取可练题池（活跃书 / 活跃题 / 三种可练题型 / 未失配）。
+ *
+ * `scopeQuestionType` 非空时再按题型精确过滤（参数化绑定，绝不拼接 SQL）；
+ * 非法题型值一律归一化为 null（全部题型）。
+ */
 async function readPracticePool(
   executor: SqliteTransactionExecutor,
   scopeBookId: string | null,
+  scopeQuestionType: PracticeQuestionType | null = null,
 ): Promise<PoolQuestion[]> {
   const scoped = scopeBookId !== null;
-  const params: readonly string[] = scoped ? [scopeBookId] : [];
+  const typeFilter = normalizePracticeQuestionType(scopeQuestionType);
+  const params: string[] = [];
+  if (scopeBookId !== null) {
+    params.push(scopeBookId);
+  }
+  if (typeFilter !== null) {
+    params.push(typeFilter);
+  }
   const rows = await executor.getAll<QuestionRow>(
     `SELECT q.book_id, b.title AS book_title, q.id, q.sort_order, q.type, q.prompt,
             q.options_json, q.correct_option_index, q.correct_boolean, q.rubric_json,
@@ -806,7 +824,7 @@ async function readPracticePool(
        JOIN books b ON b.id = q.book_id AND b.archived = 0
       WHERE q.archived = 0
         AND q.type IN ('single_choice', 'true_false', 'subjective')
-        AND q.alignment_status != 'unmatched'${scoped ? ' AND q.book_id = ?' : ''}
+        AND q.alignment_status != 'unmatched'${scoped ? ' AND q.book_id = ?' : ''}${typeFilter !== null ? ' AND q.type = ?' : ''}
       ORDER BY b.updated_at_ms DESC, q.sort_order ASC, q.book_id ASC, q.id ASC`,
     params,
   );
@@ -887,9 +905,15 @@ async function composePracticeSession(
     readonly limit: number;
     readonly dueOnly: boolean;
     readonly drill: boolean;
+    readonly scopeQuestionType?: PracticeQuestionType | null;
   },
 ): Promise<ComposeResult> {
-  const pool = await readPracticePool(executor, input.scopeBookId);
+  // 练习模式（drill）只认点名题：绝不按题型过滤，以免把点名题悄悄丢掉。
+  const pool = await readPracticePool(
+    executor,
+    input.scopeBookId,
+    input.drill ? null : (input.scopeQuestionType ?? null),
+  );
   if (pool.length === 0) {
     return { picked: [] };
   }
@@ -1328,9 +1352,25 @@ function parseSessionSnapshot(raw: string | null): PracticeSessionSnapshot | nul
     }
     itemSignatures = parsedSignatures;
   }
+  // VAN-323：小测题型筛选快照字段。
+  // - 旧快照缺失（undefined）或显式 null → 归一化为 null（全部题型，向后兼容）；
+  // - 合法枚举 → 保留；
+  // - 任何非法非空值（字符串 / 数字 / 对象等）→ 拒绝整份脏快照。
+  const rawScopeQuestionType = parsed.scopeQuestionType;
+  let scopeQuestionType: PracticeQuestionType | null = null;
+  if (rawScopeQuestionType !== undefined && rawScopeQuestionType !== null) {
+    if (
+      typeof rawScopeQuestionType !== 'string' ||
+      !isPracticeQuestionType(rawScopeQuestionType)
+    ) {
+      return null;
+    }
+    scopeQuestionType = rawScopeQuestionType;
+  }
   return {
     sessionId,
     scopeBookId: scopeBookId as string | null,
+    scopeQuestionType,
     items: itemKeys,
     currentIndex,
     completed,
@@ -1674,6 +1714,8 @@ function buildSessionQuestions(
 export interface LoadOrStartPracticeOptions {
   /** null / 省略 = 全部藏书。 */
   readonly scopeBookId?: string | null;
+  /** 小测题型筛选（VAN-323）：null / 省略 = 全部题型。 */
+  readonly scopeQuestionType?: PracticeQuestionType | null;
   /** 今日本地日历日 `YYYY-MM-DD`（SRS 到期判定基准）。 */
   readonly localDate: string;
   /** true = 无条件新开一轮（“再来一组 5 题”）。 */
@@ -1936,6 +1978,7 @@ export async function loadOrStartPracticeSession(
       : options.scopeBookId.trim();
   const normalizedScope =
     scopeBookId !== null && scopeBookId.length > 0 ? scopeBookId : null;
+  const normalizedQuestionType = normalizePracticeQuestionType(options.scopeQuestionType);
   const seeds = options.seedQuestions ?? [];
   const dueOnly = options.dueOnly === true;
   const drill = options.drill === true;
@@ -1949,7 +1992,9 @@ export async function loadOrStartPracticeSession(
       !existing.completed &&
       // 练习模式是只属于本轮的临时会话：重启后绝不把它当成可恢复的普通会话。
       !isDrillSnapshot(existing) &&
-      existing.scopeBookId === normalizedScope
+      existing.scopeBookId === normalizedScope &&
+      // VAN-323：作用域与题型筛选必须同时一致才允许恢复旧快照。
+      (existing.scopeQuestionType ?? null) === normalizedQuestionType
     ) {
       const rows = await readSessionQuestions(driver, existing.items);
       if (rows.size === existing.items.length) {
@@ -1985,6 +2030,7 @@ export async function loadOrStartPracticeSession(
     limit,
     dueOnly,
     drill,
+    scopeQuestionType: normalizedQuestionType,
   });
   if (composed.picked.length === 0) {
     return null;
@@ -2063,6 +2109,7 @@ export async function loadOrStartPracticeSession(
   const snapshot: PracticeSessionSnapshot = {
     sessionId: generateUuidV4(),
     scopeBookId: normalizedScope,
+    scopeQuestionType: normalizedQuestionType,
     items,
     currentIndex: 0,
     completed: false,

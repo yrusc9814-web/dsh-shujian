@@ -266,6 +266,10 @@ export interface ChipProps {
   readonly selected?: boolean;
   readonly surface?: 'paper' | 'felt';
   readonly style?: StyleProp<ViewStyle>;
+  /** 文案右侧渲染 7pt 实心下拉小三角（默认 false，保持既有调用视觉不变）。 */
+  readonly showDropdownIndicator?: boolean;
+  /** 文案单行尾部省略（默认 false，保持既有调用不变）。 */
+  readonly singleLine?: boolean;
 }
 
 /** 32dp 高胶囊 Chip：选中态按 surface 反转配色；热区 hitSlop 8 补到 48。 */
@@ -275,6 +279,8 @@ export function Chip({
   selected = false,
   surface = 'paper',
   style,
+  showDropdownIndicator = false,
+  singleLine = false,
 }: ChipProps): ReactElement {
   const felt = surface === 'felt';
   const backgroundColor = felt
@@ -292,9 +298,44 @@ export function Chip({
       ? colors.ink
       : colors.ink2;
   const content = (
-    <SansText style={{ fontSize: 13, lineHeight: 17, fontWeight: '500', color: textColor }}>
-      {label}
-    </SansText>
+    <View
+      style={{
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'center',
+        columnGap: 5,
+        maxWidth: '100%',
+      }}
+    >
+      <SansText
+        numberOfLines={singleLine ? 1 : undefined}
+        ellipsizeMode={singleLine ? 'tail' : undefined}
+        style={{
+          fontSize: 13,
+          lineHeight: 17,
+          fontWeight: '500',
+          color: textColor,
+          flexShrink: 1,
+          minWidth: 0,
+        }}
+      >
+        {label}
+      </SansText>
+      {showDropdownIndicator ? (
+        <View
+          style={{
+            width: 0,
+            height: 0,
+            borderLeftWidth: 3.5,
+            borderRightWidth: 3.5,
+            borderTopWidth: 5,
+            borderLeftColor: 'transparent',
+            borderRightColor: 'transparent',
+            borderTopColor: textColor,
+          }}
+        />
+      ) : null}
+    </View>
   );
   if (onPress === undefined) {
     return (

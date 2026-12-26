@@ -153,6 +153,64 @@ export function permissionGuidanceCopy(): string {
   return '通知权限尚未开启：请在系统设置中允许“书见”发送通知，再打开每日提醒。';
 }
 
+// ---------------------------------------------------------------------------
+// 设置页手风琴（VAN-326）：三行默认收起、单展开
+// ---------------------------------------------------------------------------
+
+/** 设置页手风琴区块：AI 伴读与简评 / 每日学习提醒 / 书院与同步。 */
+export type SettingsAccordionSection = 'ai' | 'reminder' | 'club';
+
+/** AI 行右侧状态摘要：已配置带厂商名，未配置给温和占位。 */
+export function describeAiSectionSummary(input: {
+  readonly hasApiKey: boolean;
+  readonly provider: string;
+}): string {
+  return input.hasApiKey
+    ? `已配置 · ${describeAiProvider(input.provider)}`
+    : '未配置';
+}
+
+/** 提醒行右侧状态摘要：开启带时间（脏时间整体回落 20:30），关闭给「未开启」。 */
+export function describeReminderSectionSummary(input: {
+  readonly enabled: boolean;
+  readonly hour: number;
+  readonly minute: number;
+}): string {
+  return input.enabled
+    ? `每天 ${formatReminderTime(input.hour, input.minute)}`
+    : '未开启';
+}
+
+/** 书院行右侧状态摘要：已绑定带昵称 / 书院名，未绑定带待同步条数（非法值归零）。 */
+export function describeClubSectionSummary(input: {
+  readonly bound: boolean;
+  readonly member: {
+    readonly displayName: string;
+    readonly clubName: string | null;
+  } | null;
+  readonly pendingOutboxCount: number;
+}): string {
+  if (input.bound && input.member !== null) {
+    const displayName = input.member.displayName.trim();
+    const clubName = input.member.clubName?.trim() ?? '';
+    return `已绑定 · ${displayName.length > 0 ? displayName : clubName.length > 0 ? clubName : '我的书院'}`;
+  }
+  const pending = toNonNegativeInt(input.pendingOutboxCount);
+  return pending > 0 ? `未绑定 · ${pending} 条待同步` : '未绑定';
+}
+
+/**
+ * 打开设置页时初始展开的手风琴区块。
+ *
+ * 只有 `initialSection === 'club'` 才展开书院区；其余打开方式（null / undefined /
+ * 其它值）返回 null，三行全部收起，保持设置页首屏安静。
+ */
+export function resolveInitialExpandedSection(
+  initialSection: SettingsInitialSection | null | undefined,
+): SettingsAccordionSection | null {
+  return initialSection === 'club' ? 'club' : null;
+}
+
 /**
  * 设置页打开时直达的区块。
  *

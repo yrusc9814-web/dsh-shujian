@@ -21,6 +21,7 @@ import type {
   PracticeQuestionItem,
   PracticeQuestionKey,
   PracticeQuestionSource,
+  PracticeQuestionType,
   PracticeReviewQueueItem,
   PracticeReviewQueueSummary,
   PracticeSession,
@@ -158,6 +159,64 @@ export function questionTypeLabel(type: PracticeQuestionItem['type']): string {
     return '简答题';
   }
   return '单选题';
+}
+
+/** 小测题型筛选 Chip 标签（VAN-323）：null = 全部题型。 */
+export function quizTypeFilterLabel(filter: PracticeQuestionType | null): string {
+  if (filter === 'single_choice') {
+    return '单选';
+  }
+  if (filter === 'true_false') {
+    return '判断';
+  }
+  if (filter === 'subjective') {
+    return '问答';
+  }
+  return '全部';
+}
+
+/**
+ * 小测空状态文案（VAN-323）。
+ *
+ * - `scopeQuestionType !== null`：按题型给出精准标题与指引，绝不再笼统说「客观题」；
+ * - `scopeQuestionType === null`：保留原有兜底口径（单书 / 全部藏书）。
+ */
+export function quizEmptyCopy(input: {
+  readonly scopeBookId: string | null;
+  readonly scopeQuestionType: PracticeQuestionType | null;
+}): { readonly title: string; readonly message: string } {
+  const scoped = input.scopeBookId !== null;
+  const type = input.scopeQuestionType;
+  if (type !== null) {
+    if (type === 'single_choice') {
+      return {
+        title: scoped ? '这本书还没有可练的单选题' : '还没有可练的单选题',
+        message: scoped
+          ? '这本书的书包里暂时没有这类题目。切回全部题型，或换一本书看看。'
+          : '书房的这些书包暂时没有这类题目。切回全部题型，或导入带这类题目的题包。',
+      };
+    }
+    if (type === 'true_false') {
+      return {
+        title: scoped ? '这本书还没有可练的判断题' : '还没有可练的判断题',
+        message: scoped
+          ? '这本书的书包里暂时没有这类题目。切回全部题型，或换一本书看看。'
+          : '书房的这些书包暂时没有这类题目。切回全部题型，或导入带这类题目的题包。',
+      };
+    }
+    return {
+      title: scoped ? '这本书还没有可练的问答题' : '还没有可练的问答题',
+      message: scoped
+        ? '这本书的书包里暂时没有这类题目。切回全部题型，或换一本书看看。'
+        : '书房的这些书包暂时没有这类题目。切回全部题型，或导入带这类题目的题包。',
+    };
+  }
+  return {
+    title: scoped ? '这本书还没有可练的客观题' : '还没有可练的客观题',
+    message: scoped
+      ? '这本书的书包暂时没有带这类内容。换一本书，或回到全部藏书看看。'
+      : '书房的这些书包暂时没有带知识卡或客观 / 判断题。导入题包后，这里就热闹了。',
+  };
 }
 
 /** 微练眉题与进度文案：进度 → 题型 → 来源 → stale，顺序固定。 */
@@ -874,10 +933,13 @@ export function resolveDrillExitNextStep(
 export interface LeaveDrillForOrdinaryDeps {
   readonly forceNewWhenMissing: boolean;
   readonly scopeBookId: string | null;
+  /** 当前小测题型筛选（VAN-323）；省略时保持旧行为（不向 ensureSession 传该字段）。 */
+  readonly scopeQuestionType?: PracticeQuestionType | null;
   readonly exitDrillSession: () => Promise<ExitDrillSessionOutcome>;
   readonly ensureSession: (options: {
     readonly bookId: string | null;
     readonly forceNew: boolean;
+    readonly scopeQuestionType?: PracticeQuestionType | null;
   }) => Promise<unknown>;
   readonly showToast: (toast: { readonly message: string; readonly kind: 'poke' }) => void;
 }
@@ -905,6 +967,9 @@ export async function performLeaveDrillForOrdinary(
     await deps.ensureSession({
       bookId: deps.scopeBookId,
       forceNew: deps.forceNewWhenMissing,
+      ...(deps.scopeQuestionType === undefined
+        ? {}
+        : { scopeQuestionType: deps.scopeQuestionType }),
     });
     return;
   }

@@ -3,7 +3,9 @@
  *
  * 行为约定：
  * - 知识卡以扇形排布，横向拖拽连续驱动 `continuousIndex`（浮点 SharedValue），
- *   松手按速度投射整数下标并弹簧吸附；左右 `RoundKey` 与侧卡轻点也可切卡；
+ *   拖拽经过磁吸阻尼（小数部分向整点拉近）与边界橡皮筋，松手按棘轮限档
+ *   （轻拨最多 ±1 档，长拖按实时位置落位，绝不远抛）弹簧吸附；跨槽位触发
+ *   `expo-haptics` selection 刻度震动；左右 `RoundKey` 与侧卡轻点也可切卡；
  * - 轻点居中主卡触发双面 3D 翻转（rotateY + perspective，Android 防反字：
  *   perspective 必须是 transform 第 0 项，背面角度必须 `deg - 180`，
  *   完全不使用 `backfaceVisibility`）；
@@ -36,6 +38,7 @@ import Animated, {
 } from 'react-native-reanimated';
 import type { SharedValue } from 'react-native-reanimated';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
+import * as Haptics from 'expo-haptics';
 
 import { colors, SansText, SerifText } from '../../theme';
 import { Chip, Hairline, RoundKey, WashWell } from '../primitives';
@@ -173,8 +176,13 @@ const CARD_RADIUS = 22;
 const CARD_WIDTH_MIN = 244;
 /** 主卡宽度夹取上限。 */
 const CARD_WIDTH_MAX = 256;
-/** 拖拽步距：横向拖 52dp 换一张。 */
-const CARD_STEP = 52;
+/**
+ * 物理步距：横向拖 90dp 换一张（VAN-325 棘轮阻尼）。
+ *
+ * 必须与 `arc-deck-detent.ts` 导出的 `CARD_STEP` 数值一致；worklet 内直接
+ * 内联数字常量（number 会被闭包捕获，安全），不跨模块调用 helper 函数。
+ */
+const CARD_STEP = 90;
 /** 扇形横向位移：每偏一张 26dp。 */
 const FAN_X_STEP = 26;
 /**
@@ -186,8 +194,25 @@ const FAN_X_STEP = 26;
 const FAN_SINK_MAX = 20;
 /** 渲染窗口：只渲染与居中卡相距不超过 2 张的卡。 */
 const FAN_WINDOW = 2;
-/** 弹簧吸附配置（切卡与翻面共用）。 */
-const SPRING_CONFIG = { damping: 18, stiffness: 170 } as const;
+/**
+ * 弹簧吸附配置（切卡与翻面共用）：高刚度 + 过冲钳制，棘轮阻尼下吸附更干脆。
+ * 必须与 `arc-deck-detent.ts` 的文档约定保持一致（VAN-325）。
+ */
+const SPRING_CONFIG = {
+  stiffness: 280,
+  damping: 30,
+  mass: 0.9,
+  overshootClamping: true,
+} as const;
+
+/**
+ * 刻度震动安全封装：Selection 轻震（iOS distinguishable / Android 短促）。
+ * 失败静默吞掉（老设备 / 模拟器可能不支持），绝不让震动错误打断手势链路。
+ * 只在 JS 线程经 `runOnJS` 调用；worklet 内严禁直接调用。
+ */
+function triggerDetentHaptic(): void {
+  void Haptics.selectionAsync().catch(() => {});
+}
 
 /**
  * 把值夹进闭区间。
@@ -492,6 +517,8 @@ export const ArcCardDeckFanPicker = forwardRef<
   const continuousIndex = useSharedValue(initial);
   // 拖拽起点下标快照。
   const panStartIndex = useSharedValue(initial);
+  // 当前已震动的刻度槽位：跨过新槽位时触发一次 selection 震动（VAN-325）。
+  const activeDetentSlot = useSharedValue(initial);
   // 翻面进度：0 正面，1 背面。
   const flipProgress = useSharedValue(0);
 
@@ -587,20 +614,68 @@ export const ArcCardDeckFanPicker = forwardRef<
         .onBegin(() => {
           'worklet';
           panStartIndex.value = continuousIndex.value;
+          activeDetentSlot.value = Math.round(continuousIndex.value);
         })
         .onUpdate((event) => {
           'worklet';
-          // 直接内联夹取：绝不在 UI 线程调用任何普通 JS 函数（Release 下会闪退）。
-          continuousIndex.value = Math.min(
-            maxIndex,
-            Math.max(0, panStartIndex.value - event.translationX / CARD_STEP),
-          );
+          // 直接内联纯数学：绝不在 UI 线程调用任何普通 JS 函数（Release 下会闪退）。
+          // 公式与 arc-deck-detent.ts 的 computeDetentPosition 完全一致（同步维护）：
+          // 先磁吸阻尼（小数部分向整点拉近），再对 [0, maxIndex] 边界橡皮筋。
+          const rawOffset = -event.translationX / CARD_STEP;
+          const raw = panStartIndex.value + rawOffset;
+          const slot = Math.floor(raw);
+          const u = raw - slot;
+          const damped = slot + u - 0.14 * Math.sin(2 * Math.PI * u);
+          let positioned: number;
+          if (damped < 0) {
+            positioned = -Math.min(0.28, -damped * 0.15);
+          } else if (damped > maxIndex) {
+            positioned = maxIndex + Math.min(0.28, (damped - maxIndex) * 0.15);
+          } else {
+            positioned = damped;
+          }
+          continuousIndex.value = positioned;
+          // 刻度震动：跨过新槽位（在有效范围内）时震动一次；越界不震动。
+          const slotIndex = Math.round(positioned);
+          if (
+            slotIndex !== activeDetentSlot.value &&
+            slotIndex >= 0 &&
+            slotIndex <= maxIndex
+          ) {
+            activeDetentSlot.value = slotIndex;
+            runOnJS(triggerDetentHaptic)();
+          }
         })
         .onEnd((event) => {
           'worklet';
-          const projected =
-            panStartIndex.value - (event.translationX + event.velocityX * 0.08) / CARD_STEP;
-          const target = Math.min(maxIndex, Math.max(0, Math.round(projected)));
+          // 棘轮限档：公式与 arc-deck-detent.ts 的 resolveDetentEndTarget 完全一致
+          // （同步维护）。常规轻拨 / 短拖目标严格钳制在起点槽位 ±1，杜绝高速远抛；
+          // 长拖按当前实时磁吸位置落位，绝不叠加 velocityX 惯性项。
+          const distance = Math.abs(event.translationX);
+          let target: number;
+          if (distance < CARD_STEP * 1.35) {
+            const startSlot = Math.round(panStartIndex.value);
+            const direction =
+              event.translationX < 0 ? 1 : event.translationX > 0 ? -1 : 0;
+            const sameDirection = event.translationX * event.velocityX > 0;
+            const shouldStep =
+              distance > CARD_STEP * 0.24 ||
+              (sameDirection && Math.abs(event.velocityX) > 260);
+            target = Math.max(
+              startSlot - 1,
+              Math.min(startSlot + 1, startSlot + (shouldStep ? direction : 0)),
+            );
+          } else {
+            target = Math.round(
+              Math.min(maxIndex, Math.max(0, continuousIndex.value)),
+            );
+          }
+          target = Math.min(maxIndex, Math.max(0, target));
+          // 落位到新槽位时补一次刻度震动（快速轻拨步进相邻槽也有反馈）。
+          if (target !== activeDetentSlot.value) {
+            activeDetentSlot.value = target;
+            runOnJS(triggerDetentHaptic)();
+          }
           continuousIndex.value = reduceMotion
             ? withTiming(target, {
                 duration: REDUCED_MOTION_DURATION_MS,
@@ -609,7 +684,14 @@ export const ArcCardDeckFanPicker = forwardRef<
             : withSpring(target, SPRING_CONFIG);
           runOnJS(settleOnIndex)(target);
         }),
-    [continuousIndex, maxIndex, panStartIndex, reduceMotion, settleOnIndex],
+    [
+      activeDetentSlot,
+      continuousIndex,
+      maxIndex,
+      panStartIndex,
+      reduceMotion,
+      settleOnIndex,
+    ],
   );
 
   const goPrev = useCallback(() => {

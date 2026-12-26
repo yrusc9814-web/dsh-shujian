@@ -46,11 +46,13 @@ import {
 import type { ArcCardDeckFanPickerHandle } from '../components';
 import { colors, radii, SansText, SerifText } from '../theme';
 import type { PracticeController } from './use-practice';
+import { PracticeBookPickerDrawer } from './PracticeBookPickerDrawer';
 import type {
   PracticeCardItem,
   PracticeMode,
   PracticeQuestionItem,
   PracticeQuestionKey,
+  PracticeQuestionType,
   PracticeReviewQueueItem,
   PracticeSessionAnswer,
   PracticeSessionSnapshot,
@@ -75,8 +77,10 @@ import {
   performLeaveDrillForOrdinary,
   practiceModeLabel,
   questionTypeLabel,
+  quizEmptyCopy,
   quizEyebrowLabel,
   quizPrimaryLabel,
+  quizTypeFilterLabel,
   resolveDeckActions,
   resolveOptionVisual,
   resolveQuizPrimaryAction,
@@ -151,10 +155,18 @@ export const PRACTICE_CARD_STATUS_LABEL: Readonly<Record<PracticeCardItem['statu
 const DRAFT_DEBOUNCE_MS = 600;
 
 /**
- * 情境对练入口开关（T-M5-UX2）：暂时隐藏 UI 入口，roleplay 逻辑 / store / 测试全部保留。
- * 后续要恢复入口时改回 true 即可。
+ * 情境对练入口开关（VAN-322）：已正式启用顶栏「情境对练」台呢 Chip，
+ * roleplay 逻辑 / store / 测试全部保留。
  */
-const ROLEPLAY_ENTRY_VISIBLE = false;
+const ROLEPLAY_ENTRY_VISIBLE = true;
+
+/** 小测题型筛选芯片（VAN-323）：null 为全部题型，其后依次单选 / 判断 / 问答。 */
+const QUIZ_TYPE_FILTERS: readonly (PracticeQuestionType | null)[] = [
+  null,
+  'single_choice',
+  'true_false',
+  'subjective',
+];
 
 /**
  * 训练场主视图。
@@ -176,10 +188,14 @@ export function PracticeScreen({
   const [summaryVisible, setSummaryVisible] = useState(false);
   // 问答模式正在组卷：避免「切过去的一瞬」闪出空状态。
   const [quizPending, setQuizPending] = useState(false);
+  // 选书小抽屉（VAN-324）：顶栏右胶囊触发，选中即切书并收起。
+  const [bookPickerOpen, setBookPickerOpen] = useState(false);
   // 软键盘高度（Android edge-to-edge 下动态垫高内容与底部面板）。
   const [keyboardHeight, setKeyboardHeight] = useState(0);
   const deckRef = useRef<ArcCardDeckFanPickerHandle>(null);
   const lastRequestTokenRef = useRef<number | null>(null);
+  /** 最近一次组卷请求令牌：旧请求先回来也绝不提前把 `quizPending` 清掉（防闪空状态）。 */
+  const quizPendingTokenRef = useRef(0);
   /**
    * 草稿防抖句柄：答案键 → timer。
    *
@@ -196,9 +212,11 @@ export function PracticeScreen({
     scopeBooks,
     cards,
     scopeBookId,
+    scopeQuestionType,
     session,
     busy,
     setScopeBookId,
+    setScopeQuestionType,
     ensureSession,
     markViewed,
     markUnderstood,
@@ -349,15 +367,25 @@ export function PracticeScreen({
     };
   }, []);
 
+  /** 追踪一次组卷请求的 `quizPending` 生命周期（只有最新请求结束才清除加载态）。 */
+  const trackQuizPending = useCallback((task: Promise<unknown>): void => {
+    const token = quizPendingTokenRef.current + 1;
+    quizPendingTokenRef.current = token;
+    setQuizPending(true);
+    const finish = (): void => {
+      if (quizPendingTokenRef.current === token) {
+        setQuizPending(false);
+      }
+    };
+    void task.then(finish, finish);
+  }, []);
+
   /** 切到问答模式时按作用域起一轮（恢复优先）。 */
   const bootQuiz = useCallback(
     (bookId: string | null, forceNew: boolean): void => {
-      setQuizPending(true);
-      void ensureSession({ bookId, forceNew }).finally(() => {
-        setQuizPending(false);
-      });
+      trackQuizPending(ensureSession({ bookId, forceNew }));
     },
-    [ensureSession],
+    [ensureSession, trackQuizPending],
   );
 
   /**
@@ -370,12 +398,13 @@ export function PracticeScreen({
       await performLeaveDrillForOrdinary({
         forceNewWhenMissing,
         scopeBookId,
+        scopeQuestionType,
         exitDrillSession,
         ensureSession,
         showToast: showPillToast,
       });
     },
-    [ensureSession, exitDrillSession, scopeBookId],
+    [ensureSession, exitDrillSession, scopeBookId, scopeQuestionType],
   );
 
   /** 切换作用域：问答模式下立即按新作用域重开一轮；review 只刷队列。 */
@@ -385,10 +414,44 @@ export function PracticeScreen({
       clearGradeFailure();
       if (mode === 'quiz') {
         setSummaryVisible(false);
+        // VAN-323：换书保留当前题型筛选（ensureSession 默认沿用当前题型镜像）。
         bootQuiz(bookId, false);
       }
     },
     [bootQuiz, clearGradeFailure, mode, setScopeBookId],
+  );
+
+  /**
+   * 切换小测题型筛选（VAN-323）：
+   * - 与当前相同则 no-op；
+   * - 否则重置小结 / 失败态并重新组卷（代数锁由控制器保证，旧在途结果作废）；
+   * - 期间 `quizPending` 为 true，不闪空状态。
+   */
+  const handleSelectQuestionType = useCallback(
+    (nextType: PracticeQuestionType | null) => {
+      if (nextType === scopeQuestionType) {
+        return;
+      }
+      setSummaryVisible(false);
+      clearGradeFailure();
+      // 先同步新题型并让旧组卷作废，再由 ensureSession 以代数锁重新组卷。
+      setScopeQuestionType(nextType);
+      trackQuizPending(
+        ensureSession({
+          bookId: scopeBookId,
+          forceNew: true,
+          scopeQuestionType: nextType,
+        }),
+      );
+    },
+    [
+      clearGradeFailure,
+      ensureSession,
+      scopeBookId,
+      scopeQuestionType,
+      setScopeQuestionType,
+      trackQuizPending,
+    ],
   );
 
   const handleSelectDeck = useCallback(() => {
@@ -411,10 +474,7 @@ export function PracticeScreen({
     clearGradeFailure();
     // 从 drill 返回问答：恢复磁盘普通练习，绝不留在临时练习会话里。
     if (isDrill) {
-      setQuizPending(true);
-      void leaveDrillForOrdinary(false).finally(() => {
-        setQuizPending(false);
-      });
+      trackQuizPending(leaveDrillForOrdinary(false));
       return;
     }
     if (session === null || session.snapshot.completed) {
@@ -428,6 +488,7 @@ export function PracticeScreen({
     leaveDrillForOrdinary,
     scopeBookId,
     session,
+    trackQuizPending,
   ]);
 
   /** 切到错题复习：只刷新队列，不重置卡组 / 会话状态。 */
@@ -523,15 +584,26 @@ export function PracticeScreen({
     setMode('quiz');
     setSummaryVisible(false);
     clearGradeFailure();
-    setQuizPending(true);
-    void ensureSession({
-      bookId: activeCard.bookId,
-      seedQuestions: activeCard.relatedQuestions,
-      forceNew: true,
-    }).finally(() => {
-      setQuizPending(false);
-    });
-  }, [activeCard, cancelRoleplay, clearGradeFailure, ensureSession, roleplaySession, setScopeBookId]);
+    // VAN-323：知识卡「练关联题」属于跨入口进入，先把题型筛选复位为全部题型。
+    setScopeQuestionType(null);
+    trackQuizPending(
+      ensureSession({
+        bookId: activeCard.bookId,
+        seedQuestions: activeCard.relatedQuestions,
+        forceNew: true,
+        scopeQuestionType: null,
+      }),
+    );
+  }, [
+    activeCard,
+    cancelRoleplay,
+    clearGradeFailure,
+    ensureSession,
+    roleplaySession,
+    setScopeBookId,
+    setScopeQuestionType,
+    trackQuizPending,
+  ]);
 
   const handleOpenCardEvidence = useCallback(() => {
     if (activeCard === undefined || activeCard.evidence === null) {
@@ -592,10 +664,7 @@ export function PracticeScreen({
     // drill 小结点「再来一组」：先退回普通练习；磁盘上有未完成进度时恢复它，
     // 绝不用 drill 流程覆盖普通练习快照（UX-02）。
     if (isDrill) {
-      setQuizPending(true);
-      void leaveDrillForOrdinary(true).finally(() => {
-        setQuizPending(false);
-      });
+      trackQuizPending(leaveDrillForOrdinary(true));
       return;
     }
     void ensureSession({ bookId: scopeBookId, forceNew: true });
@@ -610,6 +679,7 @@ export function PracticeScreen({
     isDrill,
     leaveDrillForOrdinary,
     scopeBookId,
+    trackQuizPending,
   ]);
 
   const handleOpenQuestionEvidence = useCallback(() => {
@@ -659,33 +729,34 @@ export function PracticeScreen({
   const isQuiz = mode === 'quiz';
   const isReview = mode === 'review';
   const isRoleplay = mode === 'roleplay';
-  const scopeChips = (
-    <ScrollView
-      horizontal
-      showsHorizontalScrollIndicator={false}
-      contentContainerStyle={styles.chipRowContent}
-      style={styles.chipRow}
-    >
+  // VAN-324：顶栏选书改为固定双胶囊（全部藏书 + 触发/当前藏书），不再渲染 N 本书横向长滑条。
+  const scopeRow = (
+    <View style={styles.scopeRow}>
       <Chip
         label="全部藏书"
         surface="felt"
         selected={scopeBookId === null}
         onPress={() => {
-          handleSelectScope(null);
+          setBookPickerOpen(false);
+          if (scopeBookId !== null) {
+            handleSelectScope(null);
+          }
         }}
       />
-      {scopeBooks.map((book) => (
+      <View style={styles.bookPickerSlot}>
         <Chip
-          key={book.bookId}
-          label={book.title}
+          label={scopeBookId === null ? '选择藏书' : (scopeTitle ?? '已选藏书')}
           surface="felt"
-          selected={scopeBookId === book.bookId}
+          selected={scopeBookId !== null}
+          showDropdownIndicator
+          singleLine
+          style={styles.bookPickerTrigger}
           onPress={() => {
-            handleSelectScope(book.bookId);
+            setBookPickerOpen(true);
           }}
         />
-      ))}
-    </ScrollView>
+      </View>
+    </View>
   );
 
   const dueCount = reviewQueue?.summary.dueCount ?? 0;
@@ -724,10 +795,16 @@ export function PracticeScreen({
 
   /**
    * 空状态文案：
+   * - 小测且已按题型筛选（VAN-323）：走精准分题型文案，绝不误判成「这本书还没绑题包」；
    * - 单书作用域且确实一卡一题都没有 → `@glint/core` 的「这本书还没绑题包」；
    * - 全部藏书（或只是当前模式没内容）→ 页面内更贴合场景的温和文案。
    */
+  const quizTypeFiltered = isQuiz && scopeQuestionType !== null;
+  const quizTypeEmptyCopy = quizTypeFiltered
+    ? quizEmptyCopy({ scopeBookId, scopeQuestionType })
+    : null;
   const scopedBookEmpty =
+    !quizTypeFiltered &&
     scopeBookId !== null &&
     cards.length === 0 &&
     session === null &&
@@ -742,6 +819,8 @@ export function PracticeScreen({
   /** 一键「只练到期错题」：收起键盘 → 组卷成功后切到问答模式。 */
   const handleStartDueReview = useCallback(() => {
     Keyboard.dismiss();
+    // VAN-323：跨入口进入到期错题小测，先把题型筛选复位为全部题型。
+    setScopeQuestionType(null);
     void (async () => {
       const next = await startDueReviewSession();
       if (next !== null) {
@@ -749,7 +828,7 @@ export function PracticeScreen({
         setSummaryVisible(false);
       }
     })();
-  }, [startDueReviewSession]);
+  }, [setScopeQuestionType, startDueReviewSession]);
 
   /**
    * 「现在练一遍」：用点名的这几道题开一轮**练习**会话并切到问答模式。
@@ -768,20 +847,26 @@ export function PracticeScreen({
         cancelRoleplay();
       }
       clearGradeFailure();
-      setQuizPending(true);
-      void (async () => {
-        try {
+      // VAN-323：跨入口进入「现在练一遍」，先把题型筛选复位为全部题型。
+      setScopeQuestionType(null);
+      trackQuizPending(
+        (async () => {
           const next = await startDrillSession(questions);
           if (next !== null) {
             setMode('quiz');
             setSummaryVisible(false);
           }
-        } finally {
-          setQuizPending(false);
-        }
-      })();
+        })(),
+      );
     },
-    [cancelRoleplay, clearGradeFailure, roleplaySession, startDrillSession],
+    [
+      cancelRoleplay,
+      clearGradeFailure,
+      roleplaySession,
+      setScopeQuestionType,
+      startDrillSession,
+      trackQuizPending,
+    ],
   );
 
   /** 暂停 / 恢复某行复习：立即落库并给胶囊回执（区分失败与幂等命中）。 */
@@ -933,6 +1018,7 @@ export function PracticeScreen({
   );
 
   return (
+    <View style={styles.root}>
     <TableScreen
       // 键盘弹起时只垫内容区，并临时收起底部面板：
       // TableScreen 会把 bottomGap 同时加到内容区与面板 paddingBottom，
@@ -994,7 +1080,28 @@ export function PracticeScreen({
           />
         ) : null}
       </ScrollView>
-      {scopeChips}
+      {scopeRow}
+      {/* VAN-323：小测按题型筛选行（仅在问答模式显示；位于选书双胶囊正下方）。 */}
+      {isQuiz ? (
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.chipRowContent}
+          style={styles.chipRow}
+        >
+          {QUIZ_TYPE_FILTERS.map((filter) => (
+            <Chip
+              key={filter ?? 'all'}
+              label={quizTypeFilterLabel(filter)}
+              surface="felt"
+              selected={scopeQuestionType === filter}
+              onPress={() => {
+                handleSelectQuestionType(filter);
+              }}
+            />
+          ))}
+        </ScrollView>
+      ) : null}
 
       {/* 练习模式的一行说明：让用户清楚这一轮不计分、也不动复习计划。 */}
       {isDrill && !isDeck && !isReview && !isRoleplay ? (
@@ -1047,7 +1154,8 @@ export function PracticeScreen({
         <View style={styles.emptyWrap}>
           <FreeCard>
             <SerifText variant="sectionHead" style={styles.emptyTitle}>
-              {emptyState?.title ??
+              {quizTypeEmptyCopy?.title ??
+                emptyState?.title ??
                 (scopeBookId !== null
                   ? isDeck
                     ? '这本书还没有知识卡'
@@ -1058,13 +1166,23 @@ export function PracticeScreen({
             </SerifText>
             <Hairline style={styles.cardDivider} />
             <SansText variant="body" style={styles.emptyBody}>
-              {emptyState?.message ??
+              {quizTypeEmptyCopy?.message ??
+                emptyState?.message ??
                 (scopeBookId !== null
                   ? '这本书的书包暂时没有带这类内容。换一本书，或回到全部藏书看看。'
                   : '书房的这些书包暂时没有带知识卡或客观 / 判断题。导入题包后，这里就热闹了。')}
             </SansText>
             <View style={styles.emptyActions}>
-              {scopeBookId === null ? null : (
+              {quizTypeEmptyCopy !== null ? (
+                <KeyCapsule
+                  size="small"
+                  label="切回全部题型"
+                  accessibilityLabel="切回全部题型"
+                  onPress={() => {
+                    handleSelectQuestionType(null);
+                  }}
+                />
+              ) : scopeBookId === null ? null : (
                 <KeyCapsule
                   size="small"
                   label="切回全部藏书"
@@ -1206,6 +1324,21 @@ export function PracticeScreen({
         />
       )}
     </TableScreen>
+      <PracticeBookPickerDrawer
+        visible={bookPickerOpen}
+        books={scopeBooks}
+        selectedBookId={scopeBookId}
+        onSelect={(bookId) => {
+          setBookPickerOpen(false);
+          if (bookId !== scopeBookId) {
+            handleSelectScope(bookId);
+          }
+        }}
+        onClose={() => {
+          setBookPickerOpen(false);
+        }}
+      />
+    </View>
   );
 }
 
@@ -2276,6 +2409,9 @@ function EvidenceCapsule({
 }
 
 const styles = StyleSheet.create({
+  root: {
+    flex: 1,
+  },
   // 模式栏：4 枚 Chip 横向可滚（内容 padding 与间距放进 contentContainerStyle）。
   modeRow: {
     marginBottom: 6,
@@ -2284,6 +2420,23 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     columnGap: 8,
     alignItems: 'center',
+  },
+  // 选书双胶囊行：左「全部藏书」+ 右触发/当前藏书，与模式栏左内边距对齐。
+  scopeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 16,
+    columnGap: 8,
+    marginBottom: 4,
+  },
+  // 右胶囊占满剩余宽度但不允许撑破 360dp 窄屏：外层裁宽，内层单行尾部省略。
+  bookPickerSlot: {
+    flex: 1,
+    minWidth: 0,
+    alignItems: 'flex-start',
+  },
+  bookPickerTrigger: {
+    maxWidth: '100%',
   },
   chipRow: {
     marginBottom: 4,

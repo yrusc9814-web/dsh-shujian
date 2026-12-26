@@ -64,6 +64,7 @@ import type {
   ExitDrillSessionOutcome,
   PracticeCardItem,
   PracticeQuestionKey,
+  PracticeQuestionType,
   PracticeReviewQueue,
   PracticeSession,
   PracticeSessionSnapshot,
@@ -96,16 +97,24 @@ export interface PracticeController {
   readonly cards: readonly PracticeCardItem[];
   /** null = 全部藏书。 */
   readonly scopeBookId: string | null;
+  /** 小测题型筛选（VAN-323）：null = 全部题型。 */
+  readonly scopeQuestionType: PracticeQuestionType | null;
   /** 当前微练会话（未开始为 null）。 */
   readonly session: PracticeSession | null;
   /** 正在落库（用于禁用按钮，防连点）。 */
   readonly busy: boolean;
   readonly setScopeBookId: (bookId: string | null) => void;
+  /**
+   * 切换小测题型筛选：同步更新状态与镜像，并递增会话代数让在途组卷作废。
+   * 本方法不自动组卷，由调用方随后调用 `ensureSession`（可显式传题型）。
+   */
+  readonly setScopeQuestionType: (type: PracticeQuestionType | null) => void;
   /** 恢复 / 新开一轮；返回 null 表示题池为空。 */
   readonly ensureSession: (options?: {
     readonly bookId?: string | null;
     readonly forceNew?: boolean;
     readonly seedQuestions?: readonly PracticeQuestionKey[];
+    readonly scopeQuestionType?: PracticeQuestionType | null;
   }) => Promise<PracticeSession | null>;
   /** 翻到背面：静默推进到 viewed（失败只写诊断，不打扰用户）。 */
   readonly markViewed: (card: PracticeCardRef) => void;
@@ -228,6 +237,13 @@ export interface UsePracticeOptions {
 const EMPTY_BOOKS: readonly PracticeScopeBook[] = [];
 const EMPTY_DRAFTS: Readonly<Record<string, string>> = {};
 
+/** 小测题型筛选归一化：只接受三种合法枚举，其余一律回到 null（全部题型）。 */
+function normalizeQuestionType(value: PracticeQuestionType | null | undefined): PracticeQuestionType | null {
+  return value === 'single_choice' || value === 'true_false' || value === 'subjective'
+    ? value
+    : null;
+}
+
 /** 训练场控制器。 */
 export function usePractice(options: UsePracticeOptions = {}): PracticeController {
   const mountedRef = useRef(true);
@@ -237,6 +253,8 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
   const onAttemptSavedRef = useRef(options.onAttemptSaved);
   // 静默回写用的作用域镜像：避免 stale closure 把卡组刷回旧作用域。
   const scopeBookIdRef = useRef<string | null>(options.initialScopeBookId ?? null);
+  // 小测题型筛选镜像（VAN-323）：与 `scopeBookIdRef` 同口径，初始为 null（全部题型）。
+  const scopeQuestionTypeRef = useRef<PracticeQuestionType | null>(null);
   // 会话镜像：让防抖草稿 / AI 简评在异步间隙也能读到最新会话，不依赖渲染时机。
   const sessionRef = useRef<PracticeSession | null>(null);
   const secretStoreRef = useRef<SecretKeyValueStore>(expoSecureSecretStore);
@@ -255,6 +273,9 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
   const [cards, setCards] = useState<readonly PracticeCardItem[]>([]);
   const [scopeBookId, setScopeBookIdState] = useState<string | null>(
     options.initialScopeBookId ?? null,
+  );
+  const [scopeQuestionType, setScopeQuestionTypeState] = useState<PracticeQuestionType | null>(
+    null,
   );
   const [session, setSessionState] = useState<PracticeSession | null>(null);
   const [busy, setBusy] = useState(false);
@@ -599,6 +620,10 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
           return;
         }
         applySession(restored);
+        // VAN-323：恢复成功后同步对齐题型筛选（即使 scopeBookId 没变也要对齐）。
+        const restoredQuestionType = restored.snapshot.scopeQuestionType ?? null;
+        scopeQuestionTypeRef.current = restoredQuestionType;
+        setScopeQuestionTypeState(restoredQuestionType);
         // 快照自带的作用域与当前（默认全部藏书）不一致时，界面必须对齐到快照，
         // 并按该书作用域重新加载卡组 / 复习队列 / 对练。
         const restoredScope = restored.snapshot.scopeBookId;
@@ -667,6 +692,7 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
       void loadCards(next);
       void loadReviewQueue(next);
       void loadRoleplay(next);
+      // VAN-323：换书保留当前题型筛选，绝不重置（新快照 / 组卷由调用方带当前题型发起）。
     },
     [
       applyRoleplaySession,
@@ -680,15 +706,40 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
     ],
   );
 
+  /**
+   * 切换小测题型筛选（VAN-323）：同步更新状态 + 镜像，并递增会话代数，
+   * 让在途组卷结果作废；绝不在此自动组卷（由调用方 `ensureSession` 发起）。
+   */
+  const setScopeQuestionType = useCallback(
+    (type: PracticeQuestionType | null): void => {
+      const normalized = normalizeQuestionType(type);
+      sessionGenerationRef.current += 1;
+      releaseStaleBusy(sessionGenerationRef.current);
+      scopeQuestionTypeRef.current = normalized;
+      setScopeQuestionTypeState(normalized);
+    },
+    [releaseStaleBusy],
+  );
+
   const ensureSession = useCallback(
     async (request: {
       readonly bookId?: string | null;
       readonly forceNew?: boolean;
       readonly seedQuestions?: readonly PracticeQuestionKey[];
+      readonly scopeQuestionType?: PracticeQuestionType | null;
     } = {}): Promise<PracticeSession | null> => {
       const gen = ++sessionGenerationRef.current;
       // M3.5-D / C-M04：抢占旧组卷时立即释放旧 busy，避免旧请求 finally 因代数不符跳过清理而永久锁死。
       releaseStaleBusy(gen);
+      // VAN-323：显式传入题型时先对齐状态 / 镜像；省略时沿用当前题型镜像。
+      const targetQuestionType =
+        request.scopeQuestionType === undefined
+          ? scopeQuestionTypeRef.current
+          : normalizeQuestionType(request.scopeQuestionType);
+      if (request.scopeQuestionType !== undefined) {
+        scopeQuestionTypeRef.current = targetQuestionType;
+        setScopeQuestionTypeState(targetQuestionType);
+      }
       const driver = await resolveDriver();
       if (!mountedRef.current || gen !== sessionGenerationRef.current) {
         return null;
@@ -708,6 +759,7 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
         acquireBusy(gen);
         const next = await loadOrStartPracticeSession(driver, {
           scopeBookId: targetScope,
+          scopeQuestionType: targetQuestionType,
           localDate: localDateOf(),
           forceNew: request.forceNew === true,
           ...(seedQuestions.length > 0 ? { seedQuestions } : {}),
@@ -723,6 +775,10 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
           return null;
         }
         applySession(next);
+        // VAN-323：成功后以快照实际题型为准对齐状态 / 镜像。
+        const nextQuestionType = next.snapshot.scopeQuestionType ?? null;
+        scopeQuestionTypeRef.current = nextQuestionType;
+        setScopeQuestionTypeState(nextQuestionType);
         if (targetScope !== scopeBookId) {
           // 组卷会隐式切换作用域：与显式切书一致，先失效并清空对练列表，
           // 绝不让旧书情境在新作用域下继续可点。
@@ -821,6 +877,8 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
     const next = await ensureSession({
       bookId: scopeBookIdRef.current,
       forceNew: true,
+      // VAN-323：自动重抽沿用当前题型筛选。
+      scopeQuestionType: scopeQuestionTypeRef.current,
     });
     if (!mountedRef.current || next === null) {
       return;
@@ -1322,6 +1380,9 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
     const gen = ++sessionGenerationRef.current;
     // M3.5-D / C-M04：抢占旧组卷时立即释放旧 busy。
     releaseStaleBusy(gen);
+    // VAN-323：进入到期错题小测前自动复位题型筛选为 null（全部题型）。
+    scopeQuestionTypeRef.current = null;
+    setScopeQuestionTypeState(null);
     const driver = await resolveDriver();
     if (!mountedRef.current || gen !== sessionGenerationRef.current) {
       return null;
@@ -1337,6 +1398,7 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
         localDate: localDateOf(),
         forceNew: true,
         dueOnly: true,
+        scopeQuestionType: null,
         // M3.5-C / R-B04：组卷期间切书 → 不落盘，界面也绝不用旧作用域结果。
         shouldCommit: () => mountedRef.current && gen === sessionGenerationRef.current,
       });
@@ -1375,6 +1437,9 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
       }
       const gen = ++sessionGenerationRef.current;
       releaseStaleBusy(gen);
+      // VAN-323：进入「现在练一遍」小测前自动复位题型筛选为 null（全部题型）。
+      scopeQuestionTypeRef.current = null;
+      setScopeQuestionTypeState(null);
       const driver = await resolveDriver();
       if (!mountedRef.current || gen !== sessionGenerationRef.current) {
         return null;
@@ -1391,6 +1456,7 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
           forceNew: true,
           drill: true,
           seedQuestions: questions,
+          scopeQuestionType: null,
           shouldCommit: () => mountedRef.current && gen === sessionGenerationRef.current,
         });
         if (!mountedRef.current || gen !== sessionGenerationRef.current) {
@@ -1448,6 +1514,10 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
         return { status: 'empty' };
       }
       applySession(restored);
+      // VAN-323：退出练习恢复普通快照后同步对齐题型筛选。
+      const restoredQuestionType = restored.snapshot.scopeQuestionType ?? null;
+      scopeQuestionTypeRef.current = restoredQuestionType;
+      setScopeQuestionTypeState(restoredQuestionType);
       // 普通快照可能属于另一本书：与首次进入训练页的被动恢复保持同一口径。
       const restoredScope = restored.snapshot.scopeBookId;
       if (restoredScope !== scopeBookIdRef.current) {
@@ -1827,9 +1897,11 @@ export function usePractice(options: UsePracticeOptions = {}): PracticeControlle
     scopeBooks,
     cards,
     scopeBookId,
+    scopeQuestionType,
     session,
     busy,
     setScopeBookId,
+    setScopeQuestionType,
     ensureSession,
     markViewed,
     markUnderstood,
