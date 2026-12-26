@@ -2,7 +2,7 @@
  * 冷启引导耗时基准（VAN-239）。
  *
  * 目的：给出可复现的真实数字，而不是「应该很快」。
- * - 内存库：纯逻辑 + 建表 + 3 本书导入的 CPU 成本；
+ * - 内存库：纯逻辑 + 建表 + 4 本书导入的 CPU 成本；
  * - 文件库（WAL）：真机更接近的形态（含 fsync / WAL 写入）。
  *
  * 这里用 Node 24 内置 node:sqlite，真机 expo-sqlite 的绝对数字会不同，
@@ -66,7 +66,7 @@ describe('冷启耗时基准', () => {
       const start = performance.now();
       const snapshot = await bootstrapLocalDatabase(driver);
       const elapsed = performance.now() - start;
-      expect(snapshot.seededBookCount).toBe(3);
+      expect(snapshot.seededBookCount).toBe(4);
       expect(snapshot.elapsedMs).toBeLessThanOrEqual(Math.ceil(elapsed) + 5);
       // 任务要求 < 300ms 目标、< 3s 硬上限。
       expect(elapsed).toBeLessThan(300);

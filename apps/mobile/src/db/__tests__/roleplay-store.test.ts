@@ -2,7 +2,7 @@
  * 情境对练持久化服务层验收测试（VAN-246，真 SQLite 集成）。
  *
  * 覆盖 AC：
- * - A. 内置剧本读取：3 本示范书各 2 个剧本，字段与书包 JSON 逐字段一致，
+ * - A. 内置剧本读取：4 本示范书各 2 个剧本，字段与书包 JSON 逐字段一致，
  *      `scopeBookId` 限定单书生效；
  * - B. 知识卡兜底：无剧本但有卡的书按卡派生情境（`card:<id>`、开场白取
  *      `commonPitfall` 首句 / `frontTrigger` 兜底、`goal` 取 `actionStep` 或
@@ -40,7 +40,7 @@ import { openNodeSqliteTestDriver } from './node-sqlite-driver';
 /* 通用 helper                                                          */
 /* ------------------------------------------------------------------ */
 
-/** 打开迁移完毕的内存库并导入 3 本示范书（固定时钟 1000ms）。 */
+/** 打开迁移完毕的内存库并导入 4 本示范书（固定时钟 1000ms）。 */
 async function openDemoDriver(): Promise<SqliteDriver> {
   const driver = await openNodeSqliteTestDriver();
   await runLocalMigrations(driver);
@@ -190,11 +190,11 @@ function buildScenarioOnlyPack(packId: string) {
 /* ------------------------------------------------------------------ */
 
 describe('A. 内置剧本读取', () => {
-  it('读出 6 个 pack 情境，字段与书包 JSON 逐字段一致', async () => {
+  it('读出 8 个 pack 情境，字段与书包 JSON 逐字段一致', async () => {
     const driver = await openDemoDriver();
     try {
       const scenarios = await listRoleplayScenarios(driver);
-      expect(scenarios).toHaveLength(6);
+      expect(scenarios).toHaveLength(8);
       expect(scenarios.every((item) => item.source === 'pack')).toBe(true);
 
       for (const pack of DEMO_PACKS_BY_ID.values()) {
@@ -216,7 +216,7 @@ describe('A. 内置剧本读取', () => {
       }
 
       // 排序口径：书 updated_at_ms DESC → sort_order ASC → book_id ASC → scenario_id ASC。
-      // 三本示范书同一 nowMs 导入，故按 sort_order 再按 book_id 码点序。
+      // 四本示范书同一 nowMs 导入，故按 sort_order 再按 book_id 码点序。
       const expectedOrder = scenarios
         .map((item) => ({
           bookId: item.bookId,
@@ -244,8 +244,8 @@ describe('A. 内置剧本读取', () => {
       expect(only.every((item) => item.bookId === 'demo-bei-ying')).toBe(true);
 
       // 空串 / null / 省略 = 全部藏书。
-      expect(await listRoleplayScenarios(driver, { scopeBookId: '' })).toHaveLength(6);
-      expect(await listRoleplayScenarios(driver, { scopeBookId: null })).toHaveLength(6);
+      expect(await listRoleplayScenarios(driver, { scopeBookId: '' })).toHaveLength(8);
+      expect(await listRoleplayScenarios(driver, { scopeBookId: null })).toHaveLength(8);
     } finally {
       await driver.close();
     }

@@ -67,7 +67,7 @@ import {
 /* 通用 helper                                                          */
 /* ------------------------------------------------------------------ */
 
-/** 打开迁移完毕的内存库并导入 3 本示范书（固定时钟 1000ms）。 */
+/** 打开迁移完毕的内存库并导入 4 本示范书（固定时钟 1000ms）。 */
 async function openDemoDriver(): Promise<SqliteDriver> {
   const driver = await openNodeSqliteTestDriver();
   await runLocalMigrations(driver);
@@ -254,16 +254,17 @@ async function insertCustomBook(
 /* ------------------------------------------------------------------ */
 
 describe('A. 知识卡单调状态机与幂等防重', () => {
-  it('A1 初始 17 张卡全部 unseen，覆盖 3 本书，card-active-layer 关联两道可练题', async () => {
+  it('A1 初始 21 张卡全部 unseen，覆盖 4 本书，card-active-layer 关联两道可练题', async () => {
     const driver = await openDemoDriver();
     try {
       const cards = await listPracticeCards(driver);
-      expect(cards).toHaveLength(17);
+      expect(cards).toHaveLength(21);
       const nonUnseen = cards.filter((card) => card.status !== 'unseen');
       expect(nonUnseen).toHaveLength(0);
 
       const bookIds = new Set(cards.map((card) => card.bookId));
       expect([...bookIds].sort()).toEqual([
+        'book-10-guan-jian-dui-hua',
         'demo-active-reading',
         'demo-bei-ying',
         'demo-shan-yue-ji',
@@ -1373,13 +1374,13 @@ describe('F. 知识卡关联题直达 + 原书依据落点', () => {
     const driver = await openDemoDriver();
     try {
       const before = await listPracticeCards(driver);
-      expect(before).toHaveLength(17);
+      expect(before).toHaveLength(21);
 
       await driver.run(
         "UPDATE knowledge_cards SET archived = 1 WHERE book_id = 'demo-active-reading' AND id = 'card-active-layer'",
       );
       const afterCardArchive = await listPracticeCards(driver);
-      expect(afterCardArchive).toHaveLength(16);
+      expect(afterCardArchive).toHaveLength(20);
       expect(
         afterCardArchive.find((card) => card.cardId === 'card-active-layer'),
       ).toBeUndefined();
@@ -1388,7 +1389,7 @@ describe('F. 知识卡关联题直达 + 原书依据落点', () => {
       const afterBookArchive = await listPracticeCards(driver);
       const remainingBooks = new Set(afterBookArchive.map((card) => card.bookId));
       expect(remainingBooks.has('demo-bei-ying')).toBe(false);
-      expect(afterBookArchive).toHaveLength(11);
+      expect(afterBookArchive).toHaveLength(15);
     } finally {
       await driver.close();
     }
